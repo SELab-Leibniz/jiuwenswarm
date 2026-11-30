@@ -1565,3 +1565,136 @@ def test_captured_marker_capacity_stops_the_optional_supplement(
     assert receipt["supplement_new_files"] == 0
     assert any(row.get("status") == "skipped" and row.get("reason") == "storage_capacity"
                for row in receipt["steps"])
+
+
+def test_direct_multi_criterion_skips_optional_until_last_criterion(frozen, tmp_path):
+    """A direct finite multi-criterion call is conservative until one remains."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    criteria = (CRITERION, PactAcceptanceCriterion(id="ac2", text="Second value works"))
+
+    def multi_payload(ac: str, command_path: str) -> dict:
+        return {
+            "schema": "jiuwenswarm/pact-public-verification/v1", "status": "ready",
+            "reason": "Public source and test establish the behavior.",
+            "checks": [{
+                "id": "check", "command": "python3 -m pytest " + command_path,
+                "target_ac_ids": [ac], "rationale": "The inspected public test exercises the API.",
+            }],
+        }
+
+    class MultiCriterionWorker:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+            self.synthesized: dict[str, int] = {}
+
+        async def run(self, *, stage, prompt, workspace, output_dir, read_only=False, schema=None,
+                      timeout_seconds=None, session_id=None, tool_policy="configured"):
+            self.calls.append({"stage": stage, "prompt": prompt})
+            ac = "ac" + stage.split("-ac", 1)[1].split("-", 1)[0]
+            session = session_id or f"native-{len(self.calls)}"
+            if stage.endswith("-investigation"):
+                if "targeted evidence supplement" in prompt:
+                    events = evidence(workspace, grep_paths=[], read_paths=["tests/other.py"],
+                                      tag="supp-" + ac, session=session)
+                    final = "supplement notes"
+                elif "-review-" in stage:
+                    events = evidence(workspace, grep_paths=["src/api.py", "tests/test_api.py"],
+                                      read_paths=["src/api.py", "tests/test_api.py"],
+                                      tag="rev-" + ac, session=session)
+                    final = "review notes"
+                else:
+                    events = evidence(workspace, grep_paths=["src/api.py", "tests/test_api.py", "tests/other.py"],
+                                      read_paths=["src/api.py", "tests/test_api.py"],
+                                      tag="inv-" + ac, session=session)
+                    final = "evidence notes"
+            else:
+                events = []
+                if "-review-" in stage:
+                    final = json.dumps(multi_payload(ac, "tests/test_api.py"))
+                elif self.synthesized.get(ac, 0) == 0:
+                    self.synthesized[ac] = 1
+                    final = json.dumps(multi_payload(ac, "tests/other.py"))
+                else:
+                    final = json.dumps(multi_payload(ac, "tests/test_api.py"))
+            record = Path(output_dir)
+            record.mkdir(parents=True, exist_ok=True)
+            (record / "metadata.json").write_text(json.dumps({
+                "stage": stage, "status": "completed", "session_id": session,
+                "read_only": read_only, "tool_policy": tool_policy,
+            }))
+            (record / "terminal-result.json").write_text(json.dumps({
+                "status": "completed", "session_id": session,
+            }))
+            return SimpleNamespace(final_text=final, events=events, session_id=session,
+                                   usage={"input_tokens": 10, "output_tokens": 5},
+                                   status="completed", exit_code=0)
+
+    worker = MultiCriterionWorker()
+    budget, inner, admission = _bench_admission(
+        tmp_path, workspace, name="direct-multi", max_role_calls=12,
+    )
+    consumption = tmp_path / "consumption"
+    value, _ = asyncio.run(model_for(
+        snapshot, worker, tmp_path / "model", admission=admission,
+        consumption_root=consumption,
+    ).generate_public_verification("Verify value", acceptance_criteria=criteria))
+    assert value.status == "ready"
+    supplements = [call for call in worker.calls if "targeted evidence supplement" in call["prompt"]]
+    assert len(supplements) == 1
+    assert supplements[0]["stage"] == "public-verification-ac2-investigation"
+    assert inner.refused is None
+    (first_path,) = (tmp_path / "model").glob("public-stage-public-verification-ac1-*.json")
+    (last_path,) = (tmp_path / "model").glob("public-stage-public-verification-ac2-*.json")
+    first = json.loads(first_path.read_text())
+    last = json.loads(last_path.read_text())
+    assert first["supplement_used"] is False
+    assert any(step.get("reason") == "sibling_criterion_pending" for step in first["steps"])
+    assert last["supplement_used"] is True
+    assert len(list(consumption.glob("public-supplement-*.json"))) == 1
+
+
+def test_finite_legacy_pair_projection_skips_when_followers_cannot_be_projected(frozen, tmp_path):
+    """A finite legacy admission must not use the unsafe pair-only fallback."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(
+        workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"],
+        investigation_grep=["src/api.py", "src/extra.py", "tests/test_api.py"],
+    )
+    budget, inner, admission = _bench_admission(
+        tmp_path, workspace, name="legacy-pair", max_role_calls=20,
+    )
+
+    class LegacyPairAdmission:
+        supports_optional_admission = True
+        supports_following_optional_projection = False
+
+        def __init__(self, wrapped):
+            self._inner = wrapped
+            self.projections: list[tuple] = []
+
+        def optional_pair_stop(self, first_stage, second_stage, *, following_stages=()):
+            self.projections.append((first_stage, second_stage, following_stages))
+            return None
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    legacy = LegacyPairAdmission(admission)
+    consumption = tmp_path / "consumption"
+    with pytest.raises(PublicEvidenceUnavailable):
+        asyncio.run(model_for(
+            snapshot, worker, tmp_path / "model", admission=legacy,
+            consumption_root=consumption,
+        ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    assert legacy.projections == []
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
+    assert inner.refused is None
+    assert not list(consumption.glob("public-supplement-*.json"))
+    receipt = json.loads(
+        (tmp_path / "model/public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    step = next(step for step in receipt["steps"]
+                if step.get("pair_stop") == "following_projection_unsupported")
+    assert step["reason"] == "capacity"

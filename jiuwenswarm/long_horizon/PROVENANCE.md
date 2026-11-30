@@ -80,18 +80,35 @@ This suite embeds the Python sources and runtime resources from
 The suite and original-task benchmark both import `jiuwenswarm.pact_core`. Core package imports resolve within the source tree shipped by WorkSwarm. The original schema identifiers and resource bytes are preserved.
 The other PACT digests in this history identify earlier benchmark treatments.
 
-One bundled Core module is a deliberate local adaptation rather than the
-wheel's byte-identical source: `jiuwenswarm/pact_core/benchmark/budget.py`
-implements the bounded optional public-evidence supplement projection used by
-the native suite, including the criterion's already-known mandatory independent
-review calls, under the durable ledger lock. The artifact SHA-256 above still
-pins the original upstream wheel as provenance; it is not an installed-byte
-validation of this adapted module. The matching `pact_core.source_files` entry
-in [`SOURCE.json`](../lh/SOURCE.json) records the final local content digest,
-and its `adaptations` entry records the original upstream
-`budget.py` digest `b635b2c41b14cd2ec5760905aef43a55ed84e3cbdcf9b5dc972456795513fd76`.
-The other bundled Core source hashes continue to match the pinned upstream
-source. Installed-byte validation uses `source_files`, not the wheel digest.
+Of the 63 Core source files in the pinned wheel, 14 ship byte-for-byte and
+48 differ only in package imports that resolve inside `jiuwenswarm.pact_core`.
+The remaining file, `benchmark/budget.py`, also checks the optional public
+evidence calls and the criterion's mandatory independent review calls against
+the shared budget under its ledger lock. Each actual call still requests
+admission separately.
+
+The wheel SHA-256 above identifies the upstream archive. The `pact_core`
+section of [SOURCE.json](../lh/SOURCE.json) records the digests of all 63
+installed source files in `source_files`. The manifest's top-level
+`adaptations` list records the original upstream `budget.py` digest
+(`b635b2c41b14cd2ec5760905aef43a55ed84e3cbdcf9b5dc972456795513fd76`).
+
+The parallel public-review owner also gates the one optional public-evidence
+supplement per criterion phase when a finite or opaque shared role-call limit
+cannot be proven uncapped. It consults a fresh per-call completion set at the
+optional decision, before any consumption marker or call. A criterion leaves
+that set only after its coverage-validated independent review checkpoint
+returns (a durable cache hit must return the same validated result); merely
+scheduled or queued criteria, rejected corrections, corrupt checkpoints and
+failed lanes stay pending. While another original criterion remains, optional
+reads are skipped. This is deliberately conservative and may forgo a useful
+optional read under a generous explicit limit. The last unfinished criterion,
+a single criterion, an explicitly uncapped trial and a direct call without an
+admission keep the existing opportunity. Mandatory repairs and both independent
+reviews are unchanged. A finite or opaque legacy admission that cannot project
+mandatory followers fails closed on the optional generation pair instead of
+using a pair-only projection. Scoped guards are restored in `finally` after the
+group, and the direct multi-criterion path applies the same pending check.
 
 The bundled pathspec wheel is the original PyPI artifact pinned by the snapshot
 adapter. The Core source paths, individual file hashes and artifact origins are listed in

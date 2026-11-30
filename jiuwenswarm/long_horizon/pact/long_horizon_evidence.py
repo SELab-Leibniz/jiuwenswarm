@@ -297,6 +297,21 @@ class BenchSideCallAdmission:
         self.admitted: list[str] = []
         self.refused: str | None = None
 
+    @property
+    def role_call_limit_known(self) -> bool:
+        """Whether the original explicit role-call limit can be read here."""
+        return True
+
+    @property
+    def role_call_limit(self) -> int | None:
+        """Read-only original limit; ``None`` means explicitly uncapped.
+
+        The parallel public-review owner uses this to decide whether sibling
+        criteria still owe mandatory calls on the same finite ledger. It never
+        reserves a call or changes the mandatory scheduler.
+        """
+        return self._budget.config.max_role_calls
+
     def admit(self, stage: str) -> SideCallTicket:
         if self._stop_requested():
             self.refused = "invocation_stopped"

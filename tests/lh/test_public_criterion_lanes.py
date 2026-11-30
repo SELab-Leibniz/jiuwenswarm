@@ -9,6 +9,7 @@ transport receipts, checkpoints and the plugin factory in this file are real.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import hashlib
 import importlib.util
 import json
@@ -420,6 +421,235 @@ def plugin_for(worker, workspace: Path):
     plugin._side_context = {"abort": threading.Event()}
     plugin._side_binding = plugin.resolve_execution(workspace, args)
     return plugin
+
+
+def _two_lane_events(workspace: Path, *, grep_paths: list[str], read_paths: list[str], session: str):
+    shared = {"schema_version": "0.1", "type": "event", "request_id": session, "session_id": session}
+    events: list[dict] = []
+    sequence = 0
+
+    def pair(call_id: str, name: str, arguments: dict, result: str) -> None:
+        nonlocal sequence
+        sequence += 1
+        events.append({
+            **shared, "sequence": sequence, "event_type": "chat.tool_call",
+            "payload": {"tool_call": {"tool_call_id": call_id, "name": name, "arguments": arguments}},
+        })
+        sequence += 1
+        events.append({
+            **shared, "sequence": sequence, "event_type": "chat.tool_result",
+            "payload": {"tool_result": {
+                "tool_call_id": call_id, "tool_name": name, "result": result, "success": True,
+            }},
+        })
+
+    pair("grep", "grep", {"pattern": "value", "path": "."},
+         "\n".join(f"{path}:1:needle" for path in grep_paths))
+    for index, path in enumerate(read_paths, 1):
+        pair(f"read-{index}", "read_file", {"file_path": path}, (workspace / path).read_text())
+    return events
+
+
+def _two_lane_payload(criterion: str, command_path: str):
+    return {
+        "schema": "jiuwenswarm/pact-public-verification/v1", "status": "ready",
+        "reason": "Public source and test establish the behavior.",
+        "checks": [{
+            "id": "check", "command": "python3 -m pytest " + command_path,
+            "target_ac_ids": [criterion], "rationale": "The inspected public test exercises the API.",
+        }],
+    }
+
+
+async def _run_two_lane_arm(tmp_path: Path, git_repo_factory, *, limit: int | None, hint: bool):
+    """Production plugin scheduling, one shared finite ledger, two offline lanes."""
+    from jiuwenswarm.long_horizon.clarification import capture_workspace, snapshot_workspace
+    from jiuwenswarm.long_horizon.pact.long_horizon_evidence import BenchSideCallAdmission
+    from jiuwenswarm.lh.plugins.native import PublicRepairCap
+    from jiuwenswarm.pact_core.benchmark.budget import BenchBudget
+    from jiuwenswarm.pact_core.benchmark.types import BenchConfig
+
+    repo = git_repo_factory(tmp_path / "public-repo")
+    snapshot_workspace_files(repo)
+    (repo / "src/extra.py").write_text("def extra():\n    return 2\n")
+    (repo / "tests/other.py").write_text("def test_other():\n    assert True\n")
+    snapshot = capture_workspace(repo, tmp_path / "frozen")
+    workspace = snapshot_workspace(snapshot)
+    worker = scripted_worker(tmp_path)
+    criteria = criterion_set(2)
+    budget = BenchBudget(
+        tmp_path / "budget",
+        BenchConfig(task_id="multi-lane", trial_id="t", budget_seconds=600, max_role_calls=limit),
+        "work",
+    )
+    deadline = time.time() + 500
+    inner = BenchSideCallAdmission(
+        budget, deadline=deadline, workdir=workspace,
+        adapter_id="offline-two-lane", stop_requested=lambda: False,
+    )
+    plugin = plugin_for(worker, workspace)
+    admission = PublicRepairCap(inner, plugin.artifacts.exhausted, attempts=3)
+    context = SimpleNamespace(
+        snapshot=snapshot, deadline=deadline, session_dir=tmp_path / "session",
+        admission=admission, session_id="two-criteria",
+    )
+    names: dict[Path, str] = {}
+    counters: Counter = Counter()
+    calls: list[list[str]] = []
+    started2, done1 = asyncio.Event(), asyncio.Event()
+
+    async def run(**kwargs):
+        output = Path(kwargs["output_dir"])
+        if output.parent not in names:
+            names[output.parent] = criterion_prompt_id(kwargs["prompt"])
+        criterion = names[output.parent]
+        stage = kwargs["stage"]
+        optional = "targeted evidence supplement" in kwargs["prompt"]
+        review = "-review-" in stage
+        investigation = stage.endswith("-investigation")
+        ordinary = investigation and not optional and not review
+        if ordinary and criterion == "ac2":
+            started2.set()
+            await done1.wait()
+        if ordinary and criterion == "ac1":
+            await started2.wait()
+        counters[criterion, stage, optional] += 1
+        session = kwargs["session_id"] or "offline-" + uuid4().hex
+        if investigation:
+            paths = ["tests/other.py"] if optional else ["src/api.py", "tests/test_api.py"]
+            candidates = [] if optional else ["src/api.py", "tests/test_api.py"]
+            if hint and ordinary and criterion == "ac1":
+                candidates.append("tests/other.py")
+            events = _two_lane_events(workspace, grep_paths=candidates, read_paths=paths, session=session)
+            final = "inspected public source"
+        else:
+            path = (
+                "tests/other.py"
+                if criterion == "ac1" and not review and counters[criterion, stage, optional] == 1
+                else "tests/test_api.py"
+            )
+            final = json.dumps(_two_lane_payload(criterion, path))
+            events = []
+            if criterion == "ac1" and review:
+                done1.set()
+        calls.append([criterion, stage, "supplement" if optional else "ordinary"])
+        write(output / "metadata.json", {
+            "stage": stage, "status": "completed", "session_id": session,
+            "read_only": True, "tool_policy": kwargs.get("tool_policy", "configured"),
+        })
+        write(output / "terminal-result.json", {"status": "completed", "session_id": session})
+        return SimpleNamespace(
+            final_text=final, events=events, session_id=session,
+            usage={"input_tokens": 2}, status="completed", exit_code=0,
+        )
+
+    worker.run = run
+    runner = await plugin.planning_runner(context, "Original full public task")
+    assert runner.public_concurrency == 4 and runner.public_runner_factory is not None
+    outcome, error = "ready", ""
+    try:
+        value, _ = await asyncio.wait_for(
+            runner.generate_public_verification("Original full public task", acceptance_criteria=criteria), 10,
+        )
+        assert value.status == "ready"
+    except Exception as exc:
+        outcome, error = type(exc).__name__, str(exc)
+    return {
+        "outcome": outcome, "error": error, "calls": calls,
+        "completed": set(runner.public_review_completed),
+        "reviews": len([call for call in calls if "-review-" in call[1]]),
+        "supplements": len([call for call in calls if call[2] == "supplement"]),
+        "markers": len(list((context.session_dir / "public-supplement-consumption").glob(
+            "public-supplement-*.json"))),
+        "budget_calls": len(budget.snapshot()["calls"]),
+    }
+
+
+@pytest.mark.parametrize("limit", [9, 10, 11])
+@pytest.mark.parametrize("hint", [False, True])
+def test_two_lane_finite_limit_preserves_both_independent_reviews(
+    tmp_path, git_repo_factory, limit, hint,
+):
+    """The real suite scheduler must not spend a sibling's mandatory share."""
+    arm = asyncio.run(_run_two_lane_arm(tmp_path, git_repo_factory, limit=limit, hint=hint))
+    if limit == 9:
+        assert arm["outcome"] == "SideCallBudgetExhausted"
+        assert "review_reserved" in arm["error"]
+    else:
+        assert arm["outcome"] == "ready", arm
+        assert arm["completed"] == {"ac1", "ac2"}
+        assert arm["reviews"] == 4
+        assert arm["budget_calls"] == 9
+    # A finite shared limit suppresses the early optional read even when a
+    # generous one would fit; the marker must remain unwritten.
+    assert arm["supplements"] == 0
+    assert arm["markers"] == 0
+
+
+def test_two_lane_uncapped_retains_optional_supplement(tmp_path, git_repo_factory):
+    arm = asyncio.run(_run_two_lane_arm(tmp_path, git_repo_factory, limit=None, hint=True))
+    assert arm["outcome"] == "ready", arm
+    assert arm["completed"] == {"ac1", "ac2"}
+    assert arm["reviews"] == 4
+    assert arm["supplements"] == 1
+    assert arm["markers"] == 1
+
+
+class _GuardRecorder(ArtifactRunner):
+    """Record the group-local optional gate without changing artifact output."""
+
+    def __init__(self, root: Path, *, tag: str) -> None:
+        super().__init__(root, tag=tag)
+        self._optional_supplement_guard = None
+        self.observed: list[bool | None] = []
+
+    def bind_optional_supplement_guard(self, guard) -> None:
+        self._optional_supplement_guard = guard
+
+    async def generate_public_verification(self, prompt: str, *, acceptance_criteria: tuple):
+        guard = self._optional_supplement_guard
+        self.observed.append(guard() if callable(guard) else None)
+        return await super().generate_public_verification(prompt, acceptance_criteria=acceptance_criteria)
+
+
+@pytest.mark.parametrize(
+    ("admission", "expected"),
+    [
+        (SimpleNamespace(role_call_limit_known=True, role_call_limit=10), [[False], [True]]),
+        (SimpleNamespace(role_call_limit_known=True, role_call_limit=None), [[None], [None]]),
+        (SimpleNamespace(), [[False], [True]]),
+        (None, [[None], [None]]),
+    ],
+)
+def test_group_guard_uses_fresh_completed_results(tmp_path, admission, expected):
+    """Stale aggregate completion cannot unlock an earlier optional read."""
+    children = [
+        _GuardRecorder(tmp_path / "child1", tag="0001"),
+        _GuardRecorder(tmp_path / "child2", tag="0002"),
+    ]
+    cache = lane_cache(tmp_path / "session", children, concurrency=1)
+    cache.context.admission = admission
+    cache.public_review_completed.update({"ac1", "ac2"})
+    value, _ = asyncio.run(
+        cache.generate_public_verification("full prompt", acceptance_criteria=criterion_set(2))
+    )
+    assert value.status == "ready"
+    assert [child.observed for child in children] == expected
+
+
+def test_serial_shared_runner_binds_and_restores_guard(tmp_path):
+    """The serialized/retry fallback receives the same per-group gate."""
+    child = _GuardRecorder(tmp_path / "shared-child", tag="0001")
+    cache = runner_fixture(tmp_path, None, concurrency=1)
+    cache.runner = child
+    cache.context.admission = SimpleNamespace(role_call_limit_known=True, role_call_limit=10)
+    child.expected_identity = cache.public_identity
+    value, _ = asyncio.run(
+        cache.generate_public_verification("full prompt", acceptance_criteria=criterion_set(2))
+    )
+    assert value.status == "ready"
+    assert child.observed == [False, True]
+    assert child._optional_supplement_guard is None
 
 
 @pytest.fixture

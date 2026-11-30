@@ -21,6 +21,15 @@ uv run --no-sync jiuwenswarm-process --lh --workflow benchmark --task /inputs/ta
 需确认实际模型请求不含工具定义；默认 Jiuwen Code 工具行为保持不变。
 每条 AC 完成独立审查后才发布可复用检查点。
 
+同一 Work 的公开检查批次共享一个角色调用额度。存在明确有限上限（或无法
+证明为不设上限的第三方 admission）且有其他原始准则未完成时，可选公开证据
+补充会在写入消费标记或发出调用之前跳过；只有覆盖校验通过且独立审查检查点
+返回的准则才从待完成集合移除（缓存命中同样需要先返回校验结果）。这是保守
+取舍：额度充足时也可能放弃一次有用的可选阅读。无上限运行、单准则以及最后
+一个未完成准则保留原有可选机会；必经修复和两次独立审查不变。不支持后续
+必经调用投影的有限或未知旧 admission 会直接跳过可选生成对，而不是只投影
+两次调用。作用域内的绑定在批次结束时恢复。
+
 原生 Deep/Code 及无工具合成可显式配置
 `execution_guard.model_transport_retry: {enabled: true, backoff_seconds: [3, 7, 15]}`。
 该策略默认关闭，只处理异常链中的 `httpx.ReadError`；使用固定 SDK 的

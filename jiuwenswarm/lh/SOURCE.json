@@ -88,7 +88,8 @@
     "Adapt the upstream accepted-file check to native run-JSON patch publication. Compare the caller's Git-visible files and modes with the sealed Core tree; use the caller workspace without a solver session or a new commit.",
     "Add one typed public-evidence supplement per criterion phase inside the native model; it reuses the original investigation/synthesis sessions, stage receipt, deadline and admission, and never expands the frozen discovered candidate set. A failed optional turn remains failed-attempt audit data with its usage, while completed-turn provenance stays strict.",
     "Project bounded public-review diagnostics (original 1-based criterion index, phase, stop class, completion counts and supplement metrics) into lh.finished; legacy outcome keys and direct --lh stdout stay unchanged. A global timeout clears inherited lane attribution before stamping unknown.",
-    "Deliberate local adaptation of the bundled pact_core/benchmark/budget.py from the original `pact-core==0.2.0.dev0+bytes1.deadline1.turns1.checklifecycle1` wheel (named in pact_core.wheel and pinned by pact_core.sha256): the optional public-evidence supplement projects a bounded sequence (its investigation/synthesis plus the criterion's already-known mandatory independent review calls) under the durable ledger lock, and keeps review/candidate capacity for later calls. The source_files digest is the shipped local content; the pact_core.sha256 wheel digest remains the original upstream artifact 190ea348e1897c76159a65dd6e604cfb1e63a9fca5dd0776c092420b5675611f and does not validate adapted installed bytes. The original upstream budget.py digest was b635b2c41b14cd2ec5760905aef43a55ed84e3cbdcf9b5dc972456795513fd76."
+    "Deliberate local adaptation of the bundled pact_core/benchmark/budget.py from the original `pact-core==0.2.0.dev0+bytes1.deadline1.turns1.checklifecycle1` wheel (named in pact_core.wheel and pinned by pact_core.sha256): the optional public-evidence supplement projects a bounded sequence (its investigation/synthesis plus the criterion's already-known mandatory independent review calls) under the durable ledger lock, and keeps review/candidate capacity for later calls. The source_files digest is the shipped local content; the pact_core.sha256 wheel digest remains the original upstream artifact 190ea348e1897c76159a65dd6e604cfb1e63a9fca5dd0776c092420b5675611f and does not validate adapted installed bytes. The original upstream budget.py digest was b635b2c41b14cd2ec5760905aef43a55ed84e3cbdcf9b5dc972456795513fd76.",
+    "With a finite or opaque shared role-call limit, the native public-review group skips optional public-evidence supplements while another original criterion is unfinished. A fresh per-call validated completion set gates both generation and review before any consumption marker or call; scoped guards are restored per group, and the direct multi-criterion path applies the same pending check. Explicitly uncapped, single/last-criterion and no-admission calls keep the existing optional opportunity, and mandatory repairs and both independent reviews are unchanged."
   ],
   "companion_wheels": {
     "pathspec": {
@@ -279,7 +280,7 @@
       "source_sha256": "6f535a746d461ff3a1a2bd62cbed6e4d91a0400e750b76501bb860229c77a459"
     },
     "jiuwenswarm/lh/plugins/native_checkpoint.py": {
-      "sha256": "089daf75fac2a70b2c126c1533ddb2a3165743e1d4bbd2bc1ed94fa3c80100b6",
+      "sha256": "2f1673cfc82b5f498cd45339d0f8c0903b9312faf3e5975b269b6b767d095fde",
       "source": "src/long_horizon/plugins/native_checkpoint.py",
       "source_sha256": "1c30c1f79616950e27a4e10ded46bb7a84887e869ffae65955931311322771b1"
     },
@@ -466,7 +467,7 @@
       "source_sha256": "5ed82bc991289844cfeb32a966582a5098dac289fc369bdc6ee749c919145af9"
     },
     "jiuwenswarm/long_horizon/clarification/model.py": {
-      "sha256": "11c1a924d387eebfef7e45a2ce1123562b1aff72a6590dd34e5c1f75aaf0aa04",
+      "sha256": "3e3d48d7d47aaaf119c35410de816f0d9b82ec637e84ec8d0331d49c7b72f86b",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/model.py",
       "source_sha256": "142d86aad72cd7e3438e2d36174c3fda5c412592691afb4f15f4c134cb61c897"
     },
@@ -574,7 +575,7 @@
       "source_sha256": "f68c8600e457e5c237c036a263fc4c17561a3b6a87cd820e093633562aeb1c85"
     },
     "jiuwenswarm/long_horizon/pact/long_horizon_evidence.py": {
-      "sha256": "da864a813c2bf972a0cd7e8a76e331cb2c277bf8e835811a3396b8da8f7fca96",
+      "sha256": "fde172acf22af853825cef6e5022dfbaa2aadd4bd6b7805de0b3e934e72b0093",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/pact/long_horizon_evidence.py",
       "source_sha256": "0db97439974cc6e2a948263f1a1929d65a61bc027a09ee0c71057fd203c18c96"
     },

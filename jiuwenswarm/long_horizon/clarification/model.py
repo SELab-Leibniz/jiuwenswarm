@@ -306,26 +306,47 @@ def _public_candidates(
     return tuple(candidates)
 
 
-def _remaining_side_calls(admission: Any) -> int | None:
-    """Best-effort read-only count of remaining role calls.
+def _role_call_limit(admission: Any) -> tuple[bool, int | None]:
+    """Return whether the original role-call limit is known, and its value.
 
-    Both native admission implementations expose a ``BenchBudget`` (directly or
-    as ``_budget``) whose supported ``snapshot`` API reports the durable call
-    ledger. A wrapper's ``__getattr__`` delegation is intentionally used so the
-    public repair cap needs no model-side special case. Unknown/uncapped
-    budgets return ``None`` and fall back to the atomic admission itself.
+    ``known`` is false for a third-party admission that cannot state a limit.
+    A known ``None`` is an explicitly uncapped trial. Both native admission
+    implementations expose a ``BenchBudget`` (directly or as ``_budget``); a
+    wrapper's ``__getattr__`` delegation is intentionally used so the public
+    repair cap needs no model-side special case.
     """
     if admission is None:
-        return None
+        return False, None
     budget = getattr(admission, "budget", None)
     if budget is None:
         budget = getattr(admission, "_budget", None)
     if budget is None:
-        return None
+        return False, None
     config = getattr(budget, "config", None)
+    if config is None:
+        return False, None
     limit = getattr(config, "max_role_calls", None)
-    snapshot = getattr(budget, "snapshot", None)
-    if isinstance(limit, bool) or not isinstance(limit, int) or not callable(snapshot):
+    if limit is None:
+        return True, None
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        return False, None
+    return True, limit
+
+
+def _remaining_side_calls(admission: Any) -> int | None:
+    """Best-effort read-only count of remaining role calls.
+
+    Unknown/uncapped budgets return ``None`` and fall back to the atomic
+    admission itself.
+    """
+    known, limit = _role_call_limit(admission)
+    if not known or limit is None:
+        return None
+    budget = getattr(admission, "budget", None)
+    if budget is None:
+        budget = getattr(admission, "_budget", None)
+    snapshot = getattr(budget, "snapshot", None) if budget is not None else None
+    if not callable(snapshot):
         return None
     try:
         value = snapshot()
@@ -383,6 +404,12 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             raise ValueError("external public checkpoint roots require a separate verified recovery admission and are unsupported")
         self._public_pass_receipts: dict[str, dict] = {}
         self._public_supplement_by_binding: dict[str, tuple[int, int]] = {}
+        # The full-group owner may bind a read-only eligibility predicate for
+        # this exact call/group. Direct multi-criterion calls derive the same
+        # conservative gate locally below.
+        self._optional_supplement_guard: Callable[[], bool] | None = None
+        self._pending_optional_criteria: set[str] | None = None
+        self._current_optional_criterion: str | None = None
         ensure_owner_only_directory(self.output_dir)
         # The native attempt directory is UUID-local. Consumption of the one
         # supplement opportunity must survive a fresh lane/output directory for
@@ -437,6 +464,24 @@ class JiuwenClarificationModel(ClarificationModelRunner):
         attempts = sum(value[0] for value in self._public_supplement_by_binding.values())
         new_files = sum(value[1] for value in self._public_supplement_by_binding.values())
         return {"attempts": min(attempts, 100_000), "new_files": min(new_files, 100_000)}
+
+    def bind_optional_supplement_guard(self, guard: Callable[[], bool] | None) -> None:
+        """Bind a read-only eligibility predicate for the current call/group.
+
+        The owner keeps the shared group completion set; this model only asks
+        whether an optional supplement may be attempted for the criterion it is
+        currently serving. The predicate never reserves capacity or changes
+        mandatory scheduling, and ``None`` restores the direct policy.
+        """
+        self._optional_supplement_guard = guard
+
+    def _optional_supplement_allowed(self) -> bool:
+        guard = self._optional_supplement_guard
+        if callable(guard):
+            return bool(guard())
+        pending = self._pending_optional_criteria
+        current = self._current_optional_criterion
+        return not (pending is not None and current is not None and bool(pending - {current}))
 
     @property
     def usage_details(self) -> tuple[dict, ...]:
@@ -1244,13 +1289,26 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             # A user stop or the real enclosing trial/stage deadline is primary.
             # Capacity/reservation refusal remains a local optional skip below.
             self._raise_optional_hard_stop(admission, stage)
+            # A finite shared limit cannot safely spend an optional read while
+            # another original criterion still owes mandatory calls. This is a
+            # local skip before the marker, not a capacity reservation and not a
+            # change to mandatory review scheduling. Uncapped runs and the last
+            # unfinished criterion keep the existing opportunity.
+            remaining = _remaining_side_calls(admission)
+            if not self._optional_supplement_allowed():
+                step = {"phase": "supplement", "attempt": attempt, "trigger": trigger,
+                        "status": "skipped", "reason": "sibling_criterion_pending",
+                        "candidates": len(candidates)}
+                if remaining is not None:
+                    step["remaining_calls"] = remaining
+                steps.append(step)
+                return False
             # A supplement consumes an investigation and a synthesis slot. The
             # durable budget projects both calls under its own lock, including
             # the review/candidate reservation later calls will encounter; a
             # generation supplement also projects this criterion's two
             # mandatory independent review calls. The actual atomic admissions
             # below still recheck for a sibling.
-            remaining = _remaining_side_calls(admission)
             pair_stop = None
             # A generation supplement is followed by this criterion's two
             # mandatory independent review calls. They are already known here,
@@ -1272,9 +1330,19 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         investigation_stage, synthesis_stage,
                         following_stages=following_stages,
                     )
+                elif following_stages:
+                    # A legacy admission that cannot project the mandatory
+                    # followers must not use the unsafe pair-only fallback. An
+                    # explicitly uncapped admission has no finite budget to
+                    # overrun; finite and unknown third-party admissions skip.
+                    known, limit = _role_call_limit(admission)
+                    if known and limit is None:
+                        pair_stop = project(investigation_stage, synthesis_stage)
+                    else:
+                        pair_stop = "following_projection_unsupported"
                 else:
                     pair_stop = project(investigation_stage, synthesis_stage)
-            elif remaining is not None and remaining < 2:
+            elif remaining is not None and remaining < 2 + len(following_stages):
                 pair_stop = "role_budget_exhausted"
             if pair_stop is not None:
                 step = {"phase": "supplement", "attempt": attempt, "trigger": trigger,
@@ -2015,45 +2083,71 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             "acceptance_criteria": [criterion.model_dump(mode="json") for criterion in acceptance_criteria],
         }
         checkpoints = PublicCriterionStore(self._checkpoint_root, identity)
+        # Direct multi-criterion calls have no full-group owner. A governed
+        # shared limit is treated conservatively: every not-yet-validated
+        # criterion, including a cached one not explored yet, keeps its
+        # mandatory share and suppresses optional reads for the current
+        # criterion. An explicit uncapped trial and an ungoverned direct call
+        # retain the existing opportunity; an opaque admission does not stand
+        # for proven uncapped capacity while another criterion remains.
+        known, limit = _role_call_limit(self.side_call_admission)
+        governed = self.side_call_admission is not None and not (known and limit is None)
+        pending = (
+            {criterion.id for criterion in acceptance_criteria}
+            if governed and len(acceptance_criteria) > 1
+            else None
+        )
+        previous_pending = self._pending_optional_criteria
+        previous_current = self._current_optional_criterion
+        self._pending_optional_criteria = pending
         checks = []
         usages = []
-        for index, criterion in enumerate(acceptance_criteria, 1):
-            validate_model_view(self.snapshot)
-            reused = checkpoints.load_with_receipt(criterion)
-            if reused is not None:
-                reviewed, origin_receipt = reused
-                self._record(f"reused-public-ac{index}.json", {
-                    "schema": "jiuwenswarm/reused-public-criterion/v1", "status": "reviewed",
-                    "criterion": criterion.model_dump(mode="json"), "identity": identity,
-                    "reused_from": origin_receipt, "new_model_calls": 0, "new_usage": {},
+        try:
+            for index, criterion in enumerate(acceptance_criteria, 1):
+                self._current_optional_criterion = criterion.id
+                validate_model_view(self.snapshot)
+                reused = checkpoints.load_with_receipt(criterion)
+                if reused is not None:
+                    reviewed, origin_receipt = reused
+                    self._record(f"reused-public-ac{index}.json", {
+                        "schema": "jiuwenswarm/reused-public-criterion/v1", "status": "reviewed",
+                        "criterion": criterion.model_dump(mode="json"), "identity": identity,
+                        "reused_from": origin_receipt, "new_model_calls": 0, "new_usage": {},
+                    })
+                    if pending is not None:
+                        pending.discard(criterion.id)
+                    checks.extend(check.model_copy(update={"id": f"ac{index}-check{check_index}"})
+                                  for check_index, check in enumerate(reviewed.checks, 1))
+                    continue
+                criterion_prompt = (prompt + "\n\nGenerate checks only for this acceptance criterion: "
+                                    + criterion.model_dump_json())
+                validate = lambda value, ac_id=criterion.id: value.validate_coverage({ac_id})
+                proposal, usage = await self._structured(f"public-verification-ac{index}", criterion_prompt,
+                    response_format=PublicVerification, instructions=PUBLIC_VERIFICATION_INSTRUCTIONS,
+                    require_investigation=True, validate=validate, public_phase="generation")
+                usages.append(usage)
+                reviewed, usage = await self._structured(f"public-verification-review-ac{index}", criterion_prompt
+                    + "\n\nUntrusted proposed public checks to audit against frozen source:\n"
+                    + proposal.model_dump_json(by_alias=True), response_format=PublicVerification,
+                    instructions=PUBLIC_VERIFICATION_REVIEW_INSTRUCTIONS, require_investigation=True, validate=validate,
+                    public_phase="review")
+                usages.append(usage)
+                generation_receipt = self._public_pass_receipts[f"public-verification-ac{index}"]
+                review_receipt = self._public_pass_receipts[f"public-verification-review-ac{index}"]
+                session_fields = ("investigation_session_id", "synthesis_session_id")
+                if {generation_receipt[field] for field in session_fields} & {review_receipt[field] for field in session_fields}:
+                    raise RuntimeError("public independent review reused a generation session")
+                checkpoints.save(criterion, reviewed, provenance={
+                    "independent_review": True,
+                    "generation": generation_receipt, "review": review_receipt,
                 })
+                if pending is not None:
+                    pending.discard(criterion.id)
                 checks.extend(check.model_copy(update={"id": f"ac{index}-check{check_index}"})
                               for check_index, check in enumerate(reviewed.checks, 1))
-                continue
-            criterion_prompt = (prompt + "\n\nGenerate checks only for this acceptance criterion: "
-                                + criterion.model_dump_json())
-            validate = lambda value, ac_id=criterion.id: value.validate_coverage({ac_id})
-            proposal, usage = await self._structured(f"public-verification-ac{index}", criterion_prompt,
-                response_format=PublicVerification, instructions=PUBLIC_VERIFICATION_INSTRUCTIONS,
-                require_investigation=True, validate=validate, public_phase="generation")
-            usages.append(usage)
-            reviewed, usage = await self._structured(f"public-verification-review-ac{index}", criterion_prompt
-                + "\n\nUntrusted proposed public checks to audit against frozen source:\n"
-                + proposal.model_dump_json(by_alias=True), response_format=PublicVerification,
-                instructions=PUBLIC_VERIFICATION_REVIEW_INSTRUCTIONS, require_investigation=True, validate=validate,
-                public_phase="review")
-            usages.append(usage)
-            generation_receipt = self._public_pass_receipts[f"public-verification-ac{index}"]
-            review_receipt = self._public_pass_receipts[f"public-verification-review-ac{index}"]
-            session_fields = ("investigation_session_id", "synthesis_session_id")
-            if {generation_receipt[field] for field in session_fields} & {review_receipt[field] for field in session_fields}:
-                raise RuntimeError("public independent review reused a generation session")
-            checkpoints.save(criterion, reviewed, provenance={
-                "independent_review": True,
-                "generation": generation_receipt, "review": review_receipt,
-            })
-            checks.extend(check.model_copy(update={"id": f"ac{index}-check{check_index}"})
-                          for check_index, check in enumerate(reviewed.checks, 1))
+        finally:
+            self._pending_optional_criteria = previous_pending
+            self._current_optional_criterion = previous_current
         verification = PublicVerification(schema="jiuwenswarm/pact-public-verification/v1", status="ready",
             reason="Each criterion was investigated on frozen public source and independently reviewed, with fresh tool-free native synthesis sessions.", checks=checks)
         verification.validate_coverage({item.id for item in acceptance_criteria})

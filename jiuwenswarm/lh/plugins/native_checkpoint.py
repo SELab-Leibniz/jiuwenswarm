@@ -37,6 +37,31 @@ def canonical(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
 
 
+def _optional_guard_required(admission: Any) -> bool:
+    """Whether a sibling-criterion gate is needed for this admission.
+
+    No admission has no governed role-call counter. An explicit
+    ``max_role_calls=None`` is provably uncapped. Everything else, including a
+    known finite limit and an opaque third-party admission whose capacity
+    cannot be proven, is treated conservatively while another criterion
+    remains. This is a read-only policy decision; it never reserves a call.
+    """
+    if admission is None:
+        return False
+    known = getattr(admission, "role_call_limit_known", None)
+    if known is True:
+        return getattr(admission, "role_call_limit", None) is not None
+    budget = getattr(admission, "budget", None)
+    if budget is None:
+        budget = getattr(admission, "_budget", None)
+    if budget is None:
+        return True
+    config = getattr(budget, "config", None)
+    if config is None:
+        return True
+    return getattr(config, "max_role_calls", None) is not None
+
+
 def owned_file(root: Path, path: Path, *, limit: int | None = None) -> bytes:
     limit = scaled(16 * 1024 * 1024) if limit is None else limit
     """Read bounded public native receipts, never provider config/state/streams."""
@@ -823,10 +848,31 @@ class NativeStageRunner:
         failures: dict[int, BaseException] = {}
         roots: dict[str, int] = {}
         order = iter(range(1, count + 1))
+        # Fresh per-call completion evidence, never the aggregate runner set.
+        # A criterion leaves this set only after its validated reviewed
+        # checkpoint is returned (cache hits included).
+        finished: set[str] = set()
+        guard_required = _optional_guard_required(self.context.admission)
+        guard_bindings: dict[int, tuple[Any, Any]] = {}
+
+        def bind_child_guard(child: Any, guard: Any) -> None:
+            method = getattr(child, "bind_optional_supplement_guard", None)
+            if not callable(method):
+                return
+            key = id(child)
+            if key not in guard_bindings:
+                guard_bindings[key] = (child, getattr(child, "_optional_supplement_guard", None))
+            method(guard)
 
         async def chain(index: int, criterion: Any) -> None:
             inputs = self._public_inputs(prompt, full, full[index - 1])
             child = None
+            current_id = criterion.id
+
+            def optional_allowed() -> bool:
+                return not any(
+                    item.id != current_id and item.id not in finished for item in criteria
+                )
 
             def use_child():
                 nonlocal child
@@ -846,6 +892,7 @@ class NativeStageRunner:
                             raise PlanningCheckpointError("public criterion runners must have disjoint native roots")
                         roots[root] = index
                         self._public_lane_runners.append(child)
+                bind_child_guard(child, optional_allowed if guard_required else None)
                 return child
 
             def valid(value):
@@ -870,6 +917,7 @@ class NativeStageRunner:
                 invalid_is_fatal=True,
             )
             results[index - 1] = value
+            finished.add(criterion.id)
             self.public_review_completed.add(criterion.id)
             usages[index - 1] = usage
 
@@ -902,44 +950,48 @@ class NativeStageRunner:
         before = owner.cancelling() if owner is not None else 0
         worker = asyncio.create_task(run_lanes(), name="public-criterion-lanes")
         try:
-            await worker
-        except asyncio.CancelledError as cancelled:
-            raise self._public_group_failure(cancelled, failures, cancelling=True) from None
-        except BaseException as exc:
-            raise self._public_group_failure(
-                exc,
-                failures,
-                cancelling=owner is not None and owner.cancelling() > before,
-            ) from None
+            try:
+                await worker
+            except asyncio.CancelledError as cancelled:
+                raise self._public_group_failure(cancelled, failures, cancelling=True) from None
+            except BaseException as exc:
+                raise self._public_group_failure(
+                    exc,
+                    failures,
+                    cancelling=owner is not None and owner.cancelling() > before,
+                ) from None
 
-        # Only concurrent independent runners need this extra separation proof.
-        # The historical serial path intentionally shares one native directory.
-        if self.public_runner_factory is not None:
-            self._validate_public_separation(proofs)
-        checks = []
-        for index, value in enumerate(results, 1):
-            if value is None:
-                raise PlanningCheckpointError("public criterion result is missing")
-            checks.extend(
-                check.model_copy(update={"id": f"ac{index}-check{n}"}) for n, check in enumerate(value.checks, 1)
+            # Only concurrent independent runners need this extra separation proof.
+            # The historical serial path intentionally shares one native directory.
+            if self.public_runner_factory is not None:
+                self._validate_public_separation(proofs)
+            checks = []
+            for index, value in enumerate(results, 1):
+                if value is None:
+                    raise PlanningCheckpointError("public criterion result is missing")
+                checks.extend(
+                    check.model_copy(update={"id": f"ac{index}-check{n}"}) for n, check in enumerate(value.checks, 1)
+                )
+            result = self.verification(
+                schema="jiuwenswarm/pact-public-verification/v1",
+                status="ready",
+                reason="Every original criterion retains native generation and independent review provenance.",
+                checks=checks,
             )
-        result = self.verification(
-            schema="jiuwenswarm/pact-public-verification/v1",
-            status="ready",
-            reason="Every original criterion retains native generation and independent review provenance.",
-            checks=checks,
-        )
-        result.validate_coverage({c.id for c in criteria})
-        result.validate_generated_commands()
-        totals = {
-            name: sum(u[name] if u else 0 for u in usages)
-            for name in _USAGE_KEYS
-            if all(not u or type(u.get(name)) is int for u in usages)
-        }
-        unknown = [name for name in _USAGE_KEYS if name not in totals]
-        return result, {**totals, **({"usage_unknown_fields": unknown} if unknown else {})} if any(
-            totals.values()
-        ) or unknown else {}
+            result.validate_coverage({c.id for c in criteria})
+            result.validate_generated_commands()
+            totals = {
+                name: sum(u[name] if u else 0 for u in usages)
+                for name in _USAGE_KEYS
+                if all(not u or type(u.get(name)) is int for u in usages)
+            }
+            unknown = [name for name in _USAGE_KEYS if name not in totals]
+            return result, {**totals, **({"usage_unknown_fields": unknown} if unknown else {})} if any(
+                totals.values()
+            ) or unknown else {}
+        finally:
+            for child, previous in guard_bindings.values():
+                child.bind_optional_supplement_guard(previous)
 
     async def propose_legacy_v1(self, prompt, *, sample_index):
         return await self.runner.propose_legacy_v1(prompt, sample_index=sample_index)
