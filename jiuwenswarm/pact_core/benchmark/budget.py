@@ -172,23 +172,32 @@ class BenchBudget:
 
     def optional_pair_stop(
         self, deadline: float, *, first_purpose: str, second_purpose: str,
+        following_purposes: tuple[str, ...] = (),
     ) -> str | None:
-        """Project two sequential optional calls under the durable ledger lock.
+        """Project a bounded sequence of optional/following calls under the lock.
 
         A read-only projection cannot reserve a real slot; the caller still uses
         the atomic optional admission for each actual call. It exists because a
         plain ``max_role_calls - used`` count does not apply the review/candidate
-        reservations that the second call will encounter. No call record, usage,
-        refusal or other denied state is written by this projection.
+        reservations that later calls will encounter. ``following_purposes``
+        names mandatory calls this workflow already knows must follow the
+        optional pair, so a supplement cannot consume their capacity. No call
+        record, usage, refusal or other denied state is written.
         """
         with self._lock("budget"):
             value = self._read()
             first = self._stop_reason(value, deadline, purpose=first_purpose)
             if first is not None:
                 return first
-            return self._stop_reason(
-                value, deadline, purpose=second_purpose, projected_calls=1,
-            )
+            projected = 1
+            for purpose in (second_purpose, *following_purposes):
+                stop = self._stop_reason(
+                    value, deadline, purpose=purpose, projected_calls=projected,
+                )
+                if stop is not None:
+                    return stop
+                projected += 1
+            return None
 
     def _stop_reason(
         self, value: dict[str, object], deadline: float, *, purpose: str | None = None,

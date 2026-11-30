@@ -111,10 +111,24 @@ _STORAGE_CAPACITY_ERRNOS = frozenset(
     for value in (errno.ENOSPC, getattr(errno, "EDQUOT", None), getattr(errno, "EFBIG", None))
     if value is not None
 )
+# Atomic create-if-absent publication uses ``os.link``. Volumes that do not
+# implement hard links report one of these; EPERM and ownership/path errors
+# stay integrity failures, because they may indicate an unsafe target.
+_HARDLINK_UNSUPPORTED_ERRNOS = frozenset(
+    value
+    for value in (errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", None), errno.ENOSYS)
+    if value is not None
+)
 
 
 def _storage_capacity_error(exc: BaseException) -> OSError | None:
     if isinstance(exc, OSError) and exc.errno in _STORAGE_CAPACITY_ERRNOS:
+        return exc
+    return None
+
+
+def _hardlink_unsupported_error(exc: BaseException) -> OSError | None:
+    if isinstance(exc, OSError) and exc.errno in _HARDLINK_UNSUPPORTED_ERRNOS:
         return exc
     return None
 
@@ -139,6 +153,10 @@ class _OptionalCallSkipped(RuntimeError):
 
 class _OptionalStorageSkipped(RuntimeError):
     """Volume capacity stopped optional storage before/while reserving it."""
+
+
+class _OptionalHardlinkUnsupported(RuntimeError):
+    """The volume cannot atomically publish an optional consumption receipt."""
 
 
 class UnreadPublicTestReference(ValueError):
@@ -371,13 +389,14 @@ class JiuwenClarificationModel(ClarificationModelRunner):
         # the same Work, stage and immutable criterion input. The Work-level
         # caller supplies this namespace; direct model users fall back to their
         # owned output directory. A symlinked/foreign store fails closed before
-        # any call is made.
+        # any optional call that would consume it.
         self._consumption_root = (
             Path(consumption_root) if consumption_root is not None
             else self.output_dir / "public-supplement-consumption"
         )
         self._consumption_ready = False
         self._optional_storage_blocked = False
+        self._optional_storage_failure: str | None = None
         try:
             if self._consumption_root.resolve().is_relative_to(self.workspace):
                 raise SideCallIntegrityError("public supplement consumption store is inside the frozen workspace")
@@ -957,13 +976,17 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 atomic_write_owner_only_text(marker_path(),
                     json.dumps(payload, ensure_ascii=True, sort_keys=True) + "\n")
             except OSError as exc:
-                if _storage_capacity_error(exc) is not None:
-                    # The optional call already happened or was being recorded.
-                    # Stop further optional supplementation, but never turn a
-                    # full volume into a stage/integrity failure.
-                    self._optional_storage_blocked = True
-                    return False
-                raise SideCallIntegrityError("public supplement consumption receipt is unsafe") from exc
+                # The durable ``consumed`` marker already exists, so exactly-once
+                # does not depend on this auxiliary status update. Keep the
+                # original call outcome (including cancellation or a hard stop)
+                # and stop offering further optional supplements. Entry-time
+                # validation above and marker reservation stay fail-closed.
+                self._optional_storage_blocked = True
+                self._optional_storage_failure = (
+                    "storage_capacity" if _storage_capacity_error(exc) is not None
+                    else "storage_update"
+                )
+                return False
             return True
 
         def reserve_marker() -> bool:
@@ -1000,7 +1023,16 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                     stream.write((json.dumps(payload, ensure_ascii=True, sort_keys=True) + "\n").encode())
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.link(temporary, path)
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    return False
+                except OSError as exc:
+                    if _hardlink_unsupported_error(exc) is not None:
+                        raise _OptionalHardlinkUnsupported(
+                            "atomic hard-link publication is unsupported"
+                        ) from exc
+                    raise
                 return True
             except FileExistsError:
                 return False
@@ -1214,13 +1246,34 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             self._raise_optional_hard_stop(admission, stage)
             # A supplement consumes an investigation and a synthesis slot. The
             # durable budget projects both calls under its own lock, including
-            # the review/candidate reservation the second call will encounter;
-            # the actual atomic admissions below still recheck for a sibling.
+            # the review/candidate reservation later calls will encounter; a
+            # generation supplement also projects this criterion's two
+            # mandatory independent review calls. The actual atomic admissions
+            # below still recheck for a sibling.
             remaining = _remaining_side_calls(admission)
             pair_stop = None
+            # A generation supplement is followed by this criterion's two
+            # mandatory independent review calls. They are already known here,
+            # so project them in the same durable ledger read as the optional
+            # pair; the review phase has no second review to reserve.
+            following_stages: tuple[str, ...] = ()
+            if public_phase == "generation" and stage.startswith("public-verification-ac"):
+                review_stage = (
+                    "public-verification-review-ac"
+                    + stage[len("public-verification-ac"):]
+                )
+                following_stages = (review_stage + "-investigation", review_stage + "-synthesis")
             project = getattr(admission, "optional_pair_stop", None)
             if callable(project):
-                pair_stop = project(investigation_stage, synthesis_stage)
+                if following_stages and getattr(
+                    admission, "supports_following_optional_projection", False,
+                ):
+                    pair_stop = project(
+                        investigation_stage, synthesis_stage,
+                        following_stages=following_stages,
+                    )
+                else:
+                    pair_stop = project(investigation_stage, synthesis_stage)
             elif remaining is not None and remaining < 2:
                 pair_stop = "role_budget_exhausted"
             if pair_stop is not None:
@@ -1245,6 +1298,14 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             # write means no optional call is made at all.
             try:
                 reserved = reserve_marker()
+            except _OptionalHardlinkUnsupported:
+                # No optional call has been issued and no marker exists. This
+                # volume cannot publish the receipt atomically, so keep the
+                # original mandatory path instead of failing the stage.
+                steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
+                              "status": "skipped", "reason": "hardlink_unsupported",
+                              "candidates": len(candidates)})
+                return False
             except _OptionalStorageSkipped:
                 steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
                               "status": "skipped", "reason": "storage_capacity",
@@ -1433,13 +1494,14 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 # optional supplement without making the mandatory path fail.
                 pending_delivery = None
                 supplement_evidence_suffix = None
+                storage_reason = self._optional_storage_failure or "storage_capacity"
                 supplement_detail.update({
-                    "status": "skipped", "reason": "storage_capacity",
+                    "status": "skipped", "reason": storage_reason,
                     "new_file_count": 0, "new_files": [],
                     "delivered_characters": 0, "delivered_reads": 0, "delivered": [],
                 })
                 steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
-                              "status": "skipped", "reason": "storage_capacity",
+                              "status": "skipped", "reason": storage_reason,
                               "sequence": sequence, "new_file_count": 0,
                               "delivered_characters": 0})
                 return False

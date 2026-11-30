@@ -326,14 +326,20 @@ class BenchSideCallAdmission:
         limit.stop_reason = stop
         return limit
 
-    def optional_pair_stop(
-        self, first_stage: str, second_stage: str,
-    ) -> str | None:
-        """Project both optional calls without reserving either one.
+    supports_following_optional_projection = True
 
-        The model asks this before publishing the consumption marker. The
-        subsequent ``try_admit_optional`` calls still perform the real atomic
-        reservation, so a sibling lane can only cause a local skip.
+    def optional_pair_stop(
+        self, first_stage: str, second_stage: str, *,
+        following_stages: tuple[str, ...] = (),
+    ) -> str | None:
+        """Project both optional calls plus already-known mandatory followers.
+
+        The model asks this before publishing the consumption marker. A
+        generation supplement also projects the criterion's independent
+        investigation and synthesis, because both are mandatory after the
+        optional pair and share the same finite ledger. The subsequent
+        ``try_admit_optional`` calls still perform the real atomic reservation,
+        so a sibling lane can only cause a local skip.
         """
         project = getattr(self._budget, "optional_pair_stop", None)
         if not callable(project):
@@ -342,6 +348,7 @@ class BenchSideCallAdmission:
             self._deadline,
             first_purpose=f"clarification:{first_stage}",
             second_purpose=f"clarification:{second_stage}",
+            following_purposes=tuple(f"clarification:{stage}" for stage in following_stages),
         )
 
     def raise_if_optional_stopped(self, stage: str) -> None:

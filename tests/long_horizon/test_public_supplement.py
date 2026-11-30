@@ -820,6 +820,67 @@ def test_pair_preflight_skips_before_capturing_undeliverable_evidence(frozen, tm
     assert capacity_step["pair_stop"] == "review_reserved"
 
 
+@pytest.mark.parametrize("limit", [5, 6, 7])
+@pytest.mark.parametrize("candidate", [True, False])
+def test_generation_supplement_preserves_independent_review_frontier(
+    frozen, tmp_path, limit, candidate,
+):
+    """The same real 5/6/7 fixture holds with or without a supplement candidate."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    grep = ["src/api.py", "tests/test_api.py"]
+    if candidate:
+        grep.append("tests/other.py")
+    worker = ScriptedWorker(
+        workspace,
+        synthesis=[payload("python3 -m pytest tests/other.py"),
+                   payload("python3 -m pytest tests/test_api.py")],
+        supplement_reads=["tests/other.py"],
+        investigation_grep=grep,
+    )
+    budget, inner, admission = _bench_admission(
+        tmp_path, workspace, name=f"frontier-{limit}-{candidate}", max_role_calls=limit,
+    )
+    consumption = tmp_path / "consumption"
+    outcome = "ready"
+    try:
+        asyncio.run(model_for(
+            snapshot, worker, tmp_path / "model", admission=admission,
+            consumption_root=consumption,
+        ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    except SideCallBudgetExhausted:
+        outcome = "exhausted"
+
+    supplement_calls = [call for call in worker.calls
+                        if "targeted evidence supplement" in call["prompt"]]
+    review_synthesis = [call for call in worker.calls
+                        if call["stage"] == "public-verification-review-ac1-synthesis"]
+    review_ready = limit >= 6
+    supplement_allowed = limit == 7 and candidate
+    assert (outcome == "ready") is review_ready
+    assert len(review_synthesis) == (1 if review_ready else 0)
+    assert len(supplement_calls) == (1 if supplement_allowed else 0)
+    assert len(list(consumption.glob("public-supplement-*.json"))) == (
+        1 if supplement_allowed else 0
+    )
+    receipt = json.loads(
+        (tmp_path / "model/public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    assert receipt["supplement_used"] is supplement_allowed
+    if review_ready:
+        assert inner.refused is None
+    if limit == 6:
+        # The supplement skips before its marker; the ordinary mandatory repair
+        # then both independent review calls stay ready exactly as no-candidate.
+        assert [call["stage"] for call in worker.calls] == [
+            "public-verification-ac1-investigation",
+            "public-verification-ac1-synthesis",
+            "public-verification-ac1-synthesis",
+            "public-verification-review-ac1-investigation",
+            "public-verification-review-ac1-synthesis",
+        ]
+
+
 def test_optional_per_call_timeout_preserves_original_unavailable(frozen, tmp_path):
     """A short optional ticket timeout is local while the real deadline is open."""
     _, snapshot = frozen
@@ -1119,6 +1180,108 @@ def test_after_dispatch_native_budget_result_keeps_usage_once(frozen, tmp_path):
     assert step["reason"] == "native_budget"
     assert step["sequence"] == failed["sequence"]
     assert len(list(consumption.glob("public-supplement-*.json"))) == 1
+    assert inner.refused is None
+
+
+def test_unsupported_atomic_hardlink_skips_only_the_optional_supplement(
+    frozen, tmp_path, monkeypatch,
+):
+    """A volume without hard links keeps the original mandatory path."""
+    import jiuwenswarm.long_horizon.clarification.model as model_module
+
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"])
+    consumption = tmp_path / "consumption"
+    real_link = model_module.os.link
+
+    def unsupported_hardlink(source, target, *args, **kwargs):
+        if Path(target).name.startswith("public-supplement-"):
+            raise OSError(errno.ENOTSUP, "offline filesystem has no hard links")
+        return real_link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(model_module.os, "link", unsupported_hardlink)
+    with pytest.raises(PublicEvidenceUnavailable):
+        asyncio.run(model_for(
+            snapshot, worker, tmp_path / "model", consumption_root=consumption,
+        ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
+    assert not list(consumption.glob("public-supplement-*.json"))
+    receipt = json.loads(
+        (tmp_path / "model/public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    assert receipt["supplement_used"] is False
+    assert any(row.get("reason") == "hardlink_unsupported" for row in receipt["steps"])
+
+
+def test_unsafe_hardlink_error_stays_fail_closed(frozen, tmp_path, monkeypatch):
+    """EPERM is not an unsupported volume; it may indicate an unsafe target."""
+    import jiuwenswarm.long_horizon.clarification.model as model_module
+
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"])
+    consumption = tmp_path / "consumption"
+    real_link = model_module.os.link
+
+    def unsafe_hardlink(source, target, *args, **kwargs):
+        if Path(target).name.startswith("public-supplement-"):
+            raise OSError(errno.EPERM, "offline filesystem denied hard link")
+        return real_link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(model_module.os, "link", unsafe_hardlink)
+    with pytest.raises(SideCallIntegrityError):
+        asyncio.run(model_for(
+            snapshot, worker, tmp_path / "model", consumption_root=consumption,
+        ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
+    assert not list(consumption.glob("public-supplement-*.json"))
+
+
+def test_hard_stop_survives_auxiliary_marker_update_failure(frozen, tmp_path, monkeypatch):
+    """After durable consumption a status write cannot replace the real stop."""
+    import jiuwenswarm.long_horizon.clarification.model as model_module
+
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"])
+    budget, inner, admission = _bench_admission(
+        tmp_path, workspace, name="hard-stop-status", max_role_calls=None,
+    )
+    model = model_for(
+        snapshot, worker, tmp_path / "model", admission=admission,
+        consumption_root=tmp_path / "consumption",
+    )
+    real_start = budget.start_call
+    injections = 0
+
+    def start(request, **kwargs):
+        nonlocal injections
+        injections += 1
+        if injections == 3:  # initial investigation, first synthesis, supplement attempt
+            budget.clock = lambda: time.time() + 2_000
+            model._deadline = time.monotonic() - 0.010
+        return real_start(request, **kwargs)
+
+    budget.start_call = start
+    real_write = model_module.atomic_write_owner_only_text
+
+    def fail_auxiliary_status(path, text, **kwargs):
+        if (Path(path).name.startswith("public-supplement-")
+                and "trial_budget_exhausted" in text):
+            raise OSError(errno.EPERM, "offline auxiliary status write denied")
+        return real_write(path, text, **kwargs)
+
+    monkeypatch.setattr(model_module, "atomic_write_owner_only_text", fail_auxiliary_status)
+    with pytest.raises(SideCallBudgetExhausted) as raised:
+        asyncio.run(model.generate_public_verification(
+            "Verify value", acceptance_criteria=(CRITERION,)))
+
+    assert getattr(raised.value, "hard_deadline", False) is True
+    assert getattr(raised.value, "stop_reason", None) == "trial_budget_exhausted"
+    assert len(list((tmp_path / "consumption").glob("public-supplement-*.json"))) == 1
     assert inner.refused is None
 
 

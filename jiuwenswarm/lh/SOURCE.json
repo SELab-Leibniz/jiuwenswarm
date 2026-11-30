@@ -34,7 +34,7 @@
       "artifacts.py": "67077e23a8a1c1d5a3fe7404c6785a8c8ee6e20a764115e62115df75ce1503c0",
       "benchmark/__init__.py": "b36824da9955f4c4ec5b847480b84e031286fb9c03d7e4e972400f1e7f3cd4af",
       "benchmark/bridge.py": "7371bc4b4d9a7dd668e48d9fbf095652250786f1f1957f21c9037e40546447f4",
-      "benchmark/budget.py": "5434b4e1cdb7ddf2cddcfc0af201478e7e75f54b840684d43689f8e8aad90f26",
+      "benchmark/budget.py": "9e9feae0326028a65ab0fb2061cbd5cba481cad1a1299f6c2d4d66e15db1d212",
       "benchmark/cli.py": "ad7e87ce8e0b28f90823a0b33c9ed8fe153a70b53ad170ac7c00f17c3df74b81",
       "benchmark/driver.py": "6c1abe863182573bffc2ebed64c95ce19225593023b055cf632c04b79af99c51",
       "benchmark/failures.py": "a2bbb4c64e60275dafa3839b28ff2e18c891aab6e2a406d958314c9454a8861e",
@@ -87,7 +87,8 @@
     "Use consecutive, Work-bound stall counters for implementation, clarification and review. Keep lifetime usage and the original admission deadline across resumes.",
     "Adapt the upstream accepted-file check to native run-JSON patch publication. Compare the caller's Git-visible files and modes with the sealed Core tree; use the caller workspace without a solver session or a new commit.",
     "Add one typed public-evidence supplement per criterion phase inside the native model; it reuses the original investigation/synthesis sessions, stage receipt, deadline and admission, and never expands the frozen discovered candidate set. A failed optional turn remains failed-attempt audit data with its usage, while completed-turn provenance stays strict.",
-    "Project bounded public-review diagnostics (original 1-based criterion index, phase, stop class, completion counts and supplement metrics) into lh.finished; legacy outcome keys and direct --lh stdout stay unchanged. A global timeout clears inherited lane attribution before stamping unknown."
+    "Project bounded public-review diagnostics (original 1-based criterion index, phase, stop class, completion counts and supplement metrics) into lh.finished; legacy outcome keys and direct --lh stdout stay unchanged. A global timeout clears inherited lane attribution before stamping unknown.",
+    "Deliberate local adaptation of the bundled pact_core/benchmark/budget.py from the original `pact-core==0.2.0.dev0+bytes1.deadline1.turns1.checklifecycle1` wheel (named in pact_core.wheel and pinned by pact_core.sha256): the optional public-evidence supplement projects a bounded sequence (its investigation/synthesis plus the criterion's already-known mandatory independent review calls) under the durable ledger lock, and keeps review/candidate capacity for later calls. The source_files digest is the shipped local content; the pact_core.sha256 wheel digest remains the original upstream artifact 190ea348e1897c76159a65dd6e604cfb1e63a9fca5dd0776c092420b5675611f and does not validate adapted installed bytes. The original upstream budget.py digest was b635b2c41b14cd2ec5760905aef43a55ed84e3cbdcf9b5dc972456795513fd76."
   ],
   "companion_wheels": {
     "pathspec": {
@@ -465,7 +466,7 @@
       "source_sha256": "5ed82bc991289844cfeb32a966582a5098dac289fc369bdc6ee749c919145af9"
     },
     "jiuwenswarm/long_horizon/clarification/model.py": {
-      "sha256": "c84916585e8925cbe32272c044986894d55933155a0d30eec01ef5b249386698",
+      "sha256": "11c1a924d387eebfef7e45a2ce1123562b1aff72a6590dd34e5c1f75aaf0aa04",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/model.py",
       "source_sha256": "142d86aad72cd7e3438e2d36174c3fda5c412592691afb4f15f4c134cb61c897"
     },
@@ -573,7 +574,7 @@
       "source_sha256": "f68c8600e457e5c237c036a263fc4c17561a3b6a87cd820e093633562aeb1c85"
     },
     "jiuwenswarm/long_horizon/pact/long_horizon_evidence.py": {
-      "sha256": "5dd8f22027a60a2326e49566f6d9d88129cf03d7526adcb4291af408140eb1b2",
+      "sha256": "da864a813c2bf972a0cd7e8a76e331cb2c277bf8e835811a3396b8da8f7fca96",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/pact/long_horizon_evidence.py",
       "source_sha256": "0db97439974cc6e2a948263f1a1929d65a61bc027a09ee0c71057fd203c18c96"
     },

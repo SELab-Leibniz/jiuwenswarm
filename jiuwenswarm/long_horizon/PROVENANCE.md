@@ -80,6 +80,19 @@ This suite embeds the Python sources and runtime resources from
 The suite and original-task benchmark both import `jiuwenswarm.pact_core`. Core package imports resolve within the source tree shipped by WorkSwarm. The original schema identifiers and resource bytes are preserved.
 The other PACT digests in this history identify earlier benchmark treatments.
 
+One bundled Core module is a deliberate local adaptation rather than the
+wheel's byte-identical source: `jiuwenswarm/pact_core/benchmark/budget.py`
+implements the bounded optional public-evidence supplement projection used by
+the native suite, including the criterion's already-known mandatory independent
+review calls, under the durable ledger lock. The artifact SHA-256 above still
+pins the original upstream wheel as provenance; it is not an installed-byte
+validation of this adapted module. The matching `pact_core.source_files` entry
+in [`SOURCE.json`](../lh/SOURCE.json) records the final local content digest,
+and its `adaptations` entry records the original upstream
+`budget.py` digest `b635b2c41b14cd2ec5760905aef43a55ed84e3cbdcf9b5dc972456795513fd76`.
+The other bundled Core source hashes continue to match the pinned upstream
+source. Installed-byte validation uses `source_files`, not the wheel digest.
+
 The bundled pathspec wheel is the original PyPI artifact pinned by the snapshot
 adapter. The Core source paths, individual file hashes and artifact origins are listed in
 [`SOURCE.json`](../lh/SOURCE.json).
