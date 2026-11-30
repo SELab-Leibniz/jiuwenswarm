@@ -113,5 +113,9 @@ class JiuwenPlugin(NativeClarification):
             side_call_admission=context.admission,
             timeout_seconds=remaining,
             checkpoint_identity={"scope": "own-work-stages/v1", "work_scope": str(context.session_dir.absolute())},
+            # A fresh invocation UUID must not re-consume the same Work/stage/
+            # criterion opportunity. Keep consumption under the stable Work
+            # session namespace, outside every UUID-local attempt directory.
+            consumption_root=context.session_dir / "public-supplement-consumption",
         )
 

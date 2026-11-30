@@ -38,6 +38,7 @@ from jiuwenswarm.channels.process_cli.protocol import (
 )
 
 from .publication import apply_candidate, caller_tracked, git_env
+from .public_review import sanitize_review_diagnostics
 
 LH_EVENT_ENABLED = "lh.enabled"
 LH_EVENT_FINISHED = "lh.finished"
@@ -240,18 +241,24 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
                 detail = exc.stderr.decode(errors="replace") if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.stderr, bytes) else str(exc)
                 apply_error = f"{type(exc).__name__}: {detail}"[:2000]
         usage = collect_usage(options.output)
-        _event(
-            writer,
-            LH_EVENT_FINISHED,
-            {
-                "long_horizon": True,
-                "outcome": asdict(outcome) | {"selection": str(outcome.selection) if outcome.selection else None},
-                "applied_files": changed,
-                "verified_workspace_tree": verified_tree,
-                "apply_error": apply_error,
-                "elapsed_seconds": round(time.time() - started, 3),
-            },
+        outcome_payload = asdict(outcome)
+        public_review = sanitize_review_diagnostics(
+            outcome_payload.pop("public_review_diagnostics", None)
         )
+        finished_payload = {
+            "long_horizon": True,
+            "outcome": outcome_payload | {"selection": str(outcome.selection) if outcome.selection else None},
+            "applied_files": changed,
+            "verified_workspace_tree": verified_tree,
+            "apply_error": apply_error,
+            "elapsed_seconds": round(time.time() - started, 3),
+        }
+        # Explicit whitelist projection: never forward the controller's
+        # free-form detail/notes. The old payload keeps exactly its prior keys
+        # when no mandatory public review was closed.
+        if public_review is not None:
+            finished_payload["public_review"] = public_review
+        _event(writer, LH_EVENT_FINISHED, finished_payload)
     code = outcome_exit_code(outcome)
     if code == 0 and apply_error is not None:
         code = 5

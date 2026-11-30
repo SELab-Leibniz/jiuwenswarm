@@ -328,8 +328,15 @@ def _observed_lines(source: str, result: str, *, offset: object = 0,
     return selected[0], selected[-1]
 
 
-def investigation_tool_calls(events: list[dict], snapshot: WorkspaceSnapshot) -> list[InvestigationToolCall]:
-    """A claimed path or model-written final JSON can never become read evidence."""
+def investigation_tool_calls(
+    events: list[dict], snapshot: WorkspaceSnapshot, *, retain: int | None = 100,
+) -> list[InvestigationToolCall]:
+    """A claimed path or model-written final JSON can never become read evidence.
+
+    ``retain`` bounds the ordinary evidence window. A targeted supplement passes
+    ``None`` so its monotone seen/attempted sets do not depend on the unrelated
+    last-100 provenance window; retained evidence remains separate.
+    """
     from ..worker import normalize_tool_events
 
     normalized = normalize_tool_events(events)
@@ -412,14 +419,16 @@ def investigation_tool_calls(events: list[dict], snapshot: WorkspaceSnapshot) ->
             line_range=line_range, successful=success, result_chars=len(result),
             result_sha256=hashlib.sha256(result.encode()).hexdigest(),
         ))
-    return calls[-100:]
+    return calls if retain is None else calls[-retain:]
 
 
-def discovered_source_paths(events: list[dict], snapshot: WorkspaceSnapshot) -> list[str]:
+def discovered_source_paths(
+    events: list[dict], snapshot: WorkspaceSnapshot, *, retain: int | None = 100,
+) -> list[str]:
     """Hints from paired successful searches, never model-claimed file paths."""
     from ..worker import normalize_tool_events
 
-    accepted = {call.call_id for call in investigation_tool_calls(events, snapshot)
+    accepted = {call.call_id for call in investigation_tool_calls(events, snapshot, retain=retain)
                 if call.successful and call.name == "grep"}
     root = snapshot_workspace(snapshot)
     candidates: list[str] = []

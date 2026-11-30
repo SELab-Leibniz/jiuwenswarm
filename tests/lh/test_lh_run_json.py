@@ -146,6 +146,161 @@ def test_lh_run_without_candidate_fails_with_structured_error(tmp_path, monkeypa
     assert (repo / "app.py").read_text() == "VALUE = 1\n"
 
 
+def test_lh_finished_projects_bounded_public_review_metadata(tmp_path, monkeypatch):
+    from jiuwenswarm.lh.public_review import PublicReviewProgress, review_diagnostics
+
+    repo = _repo(tmp_path)
+    source = _run_doc(tmp_path, repo)
+    sentinel = "SENTINEL-do-not-leak-9f3a"
+    progress = PublicReviewProgress(
+        started=True,
+        reason=f"public_evidence_unavailable {sentinel}",
+        detail=f"model said {sentinel} /frozen/secret.py",
+        completed_criteria=("ac1", "ac2"),
+        required_criteria=("ac1", "ac2", "ac3"),
+        criterion_index=3,
+        criterion_id="ac3",
+        phase="review",
+        stop_class="evidence_unavailable",
+        supplement_attempts=1,
+        supplement_new_files=2,
+    )
+
+    async def fake_controller(options):
+        return BenchmarkOutcome(
+            None, False, "public_evidence_unavailable", "work-3",
+            public_review_diagnostics=review_diagnostics(progress),
+        )
+
+    monkeypatch.setattr(cli, "run_controller", fake_controller)
+    stream = io.StringIO()
+    writer = OneShotWriter(stream, request_id="req-diag")
+    asyncio.run(run_json.run_lh_document(str(source), _support(tmp_path), writer))
+    records = _records(stream)
+    finished = next(record["payload"] for record in records
+                    if record.get("type") == "event" and record.get("event_type") == "lh.finished")
+    block = finished["public_review"]
+    assert set(block) == {
+        "schema", "available", "phase", "stop_class", "completed_count", "required_count",
+        "supplement_attempts", "supplement_new_files", "criterion_index",
+    }
+    assert block == {
+        "schema": "jiuwenswarm/public-review-diagnostics/v1",
+        "available": True,
+        "phase": "review",
+        "stop_class": "evidence_unavailable",
+        "completed_count": 2,
+        "required_count": 3,
+        "supplement_attempts": 1,
+        "supplement_new_files": 2,
+        "criterion_index": 3,
+    }
+    serialized = json.dumps(finished)
+    assert sentinel not in serialized
+    assert "secret.py" not in serialized
+    # The pre-existing outcome keys and the outcome exit code are unchanged.
+    assert finished["outcome"]["stop_reason"] == "public_evidence_unavailable"
+    assert "public_review_diagnostics" not in finished["outcome"]
+
+
+def test_lh_finished_validates_untrusted_public_review_at_serialization(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    source = _run_doc(tmp_path, repo)
+    sentinel = "SENTINEL-untrusted-diagnostics-7c1d"
+    raw = {
+        "schema": "jiuwenswarm/public-review-diagnostics/v1",
+        "available": True,
+        "phase": ["generation"],
+        "stop_class": {"stop": sentinel},
+        "completed_count": 9,
+        "required_count": 2,
+        "supplement_attempts": -4,
+        "supplement_new_files": 10**12,
+        "criterion_index": 9,
+        "criterion_id": "unrelated-id",
+        "detail": sentinel,
+        "unknown_nested": {"path": sentinel},
+    }
+
+    async def fake_controller(options):
+        return BenchmarkOutcome(
+            None, False, "public_evidence_unavailable", "work-untrusted",
+            public_review_diagnostics=raw,
+        )
+
+    monkeypatch.setattr(cli, "run_controller", fake_controller)
+    stream = io.StringIO()
+    writer = OneShotWriter(stream, request_id="req-untrusted")
+    result = asyncio.run(run_json.run_lh_document(str(source), _support(tmp_path), writer))
+    finished = next(record["payload"] for record in _records(stream)
+                    if record.get("type") == "event" and record.get("event_type") == "lh.finished")
+    block = finished["public_review"]
+    assert set(block) == {
+        "schema", "available", "phase", "stop_class", "completed_count", "required_count",
+        "supplement_attempts", "supplement_new_files",
+    }
+    assert block["phase"] == "unknown"
+    assert block["stop_class"] == "unknown"
+    assert block["completed_count"] == 2  # clamped to required
+    assert block["required_count"] == 2
+    assert block["supplement_attempts"] == 0
+    assert block["supplement_new_files"] == 0
+    assert "criterion_index" not in block and "criterion_id" not in block
+    serialized = json.dumps(finished)
+    assert sentinel not in serialized
+    assert "public_review_diagnostics" not in finished["outcome"]
+    assert result.exit_code == 1 and result.error.code == "LH_NO_SELECTION"
+
+
+def test_lh_finished_omits_malformed_public_review_and_keeps_exit(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    source = _run_doc(tmp_path, repo)
+    raw = {
+        "schema": "not-the-public-review-schema",
+        "available": True,
+        "phase": "review",
+        "completed_count": 1,
+        "required_count": 1,
+        "private": "SENTINEL-malformed-8e2a",
+    }
+
+    async def fake_controller(options):
+        return BenchmarkOutcome(
+            None, False, "public_evidence_unavailable", "work-malformed",
+            public_review_diagnostics=raw,
+        )
+
+    monkeypatch.setattr(cli, "run_controller", fake_controller)
+    stream = io.StringIO()
+    writer = OneShotWriter(stream, request_id="req-malformed")
+    result = asyncio.run(run_json.run_lh_document(str(source), _support(tmp_path), writer))
+    finished = next(record["payload"] for record in _records(stream)
+                    if record.get("type") == "event" and record.get("event_type") == "lh.finished")
+    assert "public_review" not in finished
+    assert "SENTINEL-malformed-8e2a" not in json.dumps(finished)
+    assert result.exit_code == 1 and result.error.code == "LH_NO_SELECTION"
+
+
+def test_lh_finished_keeps_old_payload_without_public_review_metadata(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    source = _run_doc(tmp_path, repo)
+
+    async def fake_controller(options):
+        return BenchmarkOutcome(None, False, "budget_exhausted", "work-old")
+
+    monkeypatch.setattr(cli, "run_controller", fake_controller)
+    stream = io.StringIO()
+    writer = OneShotWriter(stream, request_id="req-old")
+    asyncio.run(run_json.run_lh_document(str(source), _support(tmp_path), writer))
+    finished = next(record["payload"] for record in _records(stream)
+                    if record.get("type") == "event" and record.get("event_type") == "lh.finished")
+    assert "public_review" not in finished
+    assert set(finished) == {
+        "event_type", "long_horizon", "outcome", "applied_files", "verified_workspace_tree",
+        "apply_error", "elapsed_seconds",
+    }
+
+
 def _process(args: list[str]) -> subprocess.CompletedProcess[str]:
     code = "import sys; from jiuwenswarm.channels.process_cli.main import main; sys.argv[0]='jiuwenswarm-process'; main()"
     return subprocess.run([sys.executable, "-c", code, *args], capture_output=True, text=True, timeout=120)

@@ -85,7 +85,9 @@
     "Embed the modern WorkRuntime source under jiuwenswarm.pact_core for both suite and benchmark. Internal imports use the package namespace. Keep upstream schema identifiers and resource bytes. Retire the standalone Campaign command and its dedicated adapter.",
     "On explicit native suite resume, derive the advisory regression handoff from the same Work's current verified candidate; deliver it through the native Worker admission. Persistent SDK session rotation and its cross-Work event ledger stay upstream.",
     "Use consecutive, Work-bound stall counters for implementation, clarification and review. Keep lifetime usage and the original admission deadline across resumes.",
-    "Adapt the upstream accepted-file check to native run-JSON patch publication. Compare the caller's Git-visible files and modes with the sealed Core tree; use the caller workspace without a solver session or a new commit."
+    "Adapt the upstream accepted-file check to native run-JSON patch publication. Compare the caller's Git-visible files and modes with the sealed Core tree; use the caller workspace without a solver session or a new commit.",
+    "Add one typed public-evidence supplement per criterion phase inside the native model; it reuses the original investigation/synthesis sessions, stage receipt, deadline and admission, and never expands the frozen discovered candidate set.",
+    "Project bounded public-review diagnostics (original 1-based criterion index, phase, stop class, completion counts and supplement metrics) into lh.finished; legacy outcome keys and direct --lh stdout stay unchanged."
   ],
   "companion_wheels": {
     "pathspec": {
@@ -151,7 +153,7 @@
       "source_sha256": "44677172410af83a0abf12805fd5792d931d18273bbabe2421648481a74211a6"
     },
     "jiuwenswarm/lh/cli.py": {
-      "sha256": "fcf30bc39a2e7d1f36ad713188dc64d097c74b690066363d36bce5b205cee088",
+      "sha256": "b4e4d0fbab19d28c2a1a02f5fa04394cf94685acf0ccf41ea449b78c929fcde9",
       "source": "src/long_horizon/cli.py",
       "source_sha256": "0b14fa97f39c9537f6a0194be3c6e553f0812fbb98c5b011a1e85e9239d9300d"
     },
@@ -166,7 +168,7 @@
       "source_sha256": "a2ada25efb4c34b53ce977cf30500ae8671e5bd2d6a07e20ea10a2bc94a74484"
     },
     "jiuwenswarm/lh/controller.py": {
-      "sha256": "e8ac99bc29c9ce945c4f1ecea12bca61427d0bd00e5bd67502bd827afef5ac8a",
+      "sha256": "572f5ad52f9fe3cbb4a4a2f63690719a5fbcb3e360e7ce1f077c049b38ac6281",
       "source": "src/long_horizon/controller.py",
       "source_sha256": "a2a623bbcc31fb6a9b36bf245bc7bee34d4ea6a2033c15a96786ef62082a3471"
     },
@@ -181,7 +183,7 @@
       "source_sha256": "957cd0fe1db81fcafd3b86fe5de0d17a30dc1c4ef973fe768efe011a69ed8889"
     },
     "jiuwenswarm/lh/file_artifacts.py": {
-      "sha256": "0bc5a9838854f9b3fa9b4211aff9db303d64ca1fb2d2d05e5c69db0816b41fd1",
+      "sha256": "46d62f8b6743c8f6a313dcbc1058d8ae367c62e9fdf708acd1873497f265bc04",
       "source": "src/long_horizon/file_artifacts.py",
       "source_sha256": "af1863a662a8254bb5165dd7178a23b6151386563fca17b3f555b706c509d6d9"
     },
@@ -266,17 +268,17 @@
       "source_sha256": "daf99f95e4757619cd54609f68e664270ead043b2e8f86b1021c22b790285539"
     },
     "jiuwenswarm/lh/plugins/jiuwen.py": {
-      "sha256": "b48577422f4f5a235770f6e14ed7655223fb1475184d669286919752cf2b909d",
+      "sha256": "6c0cd99681c2416fb35e92b0952ba1854364b81b792c51f089ec513bfcc34add",
       "source": "src/long_horizon/plugins/jiuwen.py",
       "source_sha256": "9b0a78c6b9f13fbc321776286f0875303ff5cfe928000603740215c26311253d"
     },
     "jiuwenswarm/lh/plugins/native.py": {
-      "sha256": "6f535a746d461ff3a1a2bd62cbed6e4d91a0400e750b76501bb860229c77a459",
+      "sha256": "90dc07606e41b6e9b828df9f60c9a3fea14e0b48aa70a4236c2dde0ba77718b5",
       "source": "src/long_horizon/plugins/native.py",
       "source_sha256": "6f535a746d461ff3a1a2bd62cbed6e4d91a0400e750b76501bb860229c77a459"
     },
     "jiuwenswarm/lh/plugins/native_checkpoint.py": {
-      "sha256": "17bde8df0967100c625dfb32ea7c42e6605c12ec08b851038280c26544186c27",
+      "sha256": "089daf75fac2a70b2c126c1533ddb2a3165743e1d4bbd2bc1ed94fa3c80100b6",
       "source": "src/long_horizon/plugins/native_checkpoint.py",
       "source_sha256": "1c30c1f79616950e27a4e10ded46bb7a84887e869ffae65955931311322771b1"
     },
@@ -316,7 +318,7 @@
       "source_sha256": "187499a4b9ef5e1fffeecc96d5b29f02d9ce51a5b0c0a38bfc4513f7760713a0"
     },
     "jiuwenswarm/lh/public_review.py": {
-      "sha256": "175c9b7e3943fe08c8d447b3911efa67d77bee95575d13bcab6ffbc4bcd77fab",
+      "sha256": "a79dc69063e5ae0e7ae0e43aaf81a23a03a3bc81971b4c568f398579d22535ff",
       "source": "src/long_horizon/public_review.py",
       "source_sha256": "175c9b7e3943fe08c8d447b3911efa67d77bee95575d13bcab6ffbc4bcd77fab"
     },
@@ -369,7 +371,7 @@
       "sha256": "67351d15dfb32d029b453692770ca1e764d6c4bd1faf241cbbf36135280968a5"
     },
     "jiuwenswarm/lh/run_json.py": {
-      "sha256": "735463d2e1bcc53d95a406c57230edc1442bdc38f1863f3fb5b39ae00918c275"
+      "sha256": "d8af64f6f1a597e9e79b2a907bfd44d5326eed52b87e7097a2d09ba9e446dcea"
     },
     "jiuwenswarm/lh/semantic_graph.py": {
       "sha256": "307f63c1ebc9a1e46bf8f909f8ac4a94f9bbf9906228103b2af3d289292262a0",
@@ -387,7 +389,7 @@
       "source_sha256": "75159a820e82dd918c3c694ebe6639c425accc8854cbe2d5e17a6b8afcf4c0af"
     },
     "jiuwenswarm/lh/suite.py": {
-      "sha256": "fc055d8844fdb6e94bde961efeb95de09bbd5faf01eda46f54413dcbe1d02d62",
+      "sha256": "96c4ca3d246a4b66915847f235aae543167bbb380905ddcdb99fc4c97d0ef6bf",
       "source": "src/long_horizon/suite.py",
       "source_sha256": "bbcc073b2a38499294d076c0153a1c05c0614b5d15e481ae10ab8de9e60d9f7b"
     },
@@ -453,7 +455,7 @@
       "source_sha256": "2f33477bccb79deac95e592069fc765dfc6d1e5c24035e4e666f95f3d8c1a765"
     },
     "jiuwenswarm/long_horizon/clarification/event_evidence.py": {
-      "sha256": "f691274336b4acd9cd987f2c799b631f01c5a16cff6c7ce83643f811077c187c",
+      "sha256": "6a7f2be9ca4ff7c999622933ca2631fb9f3b59fda96ed955fac318e0ec5b12cf",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/event_evidence.py",
       "source_sha256": "f691274336b4acd9cd987f2c799b631f01c5a16cff6c7ce83643f811077c187c"
     },
@@ -463,7 +465,7 @@
       "source_sha256": "5ed82bc991289844cfeb32a966582a5098dac289fc369bdc6ee749c919145af9"
     },
     "jiuwenswarm/long_horizon/clarification/model.py": {
-      "sha256": "3152e70c1cad5c2bad407c875e8da1ff4d00224518955a9d3aaac48d3e63faf4",
+      "sha256": "44f5bdfdbbd00e8945f01cee327237b4db15b03c49dec583073abd9cb8ccb6be",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/model.py",
       "source_sha256": "142d86aad72cd7e3438e2d36174c3fda5c412592691afb4f15f4c134cb61c897"
     },
@@ -571,7 +573,7 @@
       "source_sha256": "f68c8600e457e5c237c036a263fc4c17561a3b6a87cd820e093633562aeb1c85"
     },
     "jiuwenswarm/long_horizon/pact/long_horizon_evidence.py": {
-      "sha256": "5f289f4f38d3b337fa316dc6de8edd263a78e947832fb005cdc6165772959663",
+      "sha256": "4990cb7cde2a0afd42f55573270625b2282de0009c4298e3fb7f536814ebb82e",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/pact/long_horizon_evidence.py",
       "source_sha256": "0db97439974cc6e2a948263f1a1929d65a61bc027a09ee0c71057fd203c18c96"
     },

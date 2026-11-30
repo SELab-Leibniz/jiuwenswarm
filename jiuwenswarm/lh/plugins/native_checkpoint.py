@@ -23,7 +23,12 @@ from pydantic import TypeAdapter
 
 from ..capacity import scaled
 from ..planning_checkpoint import NativeArtifactInvalid, PlanningCheckpointError
-from ..public_review import PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS, PublicModelOutputStop, PublicTransportStop
+from ..public_review import (
+    PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS,
+    PublicModelOutputStop,
+    PublicTransportStop,
+    mark_public_failure,
+)
 from ..reviewer_execution import NonDegradableIntegrityError
 from ..side_calls import SideCallIntegrityError, view_identity
 
@@ -364,10 +369,41 @@ class NativeStageRunner:
         self.public_concurrency = max(1, int(public_concurrency))
         self.public_review_started = False
         self.public_review_completed: set[str] = set()
+        self._public_lane_runners: list[Any] = []
         self.goal = None
         from ..planning_calls import PlanningCalls
 
         self.calls = PlanningCalls(context.session_dir, checkpoint.binding, context.deadline)
+
+    @property
+    def public_supplement_metrics(self) -> dict[str, int]:
+        """Aggregate the real child-lane counters, never the parent facade.
+
+        Concurrent criteria each own a fresh native model. The parent runner is
+        not where supplementary calls happen, so summing ``self.runner`` alone
+        reports zero. The serial path reuses ``self.runner`` and is counted
+        once. Values remain nonnegative bounded integers at this boundary.
+        """
+        runners: list[Any] = []
+        seen: set[int] = set()
+        for candidate in (self.runner, *self._public_lane_runners):
+            if id(candidate) in seen:
+                continue
+            seen.add(id(candidate))
+            runners.append(candidate)
+        attempts = 0
+        new_files = 0
+        for runner in runners:
+            metrics = getattr(runner, "public_supplement_metrics", None)
+            if not isinstance(metrics, dict):
+                continue
+            value = metrics.get("attempts")
+            if type(value) is int and 0 <= value <= 100_000:
+                attempts += value
+            value = metrics.get("new_files")
+            if type(value) is int and 0 <= value <= 100_000:
+                new_files += value
+        return {"attempts": min(attempts, 100_000), "new_files": min(new_files, 100_000)}
 
     def public_identity(self, prompt, criterion):
         # Exact public augmentation in the pinned native model. Binding also
@@ -478,7 +514,9 @@ class NativeStageRunner:
             validate(value)
         except (ValueError, TypeError) as exc:
             if invalid_is_fatal:
-                raise NativeArtifactInvalid("native public verification did not pass its own contract") from exc
+                error = NativeArtifactInvalid("native public verification did not pass its own contract")
+                mark_public_failure(error, phase="aggregate", stop_class="artifact_invalid")
+                raise error from exc
             # The service may perform additional sanitation/correction. An
             # invalid raw result must never become a completed checkpoint.
             return value, usage
@@ -573,12 +611,14 @@ class NativeStageRunner:
                 raise
             if proof["reason"] == _REPEATED_OUTPUT_REASON:
                 failure.public_model_output_stop = PublicModelOutputStop(criterion.id, proof)
+                mark_public_failure(failure, phase="aggregate", stop_class="artifact_invalid")
                 raise
             review_deadline = self.context.deadline - PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
             if review_deadline - time.time() <= 5:
                 failure.public_transport_stop = PublicTransportStop(
                     "public_transport_retry_no_time", criterion.id, proof
                 )
+                mark_public_failure(failure, phase="aggregate", stop_class="unknown")
                 raise
             # Exactly one extra call, still admitted by the public native API.
             # Its local investigation/synthesis session variables start fresh;
@@ -640,10 +680,12 @@ class NativeStageRunner:
                         receipt["retry_failure"] = retry_proof
                         if retry_proof["reason"] == _REPEATED_OUTPUT_REASON:
                             retry_error.public_model_output_stop = PublicModelOutputStop(criterion.id, retry_proof)
+                            mark_public_failure(retry_error, phase="aggregate", stop_class="artifact_invalid")
                         else:
                             retry_error.public_transport_stop = PublicTransportStop(
                                 "public_transport_retry_exhausted", criterion.id, proof, retry_proof
                             )
+                            mark_public_failure(retry_error, phase="aggregate", stop_class="unknown")
                 raise
             finally:
                 try:
@@ -682,7 +724,16 @@ class NativeStageRunner:
                     candidates.append((priority, index, exc))
         if not candidates:
             return None
-        selected = min(candidates, key=lambda row: (row[0], row[1]))[2]
+        priority, selected_index, selected = min(candidates, key=lambda row: (row[0], row[1]))
+        # The native layer knows a singleton's synthetic ``ac1`` only. The outer
+        # scheduler stamps the original 1-based criterion index here, on the
+        # selected leaf, so cached/TaskGroup rewrapping cannot lose it.
+        mark_public_failure(
+            selected,
+            phase=getattr(selected, "public_review_phase", "unknown"),
+            stop_class=getattr(selected, "public_review_stop_class", "unknown"),
+            criterion_index=selected_index,
+        )
         for _, index, exc in candidates:
             if exc is selected:
                 continue
@@ -794,6 +845,7 @@ class NativeStageRunner:
                         if root in roots:
                             raise PlanningCheckpointError("public criterion runners must have disjoint native roots")
                         roots[root] = index
+                        self._public_lane_runners.append(child)
                 return child
 
             def valid(value):

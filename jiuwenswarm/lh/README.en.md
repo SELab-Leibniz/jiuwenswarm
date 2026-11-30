@@ -21,6 +21,10 @@ S0 or the candidate before applying. It then checks the Git-visible file bytes,
 executable bits and symlink targets against the candidate tree and records it in
 the `lh.finished` payload as `verified_workspace_tree`. A caller already at that
 tree needs no second patch. Partial exports retain a null verified tree.
+When a mandatory public review is closed, the same event adds a fixed-shape
+`public_review` block (schema, phase, stop class, original 1-based ordinal,
+completed/required counts and supplement counters). No criterion ID is
+projected. Payloads without that stage keep their previous keys.
 
 The default `suite` workflow freezes S0, runs P0, investigates the original
 requirements on S0, constructs a Goal Contract and Initial Plan, runs P1, and
@@ -35,6 +39,17 @@ can be compared at several checkpoints, with candidate differences and reference
 availability recorded separately. Native transport keeps bounded in-memory
 events and complete safe event records, and isolates read-only stage state,
 logs and caches from the frozen source view.
+
+Native public verification may make one targeted evidence supplement per
+criterion phase. It can read only public files already discovered by a
+successful grep in that same phase, still present in the frozen snapshot and
+not yet read. It reuses the existing investigation session, tool-free synthesis
+session, original deadline and admission; only the new evidence delta is
+appended to the existing tool-free synthesis session. Consumption is recorded
+before the call in the stable Work session namespace, so a fresh native attempt
+UUID cannot replay the same immutable criterion phase. A wrong binding or unsafe
+store fails closed. Ordinary JSON/schema/coverage repairs do not trigger it, and
+unknown exceptions are not retried.
 
 Chrys/ACP backends, external SDK drivers, benchmark launchers, C7 and public-CA
 overlays remain in the controller repository. The embedded package includes the

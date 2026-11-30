@@ -14,6 +14,14 @@ suite 支持以下流程：
 - 交付预留时间、检查生命周期、候选归档，以及基于完整需求的提前验收审计。
 - 公开参考程序的多检查点比较；参考不可用、候选差异与可信回执分别记录。
 - 原生事件的有界保留、内存压力证据、只读阶段的状态与日志隔离，以及 shell 进程终止保护。
+- 原生公开验证在同一 criterion、同一 generation/review 阶段内最多一次定向补证：只允许读取本阶段成功 grep
+  已发现、仍在冻结快照内且尚未读取的公开文件；补证复用原调查/无工具综合会话、原截止时间和既有准入，
+  新证据只把增量块追加到既有综合会话并受独立上限保护；消费标志在调用前写入稳定的 Work 会话命名空间，
+  UUID 变化不会重放同一不可变 criterion 阶段，绑定错误或不安全存储会 fail closed。普通
+  JSON/schema/coverage 修复不会触发补证，未知异常不重试。
+- 强制公开复审未能完成并关闭时，`lh.finished` 的 `public_review` 块只携带原始 1-based criterion 序号、
+  generation/review/aggregate/unknown 阶段、封闭的停止子类、已完成/必需数量和补证指标；不输出
+  `criterion_id`，也不包含模型理由、路径、命令、文件内容、凭据或逐步推理。
 
 使用 `--work-id` 与 `--expected-revision` 可以续跑已保存的原生 suite Work。
 如果当前候选有符合条件的公开检查失败，控制器会把用例、检查点和复现方法交给
@@ -48,6 +56,8 @@ jiuwenswarm-process --run-json /tmp/jiuwenswarm_run.json --lh [控制器参数..
 - 控制器在工作区的私有副本里运行，`.pact` 账本和角色 worktree 不进入原仓库；结束后只把导出的
   候选补丁写回原工作区，由调用方采集 diff。对已验收的候选，写回前核对工作区仍与 S0 或候选一致，
   写回后逐项核对文件内容、可执行位和符号链接目标。`lh.finished` 事件的 `verified_workspace_tree` 字段记录核对通过的 Git 树。
+  强制公开复审被关闭时，同一事件另带固定字段的 `public_review` 块（schema、阶段、停止子类、原始序号、
+  完成/必需数量和补证计数），不输出 `criterion_id`；旧 payload 在无该阶段时保持原键集合。
   工作区已包含相同候选时直接返回，部分候选仍可导出供外部评分，该字段为 `null`。
 - 标准输出仍是机器协议 JSONL：启动时一条 `lh.enabled` 事件（启用证据，含 workflow、预算、
   控制器输出目录），结束时一条 `lh.finished` 事件（stop_reason、应用的文件），最后一条

@@ -137,11 +137,27 @@ def _incomplete_public_review(value: dict[str, Any]) -> PublicReviewProgress | N
     verification = value.get("public_verification")
     degradation = verification.get("degradation") if isinstance(verification, dict) else None
     detail = degradation.get("detail") if isinstance(degradation, dict) else ""
+    degradation = degradation if isinstance(degradation, dict) else None
+
+    def integer(name: str) -> int:
+        raw = degradation.get(name) if isinstance(degradation, dict) else None
+        return raw if type(raw) is int and raw >= 0 else 0
+
+    phase = degradation.get("phase") if isinstance(degradation, dict) else None
+    stop_class = degradation.get("stop_class") if isinstance(degradation, dict) else None
+    index = degradation.get("criterion_index") if isinstance(degradation, dict) else None
     return PublicReviewProgress(
         started=True,
         reason=reason,
         detail=str(detail or "")[:1000],
-        degradation=degradation if isinstance(degradation, dict) else None,
+        degradation=degradation,
+        phase=phase if isinstance(phase, str) else "unknown",
+        stop_class=stop_class if isinstance(stop_class, str) else "unknown",
+        criterion_index=index if type(index) is int and 1 <= index <= 100_000 else None,
+        supplement_attempts=integer("supplement_attempts"),
+        supplement_new_files=integer("supplement_new_files"),
+        completed_count=integer("completed_count"),
+        required_count=integer("required_count"),
     )
 
 

@@ -23,6 +23,8 @@ from ..public_review import (
     PublicTransportStop,
     capacity_os_error,
     clear_public_review,
+    mark_public_failure,
+    public_failure_metadata,
     recoverable_public_review_error,
     set_public_review,
 )
@@ -58,8 +60,38 @@ class PublicRepairCap:
             )
         return self._inner.admit(stage)
 
+    def try_admit_optional(self, stage: str) -> Any:
+        """Forward an atomic optional reservation without a shared refusal.
+
+        The repair cap is a local scheduling policy. When it refuses, the call
+        is skipped exactly like an inner capacity refusal; it never writes
+        ``refused`` on this wrapper or the inner shared admission and never
+        appends to the shared mandatory-repair ``capped`` evidence. Successful
+        tickets remain the inner object's real tickets and are finished there.
+        """
+        match = _PUBLIC_ATTEMPT.search(stage)
+        if match is not None and int(match.group(1)) > self._attempts:
+            return None
+        optional = getattr(self._inner, "try_admit_optional", None)
+        return optional(stage) if callable(optional) else None
+
+    @property
+    def supports_optional_admission(self) -> bool:
+        """Expose whether the wrapped admission can reserve an optional call.
+
+        ``try_admit_optional`` exists unconditionally for wrapper composition,
+        so callers must not treat its mere presence as inner capability.
+        """
+        return callable(getattr(self._inner, "try_admit_optional", None))
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+    @property
+    def refused(self) -> str | None:
+        # Read-only delegation prevents the wrapper's __getattr__ from growing
+        # a shadow attribute that hides another lane's real refusal.
+        return getattr(self._inner, "refused", None)
 
 
 class NativeArtifacts:
@@ -351,7 +383,21 @@ class NativeClarification(SideCalls):
                 completed = ()
         if not completed:
             completed = tuple(getattr(runner, "public_review_completed", ()) or ())
-        return replace(base, started=entered or bool(completed), completed_criteria=completed)
+        metrics = getattr(runner, "public_supplement_metrics", None)
+        if not isinstance(metrics, dict):
+            metrics = getattr(getattr(runner, "runner", None), "public_supplement_metrics", None)
+        metrics = metrics if isinstance(metrics, dict) else {}
+        attempts = metrics.get("attempts")
+        new_files = metrics.get("new_files")
+        return replace(
+            base,
+            started=entered or bool(completed),
+            completed_criteria=completed,
+            supplement_attempts=attempts if type(attempts) is int and attempts >= 0 else 0,
+            supplement_new_files=new_files if type(new_files) is int and new_files >= 0 else 0,
+            completed_count=len(completed),
+            required_count=len(criteria),
+        )
 
     def _recoverable_public_review(
         self,
@@ -365,14 +411,37 @@ class NativeClarification(SideCalls):
         reason: str,
         detail: str,
         degradation: dict[str, Any],
+        failure: BaseException | None = None,
     ) -> None:
         progress = self._review_progress(runner, prompt, criteria, base, entered=entered)
+        phase, stop_class, index = public_failure_metadata(failure)
+        criterion_id = None
+        if index is not None and 1 <= index <= len(criteria):
+            candidate = getattr(criteria[index - 1], "id", None)
+            if isinstance(candidate, str) and candidate:
+                criterion_id = candidate
+        degradation = {
+            **degradation,
+            "criterion_index": index,
+            "phase": phase,
+            "stop_class": stop_class,
+            "supplement_attempts": progress.supplement_attempts,
+            "supplement_new_files": progress.supplement_new_files,
+            "completed_count": progress.completed_count if progress.completed_count is not None else len(progress.completed_criteria),
+            "required_count": progress.required_count if progress.required_count is not None else len(progress.required_criteria),
+        }
         progress = replace(
             progress,
             reason=reason,
             detail=detail,
             refused=bool(getattr(context.admission, "refused", None)),
             degradation=degradation,
+            criterion_index=index,
+            criterion_id=criterion_id,
+            phase=phase,
+            stop_class=stop_class,
+            completed_count=degradation["completed_count"],
+            required_count=degradation["required_count"],
         )
         set_public_review(progress)
         self.public_verification_degradation = degradation
@@ -425,6 +494,7 @@ class NativeClarification(SideCalls):
         reason, detail = "", ""
         transport_stop = None
         model_output_stop = None
+        failure: BaseException | None = None
         if remaining is not None and remaining <= 0:
             reason = "no_time_before_planning_deadline"
         else:
@@ -451,25 +521,36 @@ class NativeClarification(SideCalls):
                 if complete_review_required:
                     # An outer planning timeout arrives as cancellation. Keep
                     # the call-local progress so the suite can tell this apart
-                    # from a timeout before the review stage was entered.
+                    # from a timeout before the review stage was entered. A
+                    # cancellation/timeout is never attributed to one criterion.
                     set_public_review(self._review_progress(runner, prompt, criteria, base, entered=True))
                 raise
             except NativeArtifactInvalid as exc:
+                failure = mark_public_failure(
+                    exc, phase="aggregate", stop_class="artifact_invalid",
+                )
                 reason, detail = "invalid_public_verification_artifact", str(exc)
             except PlanningCheckpointError:
                 raise
             except Exception as exc:
                 if isinstance(exc, self._integrity_errors()):
                     raise
+                failure = exc
                 detail = f"{type(exc).__name__}: {exc}"
                 if capacity_os_error(exc) is not None:
                     reason = "storage_capacity"
                 elif isinstance(exc, self._public_evidence_unavailable):
                     reason = "public_evidence_unavailable"
+                    mark_public_failure(exc, phase="unknown", stop_class="evidence_unavailable")
                 elif cap.capped:
                     reason = "repair_cap_reached"
+                    mark_public_failure(exc, phase="aggregate", stop_class="artifact_invalid")
                 elif isinstance(exc, TimeoutError):
+                    # A real timeout is not attributable to one criterion.
                     reason = "timeout_before_planning_deadline"
+                    mark_public_failure(
+                        exc, phase="unknown", stop_class="unknown", clear_index=True,
+                    )
                 elif isinstance(exc, OSError):
                     # Permission, path and other filesystem integrity failures
                     # are not volume capacity and must stay fail-closed.
@@ -480,23 +561,30 @@ class NativeClarification(SideCalls):
                         if getattr(context.admission, "refused", None)
                         else "native_repair_exhausted"
                     )
+                    mark_public_failure(exc, phase="unknown", stop_class="unknown")
                 elif isinstance(stop := getattr(exc, "public_model_output_stop", None), PublicModelOutputStop):
                     model_output_stop = stop
                     reason = stop.failure["reason"]
                     detail = f"{stop.failure['stage']}: {stop.failure['field']} repeated {stop.failure['repeat_count']} times"
+                    mark_public_failure(exc, phase="aggregate", stop_class="artifact_invalid")
                 elif isinstance(stop := getattr(exc, "public_transport_stop", None), PublicTransportStop):
                     transport_stop = stop
                     reason = stop.reason
                     terminal = stop.retry_failure or stop.parent
                     detail = f"{terminal['stage']}: {terminal['reason']}"
+                    mark_public_failure(exc, phase="aggregate", stop_class="unknown")
                 else:
                     reason = "invalid_public_verification_artifact"
+                    mark_public_failure(exc, phase="unknown", stop_class="unknown")
         degradation = {
             "reason": reason,
             "detail": detail[:1000],
             "capped_stages": list(cap.capped),
             "attempts_per_stage": PUBLIC_VERIFICATION_ATTEMPTS,
         }
+        if failure is not None:
+            phase, stop_class, index = public_failure_metadata(failure)
+            degradation.update({"phase": phase, "stop_class": stop_class, "criterion_index": index})
         if model_output_stop is not None:
             degradation["model_output"] = asdict(model_output_stop)
         if transport_stop is not None:
@@ -512,6 +600,7 @@ class NativeClarification(SideCalls):
                 reason=reason,
                 detail=detail,
                 degradation=degradation,
+                failure=failure,
             )
         self.public_verification_degradation = degradation
         # Same contract as a profile without a frozen public-check command:

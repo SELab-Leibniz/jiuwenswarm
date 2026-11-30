@@ -100,7 +100,7 @@ from .ports import ArtifactStore, ClarificationContext, ExecutionBinding, Plugin
 from .process_termination import terminate_check_processes
 from .progress import ReviewProgressGuard
 from .public_reference_evidence import recorded_reference_checks
-from .public_review import PublicReviewProgress, public_review_failure
+from .public_review import PublicReviewProgress, public_review_failure, review_diagnostics
 from .review_admissions import (
     MAX_WORKER_REPAIR_ROUNDS,
     WORKER_REPAIR_SCHEMA,
@@ -523,6 +523,7 @@ class _Invocation:
     failure: dict[str, object] | None = None
     budget_detail: str | None = None
     public_review_basis_sha256: str | None = None
+    public_review: PublicReviewProgress | None = None
     p0_ran: bool = False
     clarification_calls: list[str] = field(default_factory=list)
     driver_result: BenchResult | None = None
@@ -574,6 +575,7 @@ class BenchmarkOutcome:
     candidate_available: bool = False
     fixed_window_wait_revision: int | None = None
     public_review_basis_sha256: str | None = None
+    public_review_diagnostics: dict[str, object] | None = None
 
 
 async def _ignore_update(_update: object) -> None:
@@ -776,6 +778,7 @@ class LongHorizonBenchmark:
                 self._invocation.stop_reason,
                 state.work_id if state is not None else None,
                 False,
+                public_review_diagnostics=self._public_review_diagnostics(),
             )
         if args.external_live_workdir is not None:
             state = self._invocation.state
@@ -787,6 +790,7 @@ class LongHorizonBenchmark:
                 state is not None and state.candidate is not None,
                 self._invocation.fixed_window_wait_revision,
                 self._invocation.public_review_basis_sha256,
+                self._public_review_diagnostics(),
             )
         publish = asyncio.create_task(asyncio.to_thread(self._publish, runtime, output, frozen))
         try:
@@ -806,6 +810,7 @@ class LongHorizonBenchmark:
             self._invocation.stop_reason,
             state.work_id if state is not None else None,
             self._candidate_available,
+            public_review_diagnostics=self._public_review_diagnostics(),
         )
 
     async def _execute_with_finish_boundary(self, runtime: WorkRuntime, output: Path) -> dict[str, object] | None:
@@ -2934,6 +2939,7 @@ class LongHorizonBenchmark:
                 # prepare/review again from the same frozen S0.
                 attempts = cast(list[object], self._progress(state).get("clarification_attempts", []))
                 self._invocation.stop_reason = progress.reason or "incomplete"
+                self._invocation.public_review = progress
                 state = runtime.update_advisory(
                     state.work_id,
                     expected_revision=state.revision,
@@ -3419,6 +3425,13 @@ class LongHorizonBenchmark:
         self._invocation.state = state
         return state
 
+    def _public_review_diagnostics(self) -> dict[str, object] | None:
+        """Bounded, free-text-free attribution for the mandatory review."""
+        progress = self._invocation.public_review
+        if progress is None or not progress.started:
+            return None
+        return review_diagnostics(progress)
+
     def _public_review_receipt(self, progress: PublicReviewProgress) -> dict[str, object]:
         receipt = progress.receipt()
         budget = self._budget.snapshot() if self._budget is not None else {}
@@ -3467,6 +3480,8 @@ class LongHorizonBenchmark:
         attempts = cast(list[object], self._progress(state).get("clarification_attempts", []))
         attempt = self._public_review_attempt(exc, admission=admission)
         progress = public_review_failure(exc)
+        if progress is not None:
+            self._invocation.public_review = progress
         if isinstance(exc, self._artifacts.stopped):
             reason = "invocation_stopped"
         elif progress is not None:

@@ -49,6 +49,14 @@ class ClarificationStopped(SideCallBudgetExhausted):
     """The invocation owner requested a stop; no further side call is admitted."""
 
 
+def _optional_stop(message: str) -> ClarificationStopped:
+    """A typed stop that cannot be mistaken for an ordinary capacity refusal."""
+    stop = ClarificationStopped(message)
+    stop.optional_stop = True
+    return stop
+
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -306,6 +314,64 @@ class BenchSideCallAdmission:
         if call_id is None:
             self.refused = stop
             raise SideCallBudgetExhausted(f"clarification side call {stage} refused by the trial budget: {stop}")
+        self.admitted.append(stage)
+        return SideCallTicket(call_id, timeout)
+
+    def _optional_hard_limit(self, stop: str, stage: str) -> SideCallBudgetExhausted:
+        """Keep the authoritative deadline reason instead of a bare timeout."""
+        limit = SideCallBudgetExhausted(
+            f"optional clarification side call {stage} refused by the trial budget: {stop}"
+        )
+        limit.hard_deadline = True
+        limit.stop_reason = stop
+        return limit
+
+    def raise_if_optional_stopped(self, stage: str) -> None:
+        """Surface an authoritative stop/deadline before an optional skip.
+
+        Role/candidate reservations and capacity refusals are local scheduling
+        decisions and stay silent here. Only a user stop or the real trial/stage
+        absolute deadline is raised.
+        """
+        if self._stop_requested():
+            raise _optional_stop("invocation stop requested before an optional clarification side call")
+        stop = self._budget.stop_reason(self._deadline, purpose=f"clarification:{stage}")
+        if stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
+            raise self._optional_hard_limit(stop, stage)
+
+    def try_admit_optional(self, stage: str) -> SideCallTicket | None:
+        """Atomically reserve an optional call, or return a local capacity skip.
+
+        This is intentionally not an advisory probe followed by ``admit``: the
+        durable budget performs the check and reservation under its own lock. A
+        refusal leaves ``refused`` and the admitted/refusal counters untouched so
+        another lane's recorded stop remains authoritative. A genuine invocation
+        stop or absolute trial/window deadline still raises its typed reason.
+        """
+        if self._stop_requested():
+            raise _optional_stop("invocation stop requested before an optional clarification side call")
+        request = TurnRequest(
+            role="reviewer",
+            prompt=stage,
+            workdir=self._workdir,
+            timeout_seconds=self._budget.config.turn_timeout_seconds,
+            deadline=self._deadline,
+        )
+        call_id, timeout, stop = self._budget.start_call(
+            request, adapter_id=self._adapter_id, purpose=f"clarification:{stage}", deadline=self._deadline,
+        )
+        if call_id is None:
+            # A stop that arrived during the atomic attempt still outranks an
+            # ordinary capacity refusal. The authoritative deadline reason also
+            # stays typed; only capacity/reservations become local skips.
+            if self._stop_requested():
+                raise _optional_stop("invocation stop requested during optional clarification admission")
+            if stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
+                raise self._optional_hard_limit(stop, stage)
+            return None
+        if self._stop_requested():
+            self._budget.finish_call(call_id, status="error", detail="invocation stop requested")
+            raise _optional_stop("invocation stop requested after optional clarification admission")
         self.admitted.append(stage)
         return SideCallTicket(call_id, timeout)
 

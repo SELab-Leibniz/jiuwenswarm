@@ -221,7 +221,11 @@ def load_plugin(options: argparse.Namespace) -> Any:
 
 async def run_command(options: argparse.Namespace) -> int:
     outcome = await run_controller(options)
-    sys.stdout.write(json.dumps(asdict(outcome), default=str) + "\n")
+    payload = asdict(outcome)
+    # The direct --lh stdout keeps its pre-change shape. The new bounded public
+    # review metadata is part of the --run-json lh.finished projection only.
+    payload.pop("public_review_diagnostics", None)
+    sys.stdout.write(json.dumps(payload, default=str) + "\n")
     return outcome_exit_code(outcome)
 
 
