@@ -22,11 +22,16 @@ pytest.importorskip(
 
 from jiuwenswarm.long_horizon.clarification import types
 from jiuwenswarm.long_horizon.clarification.public_checkpoint import PublicCriterionStore
+from jiuwenswarm.long_horizon.clarification.model import role_call_limit
 from jiuwenswarm.long_horizon.clarification.service import validate_pact_runtime_input
 from jiuwenswarm.long_horizon.clarification.verification import PublicVerification
 
 from jiuwenswarm.lh.planning_checkpoint import PlanningCheckpoint, PlanningCheckpointError
-from jiuwenswarm.lh.plugins.native_checkpoint import NativeStageRunner, owned_file
+from jiuwenswarm.lh.plugins.native_checkpoint import (
+    NativeStageRunner,
+    _optional_guard_required,
+    owned_file,
+)
 from jiuwenswarm.lh.side_calls import view_identity
 
 
@@ -218,6 +223,40 @@ def fixture(tmp_path, *, binding="same-work", stop=None, independent=True, ordin
 
 def criteria():
     return tuple(types.PactAcceptanceCriterion(id=f"ac{i}", text=f"Public criterion {i}") for i in (1, 2))
+
+
+def test_optional_guard_distinguishes_absent_admission_from_opaque_and_uncapped():
+    """An old context has no admission; a supplied opaque one is not uncapped."""
+    explicit_none = SimpleNamespace(budget=SimpleNamespace(config=SimpleNamespace(max_role_calls=None)))
+    assert _optional_guard_required(None) is False
+    assert _optional_guard_required(SimpleNamespace()) is True
+    assert _optional_guard_required(SimpleNamespace(budget=SimpleNamespace(config=SimpleNamespace()))) is True
+    assert _optional_guard_required(explicit_none) is False
+    assert _optional_guard_required(SimpleNamespace(role_call_limit_known=True)) is True
+    assert _optional_guard_required(
+        SimpleNamespace(role_call_limit_known=False, budget=explicit_none.budget)
+    ) is True
+    assert _optional_guard_required(SimpleNamespace(role_call_limit_known=True, role_call_limit=5)) is True
+    assert _optional_guard_required(SimpleNamespace(role_call_limit_known=True, role_call_limit=None)) is False
+
+
+def test_role_call_limit_requires_a_present_configuration_key():
+    """Only a present ``max_role_calls=None`` proves an explicitly uncapped trial."""
+    assert role_call_limit(None) == (False, None)
+    assert role_call_limit(SimpleNamespace()) == (False, None)
+    assert role_call_limit(SimpleNamespace(budget=SimpleNamespace(config=SimpleNamespace()))) == (False, None)
+    assert role_call_limit(
+        SimpleNamespace(budget=SimpleNamespace(config=SimpleNamespace(max_role_calls=None)))
+    ) == (True, None)
+    assert role_call_limit(
+        SimpleNamespace(budget=SimpleNamespace(config=SimpleNamespace(max_role_calls=5)))
+    ) == (True, 5)
+    assert role_call_limit(SimpleNamespace(role_call_limit_known=True)) == (False, None)
+    assert role_call_limit(
+        SimpleNamespace(role_call_limit_known=False, budget=SimpleNamespace(
+            config=SimpleNamespace(max_role_calls=None)
+        ))
+    ) == (False, None)
 
 
 @pytest.mark.asyncio

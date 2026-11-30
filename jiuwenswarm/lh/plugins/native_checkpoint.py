@@ -48,18 +48,12 @@ def _optional_guard_required(admission: Any) -> bool:
     """
     if admission is None:
         return False
-    known = getattr(admission, "role_call_limit_known", None)
-    if known is True:
-        return getattr(admission, "role_call_limit", None) is not None
-    budget = getattr(admission, "budget", None)
-    if budget is None:
-        budget = getattr(admission, "_budget", None)
-    if budget is None:
-        return True
-    config = getattr(budget, "config", None)
-    if config is None:
-        return True
-    return getattr(config, "max_role_calls", None) is not None
+    # The native clarification package owns the one budget-accessor policy.
+    # Import lazily so the portable suite remains importable without it.
+    from jiuwenswarm.long_horizon.clarification.model import role_call_limit
+
+    known, limit = role_call_limit(admission)
+    return not (known and limit is None)
 
 
 def owned_file(root: Path, path: Path, *, limit: int | None = None) -> bytes:
@@ -849,10 +843,10 @@ class NativeStageRunner:
         roots: dict[str, int] = {}
         order = iter(range(1, count + 1))
         # Fresh per-call completion evidence, never the aggregate runner set.
-        # A criterion leaves this set only after its validated reviewed
+        # A criterion joins this set only after its validated reviewed
         # checkpoint is returned (cache hits included).
         finished: set[str] = set()
-        guard_required = _optional_guard_required(self.context.admission)
+        guard_required = _optional_guard_required(getattr(self.context, "admission", None))
         guard_bindings: dict[int, tuple[Any, Any]] = {}
 
         def bind_child_guard(child: Any, guard: Any) -> None:

@@ -1000,6 +1000,9 @@ class _OptionalContractAdmission:
     """Admit ordinary calls, but fail the optional reservation internally."""
 
     supports_optional_admission = True
+    # Deliberately uncapped: this double injects a fault after admission.
+    role_call_limit_known = True
+    role_call_limit = None
 
     def __init__(self, error: BaseException) -> None:
         self.error = error
@@ -1691,6 +1694,52 @@ def test_finite_legacy_pair_projection_skips_when_followers_cannot_be_projected(
     assert legacy.projections == []
     assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
     assert inner.refused is None
+    assert not list(consumption.glob("public-supplement-*.json"))
+    receipt = json.loads(
+        (tmp_path / "model/public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    step = next(step for step in receipt["steps"]
+                if step.get("pair_stop") == "following_projection_unsupported")
+    assert step["reason"] == "capacity"
+
+
+def test_opaque_admission_without_following_projection_skips_generation_supplement(frozen, tmp_path):
+    """An absent projection is not proof of capacity even when the inner budget is uncapped."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(
+        workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"],
+        investigation_grep=["src/api.py", "src/extra.py", "tests/test_api.py"],
+    )
+    budget, inner, admission = _bench_admission(
+        tmp_path, workspace, name="opaque-no-project", max_role_calls=None,
+    )
+
+    class OpaqueNoProject:
+        supports_optional_admission = True
+
+        def __init__(self, wrapped):
+            self._inner = wrapped
+
+        def admit(self, stage):
+            return self._inner.admit(stage)
+
+        def try_admit_optional(self, stage):
+            return self._inner.try_admit_optional(stage)
+
+        def finish(self, ticket, *, status, detail=""):
+            return self._inner.finish(ticket, status=status, detail=detail)
+
+    opaque = OpaqueNoProject(admission)
+    consumption = tmp_path / "consumption"
+    with pytest.raises(PublicEvidenceUnavailable):
+        asyncio.run(model_for(
+            snapshot, worker, tmp_path / "model", admission=opaque,
+            consumption_root=consumption,
+        ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
+    assert inner.refused is None
+    assert len(budget.snapshot()["calls"]) == 2
     assert not list(consumption.glob("public-supplement-*.json"))
     receipt = json.loads(
         (tmp_path / "model/public-stage-public-verification-ac1-0001.json").read_text()

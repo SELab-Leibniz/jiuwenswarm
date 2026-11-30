@@ -280,7 +280,7 @@
       "source_sha256": "6f535a746d461ff3a1a2bd62cbed6e4d91a0400e750b76501bb860229c77a459"
     },
     "jiuwenswarm/lh/plugins/native_checkpoint.py": {
-      "sha256": "2f1673cfc82b5f498cd45339d0f8c0903b9312faf3e5975b269b6b767d095fde",
+      "sha256": "5df9256798993e47a8d080c7a3e85ca839c3e0453e1583df661b8b05ae64cef7",
       "source": "src/long_horizon/plugins/native_checkpoint.py",
       "source_sha256": "1c30c1f79616950e27a4e10ded46bb7a84887e869ffae65955931311322771b1"
     },
@@ -467,7 +467,7 @@
       "source_sha256": "5ed82bc991289844cfeb32a966582a5098dac289fc369bdc6ee749c919145af9"
     },
     "jiuwenswarm/long_horizon/clarification/model.py": {
-      "sha256": "3e3d48d7d47aaaf119c35410de816f0d9b82ec637e84ec8d0331d49c7b72f86b",
+      "sha256": "deb2d33370492451774269e444d779af5fd83876bb15f4ade179d14c5e3f3676",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/model.py",
       "source_sha256": "142d86aad72cd7e3438e2d36174c3fda5c412592691afb4f15f4c134cb61c897"
     },

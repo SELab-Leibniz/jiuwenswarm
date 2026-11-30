@@ -773,6 +773,10 @@ def test_optional_stop_is_not_swallowed_as_a_quiet_skip(frozen, tmp_path):
         timeout_seconds = 30.0
 
     class StoppingAdmission:
+        # Deliberately uncapped; the stop is injected after admission.
+        role_call_limit_known = True
+        role_call_limit = None
+
         def __init__(self):
             self.refused = None
             self.admitted: list[str] = []

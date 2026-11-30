@@ -461,7 +461,9 @@ def _two_lane_payload(criterion: str, command_path: str):
     }
 
 
-async def _run_two_lane_arm(tmp_path: Path, git_repo_factory, *, limit: int | None, hint: bool):
+async def _run_two_lane_arm(
+    tmp_path: Path, git_repo_factory, *, limit: int | None, hint: bool, both_hint: bool = False,
+):
     """Production plugin scheduling, one shared finite ledger, two offline lanes."""
     from jiuwenswarm.long_horizon.clarification import capture_workspace, snapshot_workspace
     from jiuwenswarm.long_horizon.pact.long_horizon_evidence import BenchSideCallAdmission
@@ -497,6 +499,7 @@ async def _run_two_lane_arm(tmp_path: Path, git_repo_factory, *, limit: int | No
     counters: Counter = Counter()
     calls: list[list[str]] = []
     started2, done1 = asyncio.Event(), asyncio.Event()
+    runner = None
 
     async def run(**kwargs):
         output = Path(kwargs["output_dir"])
@@ -511,6 +514,11 @@ async def _run_two_lane_arm(tmp_path: Path, git_repo_factory, *, limit: int | No
         if ordinary and criterion == "ac2":
             started2.set()
             await done1.wait()
+            # Mirror the real owner boundary: the peer is complete only after
+            # its validated reviewed checkpoint returns, not when its last
+            # synthesis text is produced.
+            while runner is not None and "ac1" not in runner.public_review_completed:
+                await asyncio.sleep(0)
         if ordinary and criterion == "ac1":
             await started2.wait()
         counters[criterion, stage, optional] += 1
@@ -518,14 +526,15 @@ async def _run_two_lane_arm(tmp_path: Path, git_repo_factory, *, limit: int | No
         if investigation:
             paths = ["tests/other.py"] if optional else ["src/api.py", "tests/test_api.py"]
             candidates = [] if optional else ["src/api.py", "tests/test_api.py"]
-            if hint and ordinary and criterion == "ac1":
+            if hint and ordinary and (criterion == "ac1" or both_hint):
                 candidates.append("tests/other.py")
             events = _two_lane_events(workspace, grep_paths=candidates, read_paths=paths, session=session)
             final = "inspected public source"
         else:
             path = (
                 "tests/other.py"
-                if criterion == "ac1" and not review and counters[criterion, stage, optional] == 1
+                if (criterion == "ac1" or both_hint) and not review
+                and counters[criterion, stage, optional] == 1
                 else "tests/test_api.py"
             )
             final = json.dumps(_two_lane_payload(criterion, path))
@@ -593,6 +602,19 @@ def test_two_lane_uncapped_retains_optional_supplement(tmp_path, git_repo_factor
     assert arm["reviews"] == 4
     assert arm["supplements"] == 1
     assert arm["markers"] == 1
+
+
+def test_two_lane_cap12_two_hints_only_last_criterion_uses_optional(tmp_path, git_repo_factory):
+    """Both criteria offer a hint; only the last unfinished one may consume it."""
+    arm = asyncio.run(_run_two_lane_arm(
+        tmp_path, git_repo_factory, limit=12, hint=True, both_hint=True,
+    ))
+    assert arm["outcome"] == "ready", arm
+    assert arm["completed"] == {"ac1", "ac2"}
+    assert arm["reviews"] == 4
+    assert arm["supplements"] == 1, arm
+    assert arm["markers"] == 1, arm
+    assert arm["budget_calls"] == 11, arm
 
 
 class _GuardRecorder(ArtifactRunner):

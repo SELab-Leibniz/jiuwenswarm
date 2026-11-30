@@ -306,31 +306,47 @@ def _public_candidates(
     return tuple(candidates)
 
 
-def _role_call_limit(admission: Any) -> tuple[bool, int | None]:
-    """Return whether the original role-call limit is known, and its value.
+_MISSING = object()
 
-    ``known`` is false for a third-party admission that cannot state a limit.
-    A known ``None`` is an explicitly uncapped trial. Both native admission
-    implementations expose a ``BenchBudget`` (directly or as ``_budget``); a
-    wrapper's ``__getattr__`` delegation is intentionally used so the public
-    repair cap needs no model-side special case.
-    """
-    if admission is None:
+
+def _known_limit(limit: Any) -> tuple[bool, int | None]:
+    if limit is _MISSING:
         return False, None
-    budget = getattr(admission, "budget", None)
-    if budget is None:
-        budget = getattr(admission, "_budget", None)
-    if budget is None:
-        return False, None
-    config = getattr(budget, "config", None)
-    if config is None:
-        return False, None
-    limit = getattr(config, "max_role_calls", None)
     if limit is None:
         return True, None
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         return False, None
     return True, limit
+
+
+def role_call_limit(admission: Any) -> tuple[bool, int | None]:
+    """Return whether the original role-call limit is known, and its value.
+
+    ``known`` is false for a third-party admission that cannot state a limit.
+    A present ``None`` is an explicitly uncapped trial. Both native admission
+    implementations expose a ``BenchBudget`` (directly or as ``_budget``); a
+    wrapper's ``__getattr__`` delegation is intentionally used so the public
+    repair cap needs no model-side special case. Only an admission without a
+    limit declaration may fall back to the budget configuration, and only a
+    present configuration key can prove an explicit ``None``.
+    """
+    if admission is None:
+        return False, None
+    try:
+        declared = getattr(admission, "role_call_limit_known", _MISSING)
+        if declared is not _MISSING:
+            if declared is not True:
+                return False, None
+            return _known_limit(getattr(admission, "role_call_limit", _MISSING))
+        budget = getattr(admission, "budget", None)
+        if budget is None:
+            budget = getattr(admission, "_budget", None)
+        config = getattr(budget, "config", None) if budget is not None else None
+        if config is None:
+            return False, None
+        return _known_limit(getattr(config, "max_role_calls", _MISSING))
+    except Exception:
+        return False, None
 
 
 def _remaining_side_calls(admission: Any) -> int | None:
@@ -339,7 +355,7 @@ def _remaining_side_calls(admission: Any) -> int | None:
     Unknown/uncapped budgets return ``None`` and fall back to the atomic
     admission itself.
     """
-    known, limit = _role_call_limit(admission)
+    known, limit = role_call_limit(admission)
     if not known or limit is None:
         return None
     budget = getattr(admission, "budget", None)
@@ -1335,13 +1351,23 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                     # followers must not use the unsafe pair-only fallback. An
                     # explicitly uncapped admission has no finite budget to
                     # overrun; finite and unknown third-party admissions skip.
-                    known, limit = _role_call_limit(admission)
+                    known, limit = role_call_limit(admission)
                     if known and limit is None:
                         pair_stop = project(investigation_stage, synthesis_stage)
                     else:
                         pair_stop = "following_projection_unsupported"
                 else:
                     pair_stop = project(investigation_stage, synthesis_stage)
+            elif following_stages and admission is not None:
+                # No look-ahead at all is not proof of capacity. Only an
+                # explicitly uncapped trial may use the pair-only path; a
+                # finite or opaque admission cannot reserve its mandatory
+                # followers here and must skip the optional pair. A genuinely
+                # absent admission has no governed ledger to project, so the
+                # direct no-admission generation keeps its optional chance.
+                known, limit = role_call_limit(admission)
+                if not (known and limit is None):
+                    pair_stop = "following_projection_unsupported"
             elif remaining is not None and remaining < 2 + len(following_stages):
                 pair_stop = "role_budget_exhausted"
             if pair_stop is not None:
@@ -2090,7 +2116,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
         # criterion. An explicit uncapped trial and an ungoverned direct call
         # retain the existing opportunity; an opaque admission does not stand
         # for proven uncapped capacity while another criterion remains.
-        known, limit = _role_call_limit(self.side_call_admission)
+        known, limit = role_call_limit(self.side_call_admission)
         governed = self.side_call_admission is not None and not (known and limit is None)
         pending = (
             {criterion.id for criterion in acceptance_criteria}
