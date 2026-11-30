@@ -30,13 +30,19 @@ pytest.importorskip(
 
 from jiuwenswarm.long_horizon.clarification import types
 from jiuwenswarm.long_horizon.clarification.budget import SideCallBudgetExhausted, SideCallTicket
+from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable
 from jiuwenswarm.long_horizon.clarification.public_checkpoint import PublicCriterionStore
 from jiuwenswarm.long_horizon.clarification.service import validate_pact_runtime_input
 from jiuwenswarm.long_horizon.clarification.verification import PublicVerification
 
 from jiuwenswarm.lh.planning_checkpoint import PlanningCheckpoint, PlanningCheckpointError
 from jiuwenswarm.lh.plugins.native_checkpoint import NativeStageRunner
-from jiuwenswarm.lh.public_review import public_review_failure, recoverable_public_review_error
+from jiuwenswarm.lh.public_review import (
+    mark_public_failure,
+    public_failure_metadata,
+    public_review_failure,
+    recoverable_public_review_error,
+)
 from jiuwenswarm.lh.side_calls import SideCallIntegrityError, view_identity
 from jiuwenswarm.lh.suite import incomplete_public_review
 
@@ -1184,6 +1190,57 @@ async def test_external_timeout_during_ordinary_failure_stays_timeout(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_external_timeout_clears_inherited_sublane_attribution(tmp_path):
+    """The global timeout terminal owns no criterion phase/class/index."""
+    base = tmp_path / "timeout-stamped-lane"
+    gate = LaneGate(4)
+    hold, sibling_cancelled, block = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    ordinary = PublicEvidenceUnavailable(
+        "ac: no public evidence", stage="public-verification-ac1", reason="no public evidence",
+    )
+    ordinary.public_review_phase = "generation"
+    ordinary.public_review_stop_class = "evidence_unavailable"
+    ordinary.public_criterion_index = 1
+    children = [
+        ArtifactRunner(base / "child-1", tag="v1", failure=ordinary, gate=gate),
+        ArtifactRunner(
+            base / "child-2",
+            tag="v2",
+            gate=gate,
+            wait_after_release=block,
+            hold_cancel=hold,
+            cancel_started=sibling_cancelled,
+        ),
+        ArtifactRunner(base / "child-3", tag="v3", gate=gate, wait_after_release=block, hold_cancel=hold),
+        ArtifactRunner(base / "child-4", tag="v4", gate=gate, wait_after_release=block, hold_cancel=hold),
+    ]
+    cache = lane_cache(base, children, concurrency=4)
+    loop = asyncio.get_running_loop()
+    caught = None
+    try:
+        async with asyncio.timeout(None) as scope:
+            async def director():
+                await gate.ready.wait()
+                gate.release.set()
+                await sibling_cancelled.wait()
+                scope.reschedule(loop.time() + 0.05)
+                await asyncio.sleep(0.3)
+                hold.set()
+
+            helper = asyncio.create_task(director())
+            await cache.generate_public_verification("full prompt", acceptance_criteria=criterion_set())
+    except BaseException as exc:  # noqa: BLE001 - capture the typed timeout
+        caught = exc
+    await helper
+    assert isinstance(caught, TimeoutError)
+    assert public_failure_metadata(caught) == ("generation", "evidence_unavailable", 1)
+    # native.py's global TimeoutError branch.
+    mark_public_failure(caught, phase="unknown", stop_class="unknown", clear_index=True)
+    assert public_failure_metadata(caught) == ("unknown", "unknown", None)
+    assert gate.active == 0
+
+
+@pytest.mark.asyncio
 async def test_nested_timeouts_keep_the_callers_cancel_state_sound(tmp_path):
     base = tmp_path / "nested-timeouts"
     gate = LaneGate(4)
@@ -1572,7 +1629,8 @@ async def test_bounded_verify_gate_degrades_contract_plan_failure_with_real_plug
 
 
 @pytest.mark.asyncio
-async def test_public_review_outer_expiry_joins_every_child(tmp_path, git_repo_factory, monkeypatch):
+@pytest.mark.parametrize("capped", [False, True])
+async def test_public_review_outer_expiry_joins_every_child(tmp_path, git_repo_factory, monkeypatch, capped):
     from jiuwenswarm.long_horizon.clarification import capture_workspace, snapshot_workspace
 
     import jiuwenswarm.lh.plugins.native as native_module
@@ -1618,6 +1676,10 @@ async def test_public_review_outer_expiry_joins_every_child(tmp_path, git_repo_f
     )
     pair = SimpleNamespace(goal_contract=goal, initial_plan=plan)
     cap = PublicRepairCap(admission, plugin.artifacts.exhausted, attempts=3)
+    if capped:
+        with pytest.raises(plugin.artifacts.exhausted):
+            cap.admit("public-verification-ac1:fixture:attempt-4")
+        assert cap.capped
     with pytest.raises(plugin.artifacts.exhausted) as failure:
         await plugin._bounded_public_verification(
             runner,
@@ -1629,6 +1691,11 @@ async def test_public_review_outer_expiry_joins_every_child(tmp_path, git_repo_f
         )
     progress = public_review_failure(failure.value)
     assert progress is not None and progress.reason == "timeout_before_planning_deadline"
+    # A genuine enclosing asyncio timeout outranks a sibling's repair cap and
+    # clears every inherited lane attribution.
+    assert (progress.phase, progress.stop_class, progress.criterion_index) == (
+        "unknown", "unknown", None,
+    )
     assert progress.started and progress.completed_criteria == ()
     # The TaskGroup joined every lane before the outer timeout escaped.
     assert worker.active == 0

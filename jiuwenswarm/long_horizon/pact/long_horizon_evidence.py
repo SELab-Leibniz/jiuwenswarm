@@ -326,6 +326,24 @@ class BenchSideCallAdmission:
         limit.stop_reason = stop
         return limit
 
+    def optional_pair_stop(
+        self, first_stage: str, second_stage: str,
+    ) -> str | None:
+        """Project both optional calls without reserving either one.
+
+        The model asks this before publishing the consumption marker. The
+        subsequent ``try_admit_optional`` calls still perform the real atomic
+        reservation, so a sibling lane can only cause a local skip.
+        """
+        project = getattr(self._budget, "optional_pair_stop", None)
+        if not callable(project):
+            return "optional_pair_unsupported"
+        return project(
+            self._deadline,
+            first_purpose=f"clarification:{first_stage}",
+            second_purpose=f"clarification:{second_stage}",
+        )
+
     def raise_if_optional_stopped(self, stage: str) -> None:
         """Surface an authoritative stop/deadline before an optional skip.
 

@@ -498,10 +498,12 @@ class NativeClarification(SideCalls):
         if remaining is not None and remaining <= 0:
             reason = "no_time_before_planning_deadline"
         else:
+            timeout_scope = None
             try:
                 if complete_review_required:
                     set_public_review(replace(base, started=True))
-                async with asyncio.timeout(remaining):
+                timeout_scope = asyncio.timeout(remaining)
+                async with timeout_scope:
                     verification, _usage = await runner.generate_public_verification(
                         prompt, acceptance_criteria=criteria
                     )
@@ -542,6 +544,18 @@ class NativeClarification(SideCalls):
                 elif isinstance(exc, self._public_evidence_unavailable):
                     reason = "public_evidence_unavailable"
                     mark_public_failure(exc, phase="unknown", stop_class="evidence_unavailable")
+                elif (
+                    isinstance(exc, TimeoutError)
+                    and timeout_scope is not None
+                    and timeout_scope.expired()
+                ):
+                    # Only the genuine enclosing asyncio timeout outranks a
+                    # sibling's repair cap; a lane's own Budget/Timeout keeps
+                    # the ordinary cap outcome and ordinal below.
+                    reason = "timeout_before_planning_deadline"
+                    mark_public_failure(
+                        exc, phase="unknown", stop_class="unknown", clear_index=True,
+                    )
                 elif cap.capped:
                     reason = "repair_cap_reached"
                     mark_public_failure(exc, phase="aggregate", stop_class="artifact_invalid")

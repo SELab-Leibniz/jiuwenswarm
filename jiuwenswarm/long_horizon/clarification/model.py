@@ -9,6 +9,7 @@ input, and public-check review is a real Jiuwen worker call on a frozen view.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -19,10 +20,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
+from jiuwenswarm.pact_core.runtime import RuntimeContractError
+
 from ..structured import decode_structured_object, parse_unique_json_object
 
 from .budget import SideCallBudgetExhausted, SideCallInterrupted, SideCallIntegrityError
-from .compat import atomic_write_owner_only_text, ensure_owner_only_directory
+from .compat import atomic_write_owner_only_text, ensure_owner_only_directory, validate_link_free_directory
 from .event_evidence import (
     discovered_source_paths, investigation_tool_calls, snapshot_workspace, verified_evidence, validate_model_view,
 )
@@ -99,18 +102,43 @@ class PublicEvidenceUnavailable(RuntimeError):
         self.reason = reason
 
 
+_OPTIONAL_SKIP_REASONS = frozenset({"capacity", "native_budget", "timeout"})
+_OPTIONAL_PROPAGATED_ERRORS = (
+    NameError, AttributeError, UnboundLocalError, TypeError, RuntimeContractError,
+)
+_STORAGE_CAPACITY_ERRNOS = frozenset(
+    value
+    for value in (errno.ENOSPC, getattr(errno, "EDQUOT", None), getattr(errno, "EFBIG", None))
+    if value is not None
+)
+
+
+def _storage_capacity_error(exc: BaseException) -> OSError | None:
+    if isinstance(exc, OSError) and exc.errno in _STORAGE_CAPACITY_ERRNOS:
+        return exc
+    return None
+
+
 class _OptionalCallSkipped(RuntimeError):
     """A local optional-call limit, not a whole-stage/trial exhaustion.
 
     The optional supplement may have its own bounded timeout or capacity. The
     caller preserves the original stage disposition for this exception; an
     actual enclosing stop or absolute deadline is checked separately and always
-    outranks it.
+    outranks it. ``result`` is attached only by the call wrapper for an attempt
+    that was actually dispatched, so its real usage is not lost.
     """
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, result: Any = None) -> None:
+        if reason not in _OPTIONAL_SKIP_REASONS:
+            raise ValueError(f"unsupported optional skip reason: {reason}")
         super().__init__(f"optional public side call skipped: {reason}")
         self.reason = reason
+        self.result = result
+
+
+class _OptionalStorageSkipped(RuntimeError):
+    """Volume capacity stopped optional storage before/while reserving it."""
 
 
 class UnreadPublicTestReference(ValueError):
@@ -198,6 +226,18 @@ def _public_target_identity(root: Path, value: str, *, reference: bool = False) 
     return ("inode", str(info.st_dev), str(info.st_ino))
 
 
+def _public_target_ids(
+    root: Path, values: tuple[str, ...] | list[str], *, reference: bool = False,
+) -> set[tuple[str, ...]]:
+    """Resolve a bounded path list to inode identities without a walrus."""
+    result: set[tuple[str, ...]] = set()
+    for value in values:
+        identity = _public_target_identity(root, value, reference=reference)
+        if identity is not None:
+            result.add(identity)
+    return result
+
+
 def _public_target_digest(root: Path, value: str, *, reference: bool = False) -> str | None:
     target = _public_target(root, value, reference=reference)
     if target is None:
@@ -224,15 +264,11 @@ def _public_candidates(
     The caller intersects an optional typed-reference selector with this
     complete set *before* applying the bounded selection size.
     """
-    read_ids = {key for path in read_paths if (key := _public_target_identity(root, path)) is not None}
-    attempted_ids = {
-        key for path in attempted_paths if (key := _public_target_identity(root, path)) is not None
-    }
+    read_ids = _public_target_ids(root, read_paths)
+    attempted_ids = _public_target_ids(root, attempted_paths)
     reference_ids = None
     if references is not None:
-        reference_ids = {
-            key for path in references if (key := _public_target_identity(root, path, reference=True)) is not None
-        }
+        reference_ids = _public_target_ids(root, references, reference=True)
     seen: set[tuple[str, ...]] = set()
     candidates: list[str] = []
     for discovered in discovered_source_paths(events, snapshot, retain=None):
@@ -340,14 +376,42 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             Path(consumption_root) if consumption_root is not None
             else self.output_dir / "public-supplement-consumption"
         )
+        self._consumption_ready = False
+        self._optional_storage_blocked = False
         try:
             if self._consumption_root.resolve().is_relative_to(self.workspace):
                 raise SideCallIntegrityError("public supplement consumption store is inside the frozen workspace")
-            ensure_owner_only_directory(self._consumption_root)
         except SideCallIntegrityError:
             raise
         except (OSError, RuntimeError) as exc:
             raise SideCallIntegrityError("public supplement consumption store is unsafe") from exc
+
+    def _check_consumption_root(self) -> None:
+        """Validate an existing optional store without creating it."""
+        if not os.path.lexists(self._consumption_root):
+            return
+        try:
+            validate_link_free_directory(self._consumption_root)
+            info = self._consumption_root.stat()
+        except OSError as exc:
+            raise SideCallIntegrityError("public supplement consumption store is unsafe") from exc
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise SideCallIntegrityError("public supplement consumption store must be owner-only")
+
+    def _ensure_consumption_root(self) -> None:
+        """Create the optional store only after a trigger makes it useful."""
+        if self._consumption_ready:
+            return
+        try:
+            ensure_owner_only_directory(self._consumption_root)
+            info = self._consumption_root.stat()
+        except OSError as exc:
+            if _storage_capacity_error(exc) is not None:
+                raise _OptionalStorageSkipped("public supplement consumption directory capacity") from exc
+            raise SideCallIntegrityError("public supplement consumption store is unsafe") from exc
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise SideCallIntegrityError("public supplement consumption store must be owner-only")
+        self._consumption_ready = True
 
     @property
     def public_supplement_metrics(self) -> dict[str, int]:
@@ -435,7 +499,9 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 # The optional ticket's own turn timeout is local to this
                 # opportunity. It must not be promoted to a trial-wide
                 # exhaustion while the enclosing deadline is still open.
-                raise _OptionalCallSkipped("timeout") from exc
+                raise _OptionalCallSkipped(
+                    "timeout", result=getattr(exc, "result", None),
+                ) from exc
             raise SideCallBudgetExhausted("trial side-call budget exhausted") from exc
         except SideCallBudgetExhausted as exc:
             status, detail = "timeout", type(exc).__name__
@@ -445,7 +511,9 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 and not getattr(exc, "hard_deadline", False)
                 and time.monotonic() < self._deadline
             ):
-                raise _OptionalCallSkipped("budget") from exc
+                raise _OptionalCallSkipped(
+                    "native_budget", result=getattr(exc, "result", None),
+                ) from exc
             raise SideCallBudgetExhausted("trial side-call budget exhausted") from exc
         except BaseException as exc:
             detail = type(exc).__name__
@@ -714,6 +782,10 @@ class JiuwenClarificationModel(ClarificationModelRunner):
         synthesis_stage = stage + "-synthesis"
         admission = self.side_call_admission
         results: list[Any] = []
+        # Failed optional attempts are audit data for this stage only. The native
+        # sequence is globally unique, unlike an object id that CPython may reuse
+        # after a later stage releases its result.
+        optional_failed_sequences: set[int] = set()
         investigation_events: list[dict] = []
         notes: list[str] = []
         steps: list[dict] = []
@@ -772,13 +844,17 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             return self._consumption_root / marker_name
 
         def read_marker() -> dict[str, Any] | None:
+            self._check_consumption_root()
             path = marker_path()
             if not os.path.lexists(path):
                 return None
             try:
                 if path.is_symlink() or not path.is_file():
                     raise SideCallIntegrityError("public supplement consumption receipt is unsafe")
-                if path.stat().st_size > 4_000_000:
+                info = path.stat()
+                if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    raise SideCallIntegrityError("public supplement consumption receipt must be owner-only")
+                if info.st_size > 4_000_000:
                     raise SideCallIntegrityError("public supplement consumption receipt is oversized")
                 value = json.loads(path.read_text(encoding="utf-8"))
             except SideCallIntegrityError:
@@ -811,7 +887,23 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             max(self._public_supplement_by_binding.get(binding, (0, 0))[1], supplement_new_files),
         )
 
-        def record(status: str, **extra: Any) -> dict:
+        def record(status: str, extra: dict[str, Any] | None = None) -> dict:
+            turns = [self._turns[id(item)] for item in results]
+            failed_turns: list[dict] = []
+            if status == "completed":
+                # The completed receipt is strict provenance. Only a turn that
+                # was explicitly recorded as a failed optional attempt moves to
+                # the separate audit list; any non-completed mandatory turn
+                # stays in native_turns so the reader still fails closed.
+                completed_turns = []
+                for item in results:
+                    turn = self._turns[id(item)]
+                    if turn["sequence"] in optional_failed_sequences:
+                        failed_turns.append(turn)
+                    else:
+                        completed_turns.append(turn)
+            else:
+                completed_turns = turns
             payload = {
                 "schema": "jiuwenswarm/public-verification-stage/v1", "stage": stage, "status": status,
                 "source_workflow_revision": "0561cf0fa584fd56fdcd98c90cca6a5bc1890d95", "snapshot_id": self.snapshot.snapshot_id,
@@ -825,11 +917,14 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 "supplement_new_files": supplement_new_files,
                 "supplement_binding": binding,
                 "supplement": supplement_detail,
-                "native_turns": [self._turns[id(item)] for item in results],
+                "native_turns": completed_turns,
                 "usage": _sum_usage([dict(item.usage) for item in results]),
                 "inspected_paths": list(paths), "tool_calls": [call.model_dump(mode="json") for call in calls],
-                **extra,
             }
+            if extra:
+                payload.update(extra)
+            if failed_turns:
+                payload["failed_turns"] = failed_turns
             self._record(receipt_name, payload)
             return payload
 
@@ -850,18 +945,26 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                     return extra
             return None
 
-        def write_marker(status: str, **extra: Any) -> None:
+        def write_marker(status: str, *, result: dict[str, Any] | None = None) -> bool:
             payload = {
                 "schema": "jiuwenswarm/public-supplement-consumption/v1",
                 "binding": binding, "stage": stage, "status": status,
                 "limit": _PUBLIC_SUPPLEMENT_LIMIT,
-                **extra,
             }
+            if result is not None:
+                payload["result"] = result
             try:
                 atomic_write_owner_only_text(marker_path(),
                     json.dumps(payload, ensure_ascii=True, sort_keys=True) + "\n")
-            except OSError:
-                pass
+            except OSError as exc:
+                if _storage_capacity_error(exc) is not None:
+                    # The optional call already happened or was being recorded.
+                    # Stop further optional supplementation, but never turn a
+                    # full volume into a stage/integrity failure.
+                    self._optional_storage_blocked = True
+                    return False
+                raise SideCallIntegrityError("public supplement consumption receipt is unsafe") from exc
+            return True
 
         def reserve_marker() -> bool:
             """Atomically publish a complete consumed receipt exactly once.
@@ -876,6 +979,8 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             """
             path = marker_path()
             if os.path.lexists(path):
+                if path.is_symlink() or not path.is_file():
+                    raise SideCallIntegrityError("public supplement consumption receipt is unsafe")
                 return False
             payload = {
                 "schema": "jiuwenswarm/public-supplement-consumption/v1",
@@ -897,8 +1002,12 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                     os.fsync(stream.fileno())
                 os.link(temporary, path)
                 return True
-            except OSError:
+            except FileExistsError:
                 return False
+            except OSError as exc:
+                if _storage_capacity_error(exc) is not None:
+                    raise _OptionalStorageSkipped("public supplement marker capacity") from exc
+                raise SideCallIntegrityError("public supplement consumption receipt is unsafe") from exc
             finally:
                 if descriptor is not None:
                     try:
@@ -923,9 +1032,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             from ..worker import normalize_tool_events
 
             root = snapshot_workspace(self.snapshot)
-            selected_ids = {
-                key for path in selected if (key := _public_target_identity(root, path)) is not None
-            }
+            selected_ids = _public_target_ids(root, selected)
             wanted: dict[str, set[str]] = {}
             reads: dict[tuple[str, str], dict[str, Any]] = {}
             for call in investigation_tool_calls(events, self.snapshot, retain=None):
@@ -1067,9 +1174,6 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             nonlocal supplement_failure, post_supplement_synthesis, pending_delivery
             nonlocal supplement_evidence_suffix
             admission = self.side_call_admission
-            # A user stop or the real enclosing trial/stage deadline is primary.
-            # Capacity/reservation refusal remains a local optional skip below.
-            self._raise_optional_hard_stop(admission, stage)
             if supplement_used or _PUBLIC_SUPPLEMENT_LIMIT < 1:
                 return False
             if attempt >= _PUBLIC_REPLY_ATTEMPTS:
@@ -1100,19 +1204,53 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                                   "status": "skipped", "reason": "optional_admission_unsupported",
                                   "candidates": len(candidates)})
                     return False
-            # A supplement consumes an investigation and a synthesis slot. A
-            # read-only budget snapshot avoids spending the final trial call on
-            # a pair that cannot complete. It is only an estimate: the actual
-            # atomic admission below still rechecks and may skip for a sibling.
-            remaining = _remaining_side_calls(admission)
-            if remaining is not None and remaining < 2:
+            if self._optional_storage_blocked:
                 steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
-                              "status": "skipped", "reason": "budget",
-                              "candidates": len(candidates), "remaining_calls": remaining})
+                              "status": "skipped", "reason": "storage_capacity",
+                              "candidates": len(candidates)})
+                return False
+            # A user stop or the real enclosing trial/stage deadline is primary.
+            # Capacity/reservation refusal remains a local optional skip below.
+            self._raise_optional_hard_stop(admission, stage)
+            # A supplement consumes an investigation and a synthesis slot. The
+            # durable budget projects both calls under its own lock, including
+            # the review/candidate reservation the second call will encounter;
+            # the actual atomic admissions below still recheck for a sibling.
+            remaining = _remaining_side_calls(admission)
+            pair_stop = None
+            project = getattr(admission, "optional_pair_stop", None)
+            if callable(project):
+                pair_stop = project(investigation_stage, synthesis_stage)
+            elif remaining is not None and remaining < 2:
+                pair_stop = "role_budget_exhausted"
+            if pair_stop is not None:
+                step = {"phase": "supplement", "attempt": attempt, "trigger": trigger,
+                        "status": "skipped", "reason": "capacity",
+                        "candidates": len(candidates), "pair_stop": pair_stop}
+                if remaining is not None:
+                    step["remaining_calls"] = remaining
+                steps.append(step)
+                return False
+            # The optional directory is created only after a trigger and a
+            # capacity lookahead both make this call useful.
+            try:
+                self._check_consumption_root()
+                self._ensure_consumption_root()
+            except _OptionalStorageSkipped:
+                steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
+                              "status": "skipped", "reason": "storage_capacity",
+                              "candidates": len(candidates)})
                 return False
             # Consumption is recorded before the invocation. A failed receipt
             # write means no optional call is made at all.
-            if not reserve_marker():
+            try:
+                reserved = reserve_marker()
+            except _OptionalStorageSkipped:
+                steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
+                              "status": "skipped", "reason": "storage_capacity",
+                              "candidates": len(candidates)})
+                return False
+            if not reserved:
                 steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
                               "status": "skipped", "reason": "consumption_receipt",
                               "candidates": len(candidates)})
@@ -1143,10 +1281,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             )
             root = snapshot_workspace(self.snapshot)
             before_calls = investigation_tool_calls(investigation_events, self.snapshot, retain=None)
-            before_ids = {
-                key for path in _successful_read_paths(before_calls)
-                if (key := _public_target_identity(root, path)) is not None
-            }
+            before_ids = _public_target_ids(root, _successful_read_paths(before_calls))
             try:
                 result = await self._call(investigation_stage, supplement_prompt,
                     session_id=investigation_session, optional=True)
@@ -1160,9 +1295,17 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 except BaseException:
                     mark_not_delivered("hard_stop")
                     raise
-                mark_not_delivered("timeout")
-                steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
-                              "status": "skipped", "reason": "timeout", "candidates": len(candidates)})
+                extra = retain_failed_turn(exc)
+                if extra is not None:
+                    optional_failed_sequences.add(self._turns[id(extra)]["sequence"])
+                mark_not_delivered("timeout", status="failed")
+                failed_step = {"phase": "supplement", "attempt": attempt, "trigger": trigger,
+                               "status": "failed", "reason": "timeout",
+                               "candidates": len(candidates)}
+                if extra is not None:
+                    failed_step["sequence"] = self._turns[id(extra)]["sequence"]
+                    supplement_step["sequence"] = failed_step["sequence"]
+                steps.append(failed_step)
                 return False
             except _OptionalCallSkipped as exc:
                 try:
@@ -1170,9 +1313,19 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 except BaseException:
                     mark_not_delivered("hard_stop")
                     raise
-                mark_not_delivered(exc.reason)
-                steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
-                              "status": "skipped", "reason": exc.reason, "candidates": len(candidates)})
+                extra = exc.result
+                if extra is not None and id(extra) in self._turns and all(extra is not item for item in results):
+                    # Carry the exact original result across the known wrapper.
+                    results.append(extra)
+                    optional_failed_sequences.add(self._turns[id(extra)]["sequence"])
+                mark_not_delivered(exc.reason, status="failed")
+                failed_step = {"phase": "supplement", "attempt": attempt, "trigger": trigger,
+                               "status": "failed", "reason": exc.reason,
+                               "candidates": len(candidates)}
+                if extra is not None and id(extra) in self._turns:
+                    failed_step["sequence"] = self._turns[id(extra)]["sequence"]
+                    supplement_step["sequence"] = failed_step["sequence"]
+                steps.append(failed_step)
                 return False
             except SideCallBudgetExhausted as exc:
                 if (
@@ -1183,39 +1336,47 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 ):
                     mark_not_delivered(getattr(exc, "stop_reason", None) or "hard_stop")
                     raise
-                mark_not_delivered("budget")
-                steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
-                              "status": "skipped", "reason": "budget", "candidates": len(candidates)})
+                extra = retain_failed_turn(exc)
+                if extra is not None:
+                    optional_failed_sequences.add(self._turns[id(extra)]["sequence"])
+                mark_not_delivered("native_budget", status="failed")
+                failed_step = {"phase": "supplement", "attempt": attempt, "trigger": trigger,
+                               "status": "failed", "reason": "native_budget",
+                               "candidates": len(candidates)}
+                if extra is not None:
+                    failed_step["sequence"] = self._turns[id(extra)]["sequence"]
+                    supplement_step["sequence"] = failed_step["sequence"]
+                steps.append(failed_step)
                 return False
             except Exception as exc:
                 # A real stop is authoritative, not a local optional failure.
                 if getattr(exc, "optional_stop", False):
                     mark_not_delivered("hard_stop")
                     raise
-                # Never hide a programming error behind the optional path. Real
-                # worker/transport failures keep the original stage disposition.
-                if isinstance(exc, (NameError, AttributeError, UnboundLocalError, TypeError)):
+                # Never hide a programming/admission bug behind the optional
+                # path. Worker transport and ordinary output validation errors
+                # (JSONDecodeError, UnicodeDecodeError, pydantic ValidationError)
+                # are ValueError subclasses and keep the original disposition.
+                if isinstance(exc, _OPTIONAL_PROPAGATED_ERRORS):
                     raise
-                extra = getattr(exc, "result", None)
-                if extra is not None and id(extra) in self._turns and all(extra is not item for item in results):
-                    # A completed but rejected optional turn still spends real
-                    # usage and must reach the final failure receipt exactly once.
-                    results.append(extra)
+                extra = retain_failed_turn(exc)
+                if extra is not None:
+                    optional_failed_sequences.add(self._turns[id(extra)]["sequence"])
                 supplement_detail = dict(supplement_detail or {})
                 supplement_detail["error_type"] = type(exc).__name__
                 mark_not_delivered("error", status="failed")
                 failed_step = {"phase": "supplement", "attempt": attempt, "trigger": trigger,
                                "status": "failed", "error_type": type(exc).__name__,
                                "candidates": len(candidates)}
-                if extra is not None and id(extra) in self._turns:
+                if extra is not None:
                     failed_step["sequence"] = self._turns[id(extra)]["sequence"]
                     supplement_step["sequence"] = failed_step["sequence"]
                 steps.append(failed_step)
                 return False
             if result is None:
-                mark_not_delivered("budget")
+                mark_not_delivered("capacity")
                 steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
-                              "status": "skipped", "reason": "budget", "candidates": len(candidates)})
+                              "status": "skipped", "reason": "capacity", "candidates": len(candidates)})
                 return False
             sequence = self._turns[id(result)]["sequence"]
             supplement_step["sequence"] = sequence
@@ -1223,9 +1384,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             results.append(result)
             investigation_events.extend(result.events)
             notes.append(result.final_text)
-            candidate_ids = {
-                key for path in candidates if (key := _public_target_identity(root, path)) is not None
-            }
+            candidate_ids = _public_target_ids(root, candidates)
             all_calls = investigation_tool_calls(investigation_events, self.snapshot, retain=None)
             selected: list[str] = []
             selected_ids: set[tuple[str, ...]] = set()
@@ -1269,7 +1428,21 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 "captured_reads": len(delivered_reads),
                 "delivered_characters": 0, "delivered_reads": 0, "delivered": [],
             })
-            write_marker("captured", result=supplement_detail)
+            if not write_marker("captured", result=supplement_detail):
+                # The volume can no longer persist this opportunity. Stop the
+                # optional supplement without making the mandatory path fail.
+                pending_delivery = None
+                supplement_evidence_suffix = None
+                supplement_detail.update({
+                    "status": "skipped", "reason": "storage_capacity",
+                    "new_file_count": 0, "new_files": [],
+                    "delivered_characters": 0, "delivered_reads": 0, "delivered": [],
+                })
+                steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
+                              "status": "skipped", "reason": "storage_capacity",
+                              "sequence": sequence, "new_file_count": 0,
+                              "delivered_characters": 0})
+                return False
             steps.append({"phase": "supplement", "attempt": attempt, "trigger": trigger,
                           "status": "captured", "sequence": sequence,
                           "new_file_count": 0, "captured_characters": delivered,
@@ -1372,7 +1545,9 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 except (asyncio.CancelledError, SideCallInterrupted, SideCallIntegrityError):
                     raise
                 except TimeoutError as exc:
-                    retain_failed_turn(exc)
+                    extra = retain_failed_turn(exc)
+                    if extra is not None and restore is not None:
+                        optional_failed_sequences.add(self._turns[id(extra)]["sequence"])
                     if restore is not None:
                         try:
                             self._raise_optional_hard_stop(admission, synthesis_stage)
@@ -1386,7 +1561,11 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         raise restore from exc
                     raise
                 except _OptionalCallSkipped as exc:
-                    retain_failed_turn(exc)
+                    extra = exc.result
+                    if extra is not None and id(extra) in self._turns and all(extra is not item for item in results):
+                        results.append(extra)
+                        if restore is not None:
+                            optional_failed_sequences.add(self._turns[id(extra)]["sequence"])
                     if restore is not None:
                         try:
                             self._raise_optional_hard_stop(admission, synthesis_stage)
@@ -1402,7 +1581,9 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         "optional public synthesis was skipped by admission"
                     ) from exc
                 except SideCallBudgetExhausted as exc:
-                    retain_failed_turn(exc)
+                    extra = retain_failed_turn(exc)
+                    if extra is not None and restore is not None:
+                        optional_failed_sequences.add(self._turns[id(extra)]["sequence"])
                     if (
                         getattr(exc, "optional_stop", False)
                         or getattr(exc, "hard_deadline", False)
@@ -1413,7 +1594,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                             discard_delivery("hard_stop")
                         raise
                     if pending_delivery is not None:
-                        discard_delivery("budget")
+                        discard_delivery("native_budget")
                     if restore is not None:
                         raise restore from exc
                     raise
@@ -1422,6 +1603,10 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                     if getattr(exc, "optional_stop", False):
                         if pending_delivery is not None:
                             discard_delivery("hard_stop")
+                        raise
+                    if isinstance(exc, _OPTIONAL_PROPAGATED_ERRORS):
+                        if pending_delivery is not None:
+                            discard_delivery(type(exc).__name__)
                         raise
                     if pending_delivery is not None:
                         discard_delivery(type(exc).__name__)
@@ -1432,7 +1617,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                     # The optional post-supplement synthesis had no atomic
                     # capacity. Preserve the trigger that opened the supplement.
                     if pending_delivery is not None:
-                        discard_delivery("budget")
+                        discard_delivery("capacity")
                     if restore is not None:
                         raise restore
                     raise SideCallBudgetExhausted(
@@ -1449,52 +1634,36 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 if synthesis_session == investigation_session:
                     raise RuntimeError("public synthesis reused the investigation session")
                 sequence = self._turns[id(result)]["sequence"]
+                supplement_unavailable = None
                 try:
                     decoded, transport = _decoded_value(result.final_text)
                     value = PublicVerification.model_validate(decoded)
                     if value.status == "unavailable" and not value.checks:
                         steps.append({"phase": "synthesis", "attempt": attempt, "sequence": sequence,
                                       "status": "unavailable", "structured_output": transport})
-                        unavailable = PublicEvidenceUnavailable(
+                        supplement_unavailable = PublicEvidenceUnavailable(
                             f"{stage}: {value.reason}", stage=stage, reason=value.reason,
                         )
-                        if restore is not None:
-                            # The unavailable trigger's follow-up synthesis is an
-                            # extra optional chance. Any non-acceptance restores
-                            # the original terminal without a self-cause.
-                            if restore is unavailable:
-                                raise restore
-                            raise restore from unavailable
-                        if unread_repair:
-                            # An honest unavailable after a typed supplement is
-                            # terminal immediately; it must not seed another
-                            # ordinary repair or another supplement.
-                            raise unavailable
-                        if await try_supplement("unavailable", unavailable, attempt, frozen_candidates):
-                            continue
-                        raise unavailable
-                    if validate is not None:
-                        validate(value)
-                    value.validate_generated_commands()
-                    unread_tests: list[str] = []
-                    for check in value.checks:
-                        validate_public_workspace_dependencies(check.command)
-                        unread_tests.extend(
-                            path for path in referenced_public_tests(check.command)
-                            if path not in paths
-                        )
-                    if unread_tests:
-                        raise UnreadPublicTestReference(stage, tuple(unread_tests))
+                    else:
+                        if validate is not None:
+                            validate(value)
+                        value.validate_generated_commands()
+                        unread_tests: list[str] = []
+                        for check in value.checks:
+                            validate_public_workspace_dependencies(check.command)
+                            unread_tests.extend(
+                                path for path in referenced_public_tests(check.command)
+                                if path not in paths
+                            )
+                        if unread_tests:
+                            raise UnreadPublicTestReference(stage, tuple(unread_tests))
                 except UnreadPublicTestReference as exc:
                     # Typed unread references are the baseline invalid-artifact
                     # case: record the offending reply, then use the ordinary
                     # mandatory repair turn. A supplement only replaces that
                     # turn's prompt; it never becomes an optional refusal path.
                     root = snapshot_workspace(self.snapshot)
-                    reference_ids = {
-                        key for path in exc.paths
-                        if (key := _public_target_identity(root, path, reference=True)) is not None
-                    }
+                    reference_ids = _public_target_ids(root, exc.paths, reference=True)
                     selected_candidates = tuple(
                         path for path in all_candidates
                         if _public_target_identity(root, path) in reference_ids
@@ -1532,7 +1701,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         )
                         unread_supplement_pending = True
                         continue
-                    record("repairing", evidence_sha256=hashlib.sha256(evidence.encode()).hexdigest())
+                    record("repairing", {"evidence_sha256": hashlib.sha256(evidence.encode()).hexdigest()})
                     synthesis_prompt = synthesis_repair_prompt(exc)
                     continue
                 except (ValueError, TypeError) as exc:
@@ -1555,18 +1724,42 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         self._preserve_failure(stop, lambda: self._record(f"rejected-{synthesis_stage}-{sequence:04d}.json", rejection))
                         raise stop from exc
                     self._record(f"rejected-{synthesis_stage}-{sequence:04d}.json", rejection)
-                    record("repairing", evidence_sha256=hashlib.sha256(evidence.encode()).hexdigest())
+                    record("repairing", {"evidence_sha256": hashlib.sha256(evidence.encode()).hexdigest()})
                     # Same native synthesis history contains the evidence once;
                     # later corrections only carry the rejected artifact errors.
                     synthesis_prompt = synthesis_repair_prompt(exc)
                     continue
+                if supplement_unavailable is not None:
+                    # Optional recovery runs outside artifact validation: a
+                    # genuine internal error must not be rewritten as a
+                    # repairable model artifact.
+                    if restore is not None:
+                        # The unavailable trigger's follow-up synthesis is an
+                        # extra optional chance. Any non-acceptance restores
+                        # the original terminal without a self-cause.
+                        if restore is supplement_unavailable:
+                            raise restore
+                        raise restore from supplement_unavailable
+                    if unread_repair:
+                        # An honest unavailable after a typed supplement is
+                        # terminal immediately; it must not seed another
+                        # ordinary repair or another supplement.
+                        raise supplement_unavailable
+                    if await try_supplement(
+                        "unavailable", supplement_unavailable, attempt, frozen_candidates,
+                    ):
+                        continue
+                    raise supplement_unavailable
                 steps.append({"phase": "synthesis", "attempt": attempt, "sequence": sequence, "status": "accepted"})
                 supplement_failure = None
                 post_supplement_synthesis = False
                 unread_supplement_pending = False
-                receipt = record("completed", structured_output=transport,
-                    evidence_sha256=hashlib.sha256(evidence.encode()).hexdigest(),
-                    evidence_characters=len(evidence), supplied_evidence_characters=min(len(evidence), _scaled(480_000)))
+                receipt = record("completed", {
+                    "structured_output": transport,
+                    "evidence_sha256": hashlib.sha256(evidence.encode()).hexdigest(),
+                    "evidence_characters": len(evidence),
+                    "supplied_evidence_characters": min(len(evidence), _scaled(480_000)),
+                })
                 self._public_pass_receipts[stage] = {"path": str(self.output_dir / receipt_name),
                     "sha256": hashlib.sha256((self.output_dir / receipt_name).read_bytes()).hexdigest(),
                     "investigation_session_id": investigation_session, "synthesis_session_id": synthesis_session,
@@ -1587,6 +1780,9 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             def classify_public_failure(value: BaseException | None) -> str | None:
                 if isinstance(value, PublicEvidenceUnavailable):
                     return "evidence_unavailable"
+                if isinstance(value, _OPTIONAL_PROPAGATED_ERRORS):
+                    # Programming/admission bugs are not repairable artifacts.
+                    return None
                 if isinstance(value, (UnreadPublicTestReference, _EvidenceDefect, ValueError, TypeError)):
                     return "artifact_invalid"
                 return None
@@ -1604,7 +1800,8 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             status = "suspended" if isinstance(exc, SideCallBudgetExhausted) else "failed"
             if isinstance(exc, PublicEvidenceUnavailable):
                 status = "unavailable"
-            self._preserve_failure(exc, lambda: record(status, error=f"{type(exc).__name__}: {str(exc)[:6000]}"))
+            self._preserve_failure(exc, lambda: record(
+                status, {"error": f"{type(exc).__name__}: {str(exc)[:6000]}"}))
             raise
 
     async def propose(self, prompt: str, *, sample_index: int) -> ProposalModelResult:

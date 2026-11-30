@@ -170,21 +170,47 @@ class BenchBudget:
         with self._lock("budget"):
             return self._stop_reason(self._read(), deadline, purpose=purpose)
 
-    def _stop_reason(self, value: dict[str, object], deadline: float, *, purpose: str | None = None) -> str | None:
+    def optional_pair_stop(
+        self, deadline: float, *, first_purpose: str, second_purpose: str,
+    ) -> str | None:
+        """Project two sequential optional calls under the durable ledger lock.
+
+        A read-only projection cannot reserve a real slot; the caller still uses
+        the atomic optional admission for each actual call. It exists because a
+        plain ``max_role_calls - used`` count does not apply the review/candidate
+        reservations that the second call will encounter. No call record, usage,
+        refusal or other denied state is written by this projection.
+        """
+        with self._lock("budget"):
+            value = self._read()
+            first = self._stop_reason(value, deadline, purpose=first_purpose)
+            if first is not None:
+                return first
+            return self._stop_reason(
+                value, deadline, purpose=second_purpose, projected_calls=1,
+            )
+
+    def _stop_reason(
+        self, value: dict[str, object], deadline: float, *, purpose: str | None = None,
+        projected_calls: int = 0,
+    ) -> str | None:
+        if projected_calls < 0:
+            raise RuntimeContractError("projected benchmark calls cannot be negative")
         if self.clock() >= cast(float, value["deadline"]):
             return "trial_budget_exhausted"
         if self.clock() >= deadline:
             return "window_budget_exhausted"
         calls = cast(list[dict[str, object]], value["calls"])
         limit = self.config.max_role_calls
-        if limit is not None and len(calls) >= limit:
+        consumed = len(calls) + projected_calls
+        if limit is not None and consumed >= limit:
             return "role_budget_exhausted"
         if purpose is not None and limit is not None:
             # This is one shared opportunity per trial, derived from the durable
             # attempt ledger. An invalid/interrupted review does not keep useful
             # Worker work locked out or create another quota after restart.
             reserve = limit >= 2 and not any(call["purpose"] in _REVIEW_PURPOSES for call in calls)
-            remaining = limit - len(calls)
+            remaining = limit - consumed
             if reserve and remaining == 1 and purpose not in _REVIEW_PURPOSES:
                 return "review_reserved"
             # Optional clarification must not consume the only candidate turn.

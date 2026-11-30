@@ -65,16 +65,20 @@ def mark_public_failure(
     aggregate/unknown classification. Only one leaf is ever stamped: the leaf
     that already owns the authoritative criterion ordinal, or the only stamped
     leaf. An ambiguous chain keeps unknown rather than borrowing fields from a
-    sibling. ``clear_index`` is used by timeout/cancel paths, where no single
-    criterion can be blamed.
+    sibling. ``clear_index`` is used by global timeout/cancel paths, where no
+    single criterion can be blamed: it clears every per-lane field (phase,
+    stop class and ordinal) so an inherited sublane stamp cannot leak into the
+    terminal diagnostic. Monotonic counters live on the progress object, not on
+    the exception, and are left unchanged.
     """
     leaves = _failure_leaves(exc)
     if clear_index:
         for item in leaves:
-            try:
-                delattr(item, "public_criterion_index")
-            except (AttributeError, TypeError):
-                pass
+            for name in ("public_review_phase", "public_review_stop_class", "public_criterion_index"):
+                try:
+                    delattr(item, name)
+                except (AttributeError, TypeError):
+                    pass
     indexed = [item for item in leaves if _valid_index(item) is not None]
     stamped = [item for item in leaves if _stamped(item)]
     target: BaseException | None = None

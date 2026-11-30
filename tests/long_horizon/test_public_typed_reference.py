@@ -26,8 +26,11 @@ from jiuwenswarm.long_horizon.clarification import (
 )
 from jiuwenswarm.long_horizon.clarification.budget import SideCallBudgetExhausted
 from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable
+from jiuwenswarm.long_horizon.clarification.public_checkpoint import PublicCriterionStore
 from jiuwenswarm.long_horizon.clarification.types import PactAcceptanceCriterion
+from jiuwenswarm.long_horizon.worker import WorkerExecutionError
 from jiuwenswarm.lh.plugins.native import PublicRepairCap
+from jiuwenswarm.lh.plugins.native_checkpoint import reviewed_origin
 from jiuwenswarm.long_horizon.pact.long_horizon_evidence import BenchSideCallAdmission
 from jiuwenswarm.pact_core.benchmark.budget import BenchBudget
 from jiuwenswarm.pact_core.benchmark.types import BenchConfig
@@ -142,7 +145,7 @@ class ScriptedWorker:
                                 tag="failed-supp", session=session, request="failed-supp"),
                 session_id=session,
                 usage={"input_tokens": 40, "output_tokens": 20},
-                status="completed", exit_code=0,
+                status="failed", exit_code=1,
             )
             raise failure
         if stage == INVESTIGATION:
@@ -303,8 +306,9 @@ def test_unavailable_pair_preflight_keeps_the_last_slot_available(frozen, tmp_pa
     first_receipt = receipt_for(first_output)
     assert first_receipt["supplement_used"] is False
     capacity_step = next(step for step in supplement_steps(first_receipt)
-                         if step.get("reason") == "budget")
+                         if step.get("reason") == "capacity")
     assert capacity_step["remaining_calls"] == 1
+    assert capacity_step["pair_stop"] == "review_reserved"
 
     # The skipped pair did not consume the immutable opportunity: a later lane
     # with real pair capacity still receives the single supplement.
@@ -323,7 +327,48 @@ def test_unavailable_pair_preflight_keeps_the_last_slot_available(frozen, tmp_pa
     assert len(list(consumption.glob("public-supplement-*.json"))) == 1
 
 
-def test_typed_unread_regular_denial_keeps_budget_reason_and_undelivered_marker(frozen, tmp_path):
+def test_same_capacity_without_candidates_never_touches_optional_work(frozen, tmp_path):
+    """Absent candidates skip before any optional directory or hard-stop probe."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(
+        workspace,
+        synthesis=[payload("python3 -m pytest tests/other.py"),
+                   payload("python3 -m pytest tests/test_api.py")],
+        # tests/other.py is referenced but never discovered, so no candidate
+        # exists and there is no optional work to reserve or persist.
+        investigation_grep=["src/api.py", "tests/test_api.py"],
+    )
+    budget = BenchBudget(
+        tmp_path / "budget",
+        BenchConfig(task_id="no-candidate", trial_id="t", budget_seconds=600,
+                    max_role_calls=4),
+        "work",
+    )
+    inner = BenchSideCallAdmission(
+        budget, deadline=time.time() + 500, workdir=workspace,
+        adapter_id="no-candidate", stop_requested=lambda: False,
+    )
+    admission = PublicRepairCap(inner, SideCallBudgetExhausted, attempts=3)
+    consumption = tmp_path / "consumption"
+    output = tmp_path / "model"
+    with pytest.raises(SideCallBudgetExhausted):
+        asyncio.run(model_for(
+            snapshot, worker, output, admission=admission,
+            consumption_root=consumption,
+        ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    assert len([call for call in worker.calls if call["stage"] == SYNTHESIS]) == 2
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
+    assert len(budget.snapshot()["calls"]) == 3
+    assert not consumption.exists()
+    generation = receipt_for(output)
+    assert generation["status"] == "completed"
+    assert generation["supplement_used"] is False
+    reasons = [step.get("reason") for step in supplement_steps(generation)]
+    assert reasons and all(reason == "no_candidate" for reason in reasons)
+
+
+def test_typed_unread_capacity_skip_leaves_the_mandatory_repair_available(frozen, tmp_path):
     _, snapshot = frozen
     workspace = snapshot_workspace(snapshot)
     worker = ScriptedWorker(
@@ -351,18 +396,24 @@ def test_typed_unread_regular_denial_keeps_budget_reason_and_undelivered_marker(
     assert inner.refused == "review_reserved"
     assert admission.refused == "review_reserved"
     assert len(budget.snapshot()["calls"]) == 3
-    assert len([call for call in worker.calls if call["stage"] == SYNTHESIS]) == 1
-    assert any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
+    # The pair preflight skipped before the marker, so the mandatory original
+    # repair turn received the third call instead of an optional supplement.
+    synthesis_calls = [call for call in worker.calls if call["stage"] == SYNTHESIS]
+    assert len(synthesis_calls) == 2
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
 
-    receipt = receipt_for(output)
-    assert receipt["status"] == "suspended"
-    assert receipt["supplement_used"] is True
-    assert receipt["supplement_new_files"] == 0
-    assert receipt["supplement"]["delivered_reads"] == 0
-    assert receipt["supplement"]["status"] == "skipped"
-    marker = json.loads(next(consumption.glob("public-supplement-*.json")).read_text())
-    assert marker["result"]["delivered_reads"] == 0
-    assert marker["result"]["new_file_count"] == 0
+    generation = receipt_for(output)
+    assert generation["status"] == "completed"
+    assert generation["supplement_used"] is False
+    assert generation["supplement_new_files"] == 0
+    assert not list(consumption.glob("public-supplement-*.json"))
+    capacity_step = next(step for step in supplement_steps(generation)
+                         if step.get("reason") == "capacity")
+    assert capacity_step["remaining_calls"] == 2
+    assert capacity_step["pair_stop"] == "review_reserved"
+    review = json.loads(next(output.glob(
+        "public-stage-public-verification-review-ac1-*.json")).read_text())
+    assert review["status"] == "suspended"
 
 
 def test_typed_unread_repair_exhaustion_retains_terminal_rejection(frozen, tmp_path):
@@ -415,14 +466,149 @@ def test_failed_supplement_worker_usage_is_counted_once(frozen, tmp_path):
     receipt = receipt_for(output)
     assert receipt["supplement"]["status"] == "failed"
     assert receipt["supplement"]["delivered_reads"] == 0
-    # first investigation, first synthesis, failed supplement, repair synthesis
-    assert len(receipt["native_turns"]) == 4
-    turn_usage = {"input_tokens": sum(turn["usage"]["input_tokens"] for turn in receipt["native_turns"]),
-                  "output_tokens": sum(turn["usage"]["output_tokens"] for turn in receipt["native_turns"])}
+    # first investigation, first synthesis and repair synthesis are completed;
+    # the failed supplement remains separate audit data.
+    assert [turn["status"] for turn in receipt["native_turns"]] == ["completed"] * 3
+    (failed,) = receipt["failed_turns"]
+    assert failed["usage"] == {"input_tokens": 40, "output_tokens": 20}
+    attempts = [*receipt["native_turns"], failed]
+    turn_usage = {
+        "input_tokens": sum(turn["usage"]["input_tokens"] for turn in attempts),
+        "output_tokens": sum(turn["usage"]["output_tokens"] for turn in attempts),
+    }
     assert receipt["usage"] == turn_usage == {"input_tokens": 70, "output_tokens": 35}
-    failed_usage = [turn for turn in receipt["native_turns"]
-                    if turn["usage"] == {"input_tokens": 40, "output_tokens": 20}]
-    assert len(failed_usage) == 1
+
+    (record,) = (output / "public-verification-checkpoints").rglob("*.json")
+    identity = json.loads(record.read_text())["identity"]
+    origin = reviewed_origin(output, CRITERION, value, PublicCriterionStore, identity)
+    assert origin["references"]
+
+
+def test_failed_optional_investigation_is_audited_outside_completed_provenance(frozen, tmp_path):
+    """A real FAILED native turn stays traceable without breaking reviewed_origin."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(
+        workspace,
+        synthesis=[payload("python3 -m pytest tests/other.py"),
+                   payload("python3 -m pytest tests/test_api.py")],
+        supplement_reads=["tests/other.py"],
+    )
+    original_run = worker.run
+
+    async def run(**kwargs):
+        result = await original_run(**kwargs)
+        if (kwargs["stage"] == INVESTIGATION
+                and "targeted evidence supplement" in kwargs["prompt"]):
+            result.status = "failed"
+            result.exit_code = 1
+            record = Path(kwargs["output_dir"])
+            for name in ("metadata.json", "terminal-result.json"):
+                value = json.loads((record / name).read_text())
+                value["status"] = "failed"
+                (record / name).write_text(json.dumps(value))
+            raise WorkerExecutionError("scripted native supplement failure", code="NATIVE_FAILED",
+                                       output_dir=record, result=result)
+        return result
+
+    worker.run = run
+    output = tmp_path / "model"
+    model = model_for(snapshot, worker, output)
+    value, _ = asyncio.run(model.generate_public_verification(
+        "Verify value", acceptance_criteria=(CRITERION,)))
+    assert value.status == "ready"
+
+    receipt = receipt_for(output)
+    assert receipt["status"] == "completed"
+    assert [turn["status"] for turn in receipt["native_turns"]] == ["completed"] * 3
+    assert [turn["stage"] for turn in receipt["native_turns"]] == [
+        INVESTIGATION, SYNTHESIS, SYNTHESIS,
+    ]
+    (failed,) = receipt["failed_turns"]
+    assert failed["status"] == "failed"
+    assert failed["stage"] == INVESTIGATION
+    attempts = [*receipt["native_turns"], failed]
+    assert sorted(turn["sequence"] for turn in attempts) == [1, 2, 3, 4]
+    generation_calls = [call for call in worker.calls
+                        if not call["stage"].startswith("public-verification-review-")]
+    assert len(attempts) == len(generation_calls) == 4
+    assert receipt["usage"] == {"input_tokens": 40, "output_tokens": 20}
+    assert json.loads((Path(failed["output_dir"]) / "metadata.json").read_text())["status"] == "failed"
+    # The failed attempt's read never becomes inspected/delivered provenance.
+    assert "tests/other.py" not in receipt["inspected_paths"]
+    assert not any(call["name"] == "read_file" and call["path"] == "tests/other.py"
+                   for call in receipt["tool_calls"])
+    assert receipt["supplement_new_files"] == 0
+    assert receipt["supplement"]["delivered_reads"] == 0
+
+    (record,) = (output / "public-verification-checkpoints").rglob("*.json")
+    identity = json.loads(record.read_text())["identity"]
+    origin = reviewed_origin(output, CRITERION, value, PublicCriterionStore, identity)
+    assert origin["references"]
+
+
+def test_optional_failure_marker_does_not_leak_into_later_stage(frozen, tmp_path):
+    """A reused result id must not move a later successful turn into failed_turns."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(
+        workspace,
+        synthesis=[payload("python3 -m pytest tests/other.py"),
+                   payload("python3 -m pytest tests/test_api.py"),
+                   payload("python3 -m pytest tests/test_api.py")],
+        supplement_reads=["tests/other.py"],
+    )
+    original_run = worker.run
+    failed_result = None
+
+    async def run(**kwargs):
+        nonlocal failed_result
+        result = await original_run(**kwargs)
+        if (kwargs["stage"] == INVESTIGATION
+                and "targeted evidence supplement" in kwargs["prompt"]):
+            result.status = "failed"
+            result.exit_code = 1
+            failed_result = result
+            record = Path(kwargs["output_dir"])
+            for name in ("metadata.json", "terminal-result.json"):
+                value = json.loads((record / name).read_text())
+                value["status"] = "failed"
+                (record / name).write_text(json.dumps(value))
+            raise WorkerExecutionError(
+                "scripted native supplement failure", code="NATIVE_FAILED",
+                output_dir=record, result=result,
+            )
+        if (kwargs["stage"] == "public-verification-review-ac1-synthesis"
+                and failed_result is not None):
+            # Simulate CPython reusing the released optional result's id by
+            # returning the exact same object for a later successful stage.
+            failed_result.final_text = json.dumps(payload("python3 -m pytest tests/test_api.py"))
+            failed_result.events = []
+            failed_result.status = "completed"
+            failed_result.exit_code = 0
+            failed_result.session_id = "review-synthesis-reused"
+            return failed_result
+        return result
+
+    worker.run = run
+    output = tmp_path / "model"
+    model = model_for(snapshot, worker, output)
+    value, _ = asyncio.run(model.generate_public_verification(
+        "Verify value", acceptance_criteria=(CRITERION,)))
+    assert value.status == "ready"
+
+    generation = receipt_for(output)
+    assert [turn["status"] for turn in generation["native_turns"]] == ["completed"] * 3
+    (failed,) = generation["failed_turns"]
+    assert failed["status"] == "failed"
+    assert failed["stage"] == INVESTIGATION
+
+    review = json.loads(next(
+        output.glob("public-stage-public-verification-review-ac1-*.json"),
+    ).read_text())
+    assert review["status"] == "completed"
+    assert "failed_turns" not in review
+    assert [turn["status"] for turn in review["native_turns"]] == ["completed"] * 2
 
 
 def test_marker_enospc_is_not_published_and_resume_can_consume(frozen, tmp_path, monkeypatch):

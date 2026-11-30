@@ -7,6 +7,7 @@ the worker is scripted; no model, task data or grade is consulted.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import subprocess
 import time
@@ -21,10 +22,11 @@ from jiuwenswarm.long_horizon.clarification import (
     capture_workspace,
     snapshot_workspace,
 )
-from jiuwenswarm.long_horizon.clarification.budget import SideCallBudgetExhausted
+from jiuwenswarm.long_horizon.clarification.budget import SideCallBudgetExhausted, SideCallTicket
 from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable
 from jiuwenswarm.long_horizon.clarification.public_checkpoint import PublicCriterionStore
 from jiuwenswarm.long_horizon.clarification.types import PactAcceptanceCriterion
+from jiuwenswarm.long_horizon.clarification.verification import PublicVerification
 from jiuwenswarm.long_horizon.worker import WorkerExecutionError
 from jiuwenswarm.lh.plugins.native import PublicRepairCap
 from jiuwenswarm.lh.plugins.native_checkpoint import NativeStageRunner, reviewed_origin
@@ -37,6 +39,7 @@ from jiuwenswarm.lh.public_review import (
 from jiuwenswarm.long_horizon.pact.long_horizon_evidence import BenchSideCallAdmission
 from jiuwenswarm.pact_core.benchmark.budget import BenchBudget
 from jiuwenswarm.pact_core.benchmark.types import BenchConfig
+from jiuwenswarm.pact_core.runtime import RuntimeContractError
 
 
 def git(repo: Path, *args: str) -> str:
@@ -301,8 +304,9 @@ def test_real_admission_capacity_preflight_skips_without_consuming_marker(frozen
     # The two-call supplement (investigation plus synthesis) does not fit, so
     # the preflight skips before reservation and leaves the Work marker free.
     assert receipt["supplement_used"] is False
-    assert any(step.get("reason") == "budget" and step.get("remaining_calls") == 1
-               for step in receipt["steps"])
+    capacity_step = next(step for step in receipt["steps"] if step.get("reason") == "capacity")
+    assert capacity_step["remaining_calls"] == 1
+    assert capacity_step["pair_stop"] == "review_reserved"
     assert not list(consumption.glob("public-supplement-*.json"))
     # A fresh lane with capacity can still use the opportunity exactly once.
     second_budget = BenchBudget(
@@ -590,7 +594,7 @@ def test_supplement_marker_is_stable_across_fresh_lane_directories(frozen, tmp_p
     assert len(list(consumption.glob("public-supplement-*.json"))) == 2
 
 
-def test_failed_consumption_write_makes_no_optional_call(frozen, tmp_path):
+def test_unsafe_consumption_root_fails_closed(frozen, tmp_path):
     _, snapshot = frozen
     workspace = snapshot_workspace(snapshot)
     worker = ScriptedWorker(workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"])
@@ -598,13 +602,11 @@ def test_failed_consumption_write_makes_no_optional_call(frozen, tmp_path):
     unsafe = tmp_path / "not-a-directory"
     unsafe.write_text("occupied")
     model._consumption_root = unsafe
-    with pytest.raises(PublicEvidenceUnavailable):
+    with pytest.raises(SideCallIntegrityError):
         asyncio.run(model.generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
-    assert len(worker.calls) == 2
-    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
-    receipt = json.loads((tmp_path / "model/public-stage-public-verification-ac1-0001.json").read_text())
-    assert receipt["supplement_used"] is False
-    assert any(step.get("reason") == "consumption_receipt" for step in receipt["steps"])
+    # An existing non-directory store is an integrity failure, not a capacity
+    # skip, so it fails closed before the first native call.
+    assert worker.calls == []
 
 
 def test_empty_payload_supplement_is_not_evidence(frozen, tmp_path):
@@ -691,7 +693,7 @@ def test_public_failure_metadata_never_mixes_siblings_or_malformed_fields():
         Exception("timeout"), phase="review", stop_class="artifact_invalid", criterion_index=2,
     )
     mark_public_failure(timeout, phase="unknown", stop_class="unknown", clear_index=True)
-    assert public_failure_metadata(timeout) == ("review", "artifact_invalid", None)
+    assert public_failure_metadata(timeout) == ("unknown", "unknown", None)
 
 
 def test_old_plugin_malformed_diagnostics_never_raise():
@@ -779,8 +781,8 @@ def _marker_payload(consumption: Path) -> dict:
     return json.loads(marker.read_text())
 
 
-def test_captured_supplement_without_synthesis_ticket_is_not_delivered(frozen, tmp_path):
-    """One ordinary slot admits the read but not the synthesis that would use it."""
+def test_pair_preflight_skips_before_capturing_undeliverable_evidence(frozen, tmp_path):
+    """A read without a usable synthesis slot is skipped before the marker."""
     _, snapshot = frozen
     workspace = snapshot_workspace(snapshot)
     worker = ScriptedWorker(workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"])
@@ -801,28 +803,21 @@ def test_captured_supplement_without_synthesis_ticket_is_not_delivered(frozen, t
             consumption_root=consumption,
         ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
 
-    supplement = [call for call in worker.calls
-                  if call["stage"] == "public-verification-ac1-investigation"
-                  and "targeted evidence supplement" in call["prompt"]]
-    assert len(supplement) == 1
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
     assert len([call for call in worker.calls
                 if call["stage"] == "public-verification-ac1-synthesis"]) == 1
     assert admission.refused is None and inner.refused is None
     assert admission.capped == []
-    assert len(budget.snapshot()["calls"]) == 3
-
-    marker = _marker_payload(consumption)
-    assert marker["status"] == "skipped"
-    assert marker["result"]["delivered_reads"] == 0
-    assert marker["result"]["delivered_characters"] == 0
-    assert marker["result"]["new_file_count"] == 0
+    assert len(budget.snapshot()["calls"]) == 2
+    assert not list(consumption.glob("public-supplement-*.json"))
     receipt = json.loads(
         (tmp_path / "model/public-stage-public-verification-ac1-0001.json").read_text()
     )
-    assert receipt["supplement_used"] is True
+    assert receipt["supplement_used"] is False
     assert receipt["supplement_new_files"] == 0
-    assert not any(step.get("phase") == "supplement" and step.get("status") == "progressed"
-                   for step in receipt["steps"])
+    capacity_step = next(step for step in receipt["steps"] if step.get("reason") == "capacity")
+    assert capacity_step["remaining_calls"] == 2
+    assert capacity_step["pair_stop"] == "review_reserved"
 
 
 def test_optional_per_call_timeout_preserves_original_unavailable(frozen, tmp_path):
@@ -864,7 +859,7 @@ def test_optional_per_call_timeout_preserves_original_unavailable(frozen, tmp_pa
     assert calls[-1]["status"] == "timeout"
     assert inner.refused is None
     marker = _marker_payload(consumption)
-    assert marker["status"] == "skipped"
+    assert marker["status"] == "failed"
     assert marker["result"]["reason"] == "timeout"
     assert marker["result"]["delivered_reads"] == 0
     assert marker["result"]["delivered_characters"] == 0
@@ -940,49 +935,470 @@ def test_optional_over_repair_denial_does_not_append_shared_capped():
     assert inner.calls == [("optional", at_limit)]
 
 
-def test_portable_optional_admission_keeps_typed_stop_and_deadline():
-    from jiuwenswarm.lh.file_artifacts import Admission, ClarificationBudgetExhausted, ClarificationStopped
+class _OptionalContractAdmission:
+    """Admit ordinary calls, but fail the optional reservation internally."""
 
-    class Config:
-        turn_timeout_seconds = 1.0
+    supports_optional_admission = True
 
-    class Budget:
-        config = Config()
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.calls = 0
 
-        def __init__(self, reason: str | None):
-            self.reason = reason
+    def admit(self, stage: str) -> SideCallTicket:
+        self.calls += 1
+        return SideCallTicket(str(self.calls), None)
 
-        def start_call(self, request, *, adapter_id, purpose, deadline):
-            return None, 0.0, self.reason
+    def try_admit_optional(self, stage: str) -> SideCallTicket | None:
+        raise self.error
 
-        def stop_reason(self, deadline, *, purpose=None):
-            return self.reason
+    def finish(self, ticket: SideCallTicket, *, status: str, detail: str = "") -> None:
+        pass
 
-        def finish_call(self, call_id, *, status, detail=""):
-            raise AssertionError("a refused optional call must not finish a ticket")
 
-    limits = Admission(
-        Budget("trial_budget_exhausted"), deadline=time.time() + 100, workdir=Path("."),
-        adapter_id="portable", stop_requested=lambda: False,
+@pytest.mark.parametrize("trigger", ["unavailable", "unread_reference"])
+def test_internal_contract_error_in_optional_recovery_propagates(trigger, frozen, tmp_path):
+    """Budget-ledger bugs are not repairable model artifacts on either trigger."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    synthesis = [unavailable()] if trigger == "unavailable" else [
+        payload("python3 -m pytest tests/other.py"),
+    ]
+    grep = ["src/api.py", "src/extra.py", "tests/test_api.py"]
+    if trigger == "unread_reference":
+        grep.append("tests/other.py")
+    worker = ScriptedWorker(
+        workspace, synthesis=synthesis, supplement_reads=["src/extra.py"],
+        investigation_grep=grep,
     )
-    with pytest.raises(ClarificationBudgetExhausted) as raised:
-        limits.try_admit_optional("stage")
-    assert getattr(raised.value, "hard_deadline", False) is True
-    assert getattr(raised.value, "stop_reason", None) == "trial_budget_exhausted"
-    assert limits.refused is None
+    admission = _OptionalContractAdmission(RuntimeContractError("offline ledger mismatch"))
+    output = tmp_path / "model"
+    model = model_for(snapshot, worker, output, admission=admission)
+    with pytest.raises(RuntimeContractError, match="offline ledger mismatch"):
+        asyncio.run(model.generate_public_verification(
+            "Verify value", acceptance_criteria=(CRITERION,)))
 
-    capacity = Admission(
-        Budget("review_reserved"), deadline=time.time() + 100, workdir=Path("."),
-        adapter_id="portable", stop_requested=lambda: False,
+    receipt = json.loads((output / "public-stage-public-verification-ac1-0001.json").read_text())
+    assert receipt["status"] == "failed"
+    steps = [step for step in receipt["steps"] if step.get("phase") == "synthesis"]
+    assert [step["status"] for step in steps] == (
+        ["unavailable"] if trigger == "unavailable" else ["rejected"]
     )
-    assert capacity.try_admit_optional("stage") is None
-    assert capacity.refused is None
+    assert len([call for call in worker.calls
+                if call["stage"] == "public-verification-ac1-synthesis"]) == 1
+    # The optional admission failed internally after the immutable opportunity
+    # was consumed; the internal error, not a fabricated artifact repair, wins.
+    assert receipt["supplement_used"] is True
 
-    stopped = Admission(
-        Budget(None), deadline=time.time() + 100, workdir=Path("."),
-        adapter_id="portable", stop_requested=lambda: True,
+
+def test_internal_type_error_in_optional_investigation_is_not_an_artifact(frozen, tmp_path):
+    """An unrelated programming error inside optional work must not seed repair."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"])
+    original_run = worker.run
+
+    async def run(**kwargs):
+        if (kwargs["stage"] == "public-verification-ac1-investigation"
+                and "targeted evidence supplement" in kwargs["prompt"]):
+            worker.calls.append({"stage": kwargs["stage"], "prompt": kwargs["prompt"],
+                                 "session_id": kwargs["session_id"], "tool_policy": "configured"})
+            raise TypeError("offline internal defect")
+        return await original_run(**kwargs)
+
+    worker.run = run
+    output = tmp_path / "model"
+    model = model_for(snapshot, worker, output)
+    with pytest.raises(TypeError, match="offline internal defect"):
+        asyncio.run(model.generate_public_verification(
+            "Verify value", acceptance_criteria=(CRITERION,)))
+
+    receipt = json.loads((output / "public-stage-public-verification-ac1-0001.json").read_text())
+    assert receipt["status"] == "failed"
+    assert [step["status"] for step in receipt["steps"]
+            if step.get("phase") == "synthesis"] == ["unavailable"]
+    assert len([call for call in worker.calls
+                if call["stage"] == "public-verification-ac1-synthesis"]) == 1
+
+
+def _bench_admission(tmp_path: Path, workspace: Path, *, name: str, max_role_calls: int | None):
+    budget = BenchBudget(
+        tmp_path / f"budget-{name}",
+        BenchConfig(task_id=name, trial_id="t", budget_seconds=600,
+                    max_role_calls=max_role_calls),
+        "work",
     )
-    with pytest.raises(ClarificationStopped) as raised:
-        stopped.try_admit_optional("stage")
-    assert getattr(raised.value, "optional_stop", False) is True
-    assert stopped.refused is None
+    inner = BenchSideCallAdmission(
+        budget, deadline=time.time() + 500, workdir=workspace,
+        adapter_id=name, stop_requested=lambda: False,
+    )
+    return budget, inner, PublicRepairCap(inner, SideCallBudgetExhausted, attempts=3)
+
+
+def test_no_dispatch_capacity_skip_is_not_an_observed_attempt(frozen, tmp_path):
+    """A pair lookahead refusal writes no call, usage or failed-turn audit row."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"])
+    budget, inner, admission = _bench_admission(
+        tmp_path, workspace, name="capacity", max_role_calls=3,
+    )
+    consumption = tmp_path / "consumption"
+    with pytest.raises(PublicEvidenceUnavailable):
+        asyncio.run(model_for(
+            snapshot, worker, tmp_path / "model", admission=admission,
+            consumption_root=consumption,
+        ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+
+    assert inner.refused is None
+    calls = budget.snapshot()["calls"]
+    assert len(calls) == 2 and len({call["id"] for call in calls}) == 2
+    receipt = json.loads(
+        (tmp_path / "model/public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    assert receipt["status"] == "unavailable"
+    assert len(receipt["native_turns"]) == 2
+    assert "failed_turns" not in receipt
+    assert receipt["usage"] == {"input_tokens": 20, "output_tokens": 10}
+    step = next(row for row in receipt["steps"] if row.get("reason") == "capacity")
+    assert "sequence" not in step
+    assert not list(consumption.glob("public-supplement-*.json"))
+
+
+def test_after_dispatch_native_budget_result_keeps_usage_once(frozen, tmp_path):
+    """The typed mandatory repair still succeeds after a native budget stop."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(
+        workspace,
+        synthesis=[payload("python3 -m pytest tests/other.py"),
+                   payload("python3 -m pytest tests/test_api.py")],
+        supplement_reads=["tests/other.py"],
+        investigation_grep=["src/api.py", "src/extra.py", "tests/test_api.py", "tests/other.py"],
+    )
+    original_run = worker.run
+
+    async def run(**kwargs):
+        result = await original_run(**kwargs)
+        if (kwargs["stage"] == "public-verification-ac1-investigation"
+                and "targeted evidence supplement" in kwargs["prompt"]):
+            result.status = "budget_exhausted"
+            result.exit_code = 0
+        return result
+
+    worker.run = run
+    budget, inner, admission = _bench_admission(
+        tmp_path, workspace, name="native-budget", max_role_calls=7,
+    )
+    consumption = tmp_path / "consumption"
+    value, _ = asyncio.run(model_for(
+        snapshot, worker, tmp_path / "model", admission=admission,
+        consumption_root=consumption,
+    ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    assert value.status == "ready"
+
+    calls = budget.snapshot()["calls"]
+    assert len(calls) == 6
+    assert len({call["id"] for call in calls}) == 6
+    assert [call["status"] for call in calls].count("timeout") == 1
+    receipt = json.loads(
+        (tmp_path / "model/public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    assert receipt["status"] == "completed"
+    assert [turn["stage"] for turn in receipt["native_turns"]] == [
+        "public-verification-ac1-investigation",
+        "public-verification-ac1-synthesis",
+        "public-verification-ac1-synthesis",
+    ]
+    (failed,) = receipt["failed_turns"]
+    assert failed["status"] == "budget_exhausted"
+    assert failed["stage"] == "public-verification-ac1-investigation"
+    assert failed["usage"] == {"input_tokens": 10, "output_tokens": 5}
+    assert receipt["usage"] == {"input_tokens": 40, "output_tokens": 20}
+    step = next(row for row in receipt["steps"]
+                if row.get("phase") == "supplement" and row.get("status") == "failed")
+    assert step["reason"] == "native_budget"
+    assert step["sequence"] == failed["sequence"]
+    assert len(list(consumption.glob("public-supplement-*.json"))) == 1
+    assert inner.refused is None
+
+
+@pytest.mark.parametrize("with_candidate", [True, False])
+def test_optional_directory_capacity_failure_only_skips_the_supplement(
+    frozen, tmp_path, monkeypatch, with_candidate,
+):
+    import jiuwenswarm.long_horizon.clarification.model as model_module
+
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    consumption = tmp_path / "consumption"
+    real_ensure = model_module.ensure_owner_only_directory
+    ensured: list[Path] = []
+
+    def capacity_failure(path):
+        ensured.append(Path(path))
+        if Path(path) == consumption:
+            raise OSError(errno.ENOSPC, "offline exhausted disk")
+        return real_ensure(path)
+
+    monkeypatch.setattr(model_module, "ensure_owner_only_directory", capacity_failure)
+    grep = ["src/api.py", "src/extra.py", "tests/test_api.py"]
+    if not with_candidate:
+        grep.remove("src/extra.py")
+    worker = ScriptedWorker(
+        workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"],
+        investigation_grep=grep,
+    )
+    model = model_for(
+        snapshot, worker, tmp_path / "model", consumption_root=consumption,
+    )
+    with pytest.raises(PublicEvidenceUnavailable):
+        asyncio.run(model.generate_public_verification(
+            "Verify value", acceptance_criteria=(CRITERION,)))
+
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
+    receipt = json.loads(
+        (tmp_path / "model/public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    assert receipt["supplement_used"] is False
+    assert not consumption.exists()
+    if with_candidate:
+        assert receipt["steps"][-1]["reason"] == "storage_capacity"
+        assert ensured.count(consumption) == 1
+    else:
+        assert receipt["steps"][-1]["reason"] == "no_candidate"
+        assert consumption not in ensured
+
+
+def test_optional_directory_capacity_keeps_the_typed_mandatory_repair(
+    frozen, tmp_path, monkeypatch,
+):
+    import jiuwenswarm.long_horizon.clarification.model as model_module
+
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    consumption = tmp_path / "consumption"
+    real_ensure = model_module.ensure_owner_only_directory
+
+    def capacity_failure(path):
+        if Path(path) == consumption:
+            raise OSError(errno.EDQUOT, "offline quota exhausted")
+        return real_ensure(path)
+
+    monkeypatch.setattr(model_module, "ensure_owner_only_directory", capacity_failure)
+    worker = ScriptedWorker(
+        workspace,
+        synthesis=[payload("python3 -m pytest tests/other.py"),
+                   payload("python3 -m pytest tests/test_api.py")],
+        supplement_reads=["tests/other.py"],
+        investigation_grep=["src/api.py", "tests/test_api.py", "tests/other.py"],
+    )
+    output = tmp_path / "model"
+    value, _ = asyncio.run(model_for(
+        snapshot, worker, output, consumption_root=consumption,
+    ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    assert value.status == "ready"
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
+    assert len([call for call in worker.calls
+                if call["stage"] == "public-verification-ac1-synthesis"]) == 2
+    receipt = json.loads(
+        (output / "public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    assert receipt["status"] == "completed"
+    assert receipt["supplement_used"] is False
+    assert not consumption.exists()
+    assert any(row.get("reason") == "storage_capacity" for row in receipt["steps"])
+
+
+@pytest.mark.parametrize("trigger", ["unavailable", "unread_reference"])
+@pytest.mark.parametrize("case", ["json_decode", "unicode_decode", "validation"])
+def test_benign_optional_output_errors_preserve_original_disposition(frozen, tmp_path, trigger, case):
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    if trigger == "unavailable":
+        synthesis = [unavailable()]
+        grep = ["src/api.py", "src/extra.py", "tests/test_api.py"]
+    else:
+        synthesis = [payload("python3 -m pytest tests/other.py"),
+                     payload("python3 -m pytest tests/test_api.py")]
+        grep = ["src/api.py", "tests/test_api.py", "tests/other.py"]
+    worker = ScriptedWorker(
+        workspace, synthesis=synthesis, supplement_reads=["src/extra.py"],
+        investigation_grep=grep,
+    )
+    original_run = worker.run
+
+    async def run(**kwargs):
+        if (kwargs["stage"] == "public-verification-ac1-investigation"
+                and "targeted evidence supplement" in kwargs["prompt"]):
+            if case == "json_decode":
+                raise json.JSONDecodeError("bad native reply", "{bad", 0)
+            if case == "unicode_decode":
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad native reply")
+            PublicVerification.model_validate({"schema": "bad"})
+        return await original_run(**kwargs)
+
+    worker.run = run
+    output = tmp_path / "model"
+    model = model_for(snapshot, worker, output)
+    if trigger == "unavailable":
+        with pytest.raises(PublicEvidenceUnavailable) as raised:
+            asyncio.run(model.generate_public_verification(
+                "Verify value", acceptance_criteria=(CRITERION,)))
+        assert raised.value.reason == unavailable()["reason"]
+        synthesis_calls = 1
+        status = "unavailable"
+    else:
+        value, _ = asyncio.run(model.generate_public_verification(
+            "Verify value", acceptance_criteria=(CRITERION,)))
+        assert value.status == "ready"
+        synthesis_calls = 2
+        status = "completed"
+    receipt = json.loads(
+        (output / "public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    assert receipt["status"] == status
+    assert receipt["supplement_used"] is True
+    assert len([call for call in worker.calls
+                if call["stage"] == "public-verification-ac1-synthesis"]) == synthesis_calls
+    step = next(row for row in receipt["steps"]
+                if row.get("phase") == "supplement" and row.get("status") == "failed")
+    assert "failed_turns" not in receipt
+
+
+@pytest.mark.parametrize("trigger", ["unavailable", "unread_reference"])
+@pytest.mark.parametrize("error_type", ["type_error", "contract_error"])
+def test_programming_optional_errors_propagate_and_finish_one_ticket(
+    frozen, tmp_path, trigger, error_type,
+):
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    if trigger == "unavailable":
+        synthesis = [unavailable()]
+        grep = ["src/api.py", "src/extra.py", "tests/test_api.py"]
+    else:
+        synthesis = [payload("python3 -m pytest tests/other.py"),
+                     payload("python3 -m pytest tests/test_api.py")]
+        grep = ["src/api.py", "tests/test_api.py", "tests/other.py"]
+    worker = ScriptedWorker(
+        workspace, synthesis=synthesis, supplement_reads=["src/extra.py"],
+        investigation_grep=grep,
+    )
+    error = (TypeError("offline admission bug") if error_type == "type_error"
+             else RuntimeContractError("offline ledger mismatch"))
+    original_run = worker.run
+
+    async def run(**kwargs):
+        if (kwargs["stage"] == "public-verification-ac1-investigation"
+                and "targeted evidence supplement" in kwargs["prompt"]):
+            raise error
+        return await original_run(**kwargs)
+
+    worker.run = run
+    budget, inner, admission = _bench_admission(
+        tmp_path, workspace, name=f"propagate-{trigger}-{error_type}",
+        max_role_calls=None,
+    )
+    output = tmp_path / "model"
+    with pytest.raises(type(error)) as raised:
+        asyncio.run(model_for(
+            snapshot, worker, output, admission=admission,
+            consumption_root=tmp_path / "consumption",
+        ).generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    assert raised.value is error
+    calls = budget.snapshot()["calls"]
+    assert len(calls) == 3
+    assert len({call["id"] for call in calls}) == 3
+    assert calls[-1]["status"] == "error"
+    assert inner.refused is None
+    assert len([call for call in worker.calls
+                if call["stage"] == "public-verification-ac1-synthesis"]) == 1
+    assert not any("-review-" in call["stage"] for call in worker.calls)
+    receipt = json.loads(
+        (output / "public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    assert receipt["status"] == "failed"
+
+
+def test_unavailable_failed_optional_investigation_is_counted_once(frozen, tmp_path):
+    """A real failed native result restores unavailable with one synthesis."""
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    worker = ScriptedWorker(workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"])
+    original_run = worker.run
+
+    async def run(**kwargs):
+        result = await original_run(**kwargs)
+        if (kwargs["stage"] == "public-verification-ac1-investigation"
+                and "targeted evidence supplement" in kwargs["prompt"]):
+            result.status = "failed"
+            result.exit_code = 1
+            record = Path(kwargs["output_dir"])
+            for name in ("metadata.json", "terminal-result.json"):
+                value = json.loads((record / name).read_text())
+                value["status"] = "failed"
+                (record / name).write_text(json.dumps(value))
+            raise WorkerExecutionError(
+                "scripted failed optional investigation", code="NATIVE_FAILED",
+                output_dir=record, result=result,
+            )
+        return result
+
+    worker.run = run
+    output = tmp_path / "model"
+    model = model_for(snapshot, worker, output)
+    with pytest.raises(PublicEvidenceUnavailable) as raised:
+        asyncio.run(model.generate_public_verification(
+            "Verify value", acceptance_criteria=(CRITERION,)))
+    assert raised.value.reason == unavailable()["reason"]
+    assert len([call for call in worker.calls
+                if call["stage"] == "public-verification-ac1-synthesis"]) == 1
+    assert not any("-review-" in call["stage"] for call in worker.calls)
+    receipt = json.loads(
+        (output / "public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    assert receipt["status"] == "unavailable"
+    assert [turn["stage"] for turn in receipt["native_turns"]] == [
+        "public-verification-ac1-investigation",
+        "public-verification-ac1-synthesis",
+        "public-verification-ac1-investigation",
+    ]
+    assert receipt["usage"] == {"input_tokens": 30, "output_tokens": 15}
+    assert receipt["supplement_used"] is True
+
+
+def test_captured_marker_capacity_stops_the_optional_supplement(
+    frozen, tmp_path, monkeypatch,
+):
+    """A full volume after the optional read cannot turn into a stage failure."""
+    import jiuwenswarm.long_horizon.clarification.model as model_module
+
+    _, snapshot = frozen
+    workspace = snapshot_workspace(snapshot)
+    real_write = model_module.atomic_write_owner_only_text
+
+    def capacity_on_captured(path, text, **kwargs):
+        if '"status": "captured"' in text:
+            raise OSError(errno.ENOSPC, "offline exhausted disk")
+        return real_write(path, text, **kwargs)
+
+    monkeypatch.setattr(model_module, "atomic_write_owner_only_text", capacity_on_captured)
+    worker = ScriptedWorker(
+        workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/test_api.py")],
+        supplement_reads=["src/extra.py"],
+    )
+    output = tmp_path / "model"
+    with pytest.raises(PublicEvidenceUnavailable):
+        asyncio.run(model_for(snapshot, worker, output).generate_public_verification(
+            "Verify value", acceptance_criteria=(CRITERION,)))
+    # The optional investigation was already issued and its usage is retained,
+    # but its captured evidence never reaches a synthesis.
+    assert len([call for call in worker.calls
+                if call["stage"] == "public-verification-ac1-synthesis"]) == 1
+    receipt = json.loads(
+        (output / "public-stage-public-verification-ac1-0001.json").read_text()
+    )
+    assert receipt["status"] == "unavailable"
+    assert receipt["supplement_used"] is True
+    assert receipt["supplement_new_files"] == 0
+    assert any(row.get("status") == "skipped" and row.get("reason") == "storage_capacity"
+               for row in receipt["steps"])

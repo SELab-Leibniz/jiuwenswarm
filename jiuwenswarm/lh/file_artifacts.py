@@ -31,13 +31,6 @@ class ClarificationStopped(ClarificationBudgetExhausted):
     pass
 
 
-def _optional_stop(message: str) -> ClarificationStopped:
-    """A typed stop that cannot be mistaken for an ordinary capacity refusal."""
-    stop = ClarificationStopped(message)
-    stop.optional_stop = True
-    return stop
-
-
 class ExternalInvocationStore:
     """One atomic invocation record and an exclusive owner for a running driver."""
 
@@ -109,51 +102,6 @@ class Admission:
         if call_id is None:
             self.refused = stop
             raise ClarificationBudgetExhausted(f"clarification call refused: {stop}")
-        self.admitted.append(stage)
-        return Ticket(call_id, timeout)
-
-    def _optional_hard_limit(self, stop: str, stage: str) -> ClarificationBudgetExhausted:
-        """Keep the authoritative deadline reason instead of a bare timeout."""
-        limit = ClarificationBudgetExhausted(
-            f"optional clarification call {stage} refused by the trial budget: {stop}"
-        )
-        limit.hard_deadline = True
-        limit.stop_reason = stop
-        return limit
-
-    def raise_if_optional_stopped(self, stage: str) -> None:
-        """Surface an authoritative stop/deadline before an optional skip."""
-        if self.stop_requested():
-            raise _optional_stop("invocation stopped before optional clarification call")
-        stop_reason = getattr(self.budget, "stop_reason", None)
-        if callable(stop_reason):
-            stop = stop_reason(self.deadline, purpose=f"clarification:{stage}")
-            if stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
-                raise self._optional_hard_limit(stop, stage)
-
-    def try_admit_optional(self, stage: str) -> Ticket | None:
-        """Reserve an optional side call without publishing a capacity refusal."""
-        if self.stop_requested():
-            raise _optional_stop("invocation stopped before optional clarification call")
-        request = TurnRequest(
-            role="reviewer",
-            prompt=stage,
-            workdir=self.workdir,
-            timeout_seconds=self.budget.config.turn_timeout_seconds,
-            deadline=self.deadline,
-        )
-        call_id, timeout, stop = self.budget.start_call(
-            request, adapter_id=self.adapter_id, purpose=f"clarification:{stage}", deadline=self.deadline,
-        )
-        if call_id is None:
-            if self.stop_requested():
-                raise _optional_stop("invocation stopped during optional clarification admission")
-            if stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
-                raise self._optional_hard_limit(stop, stage)
-            return None
-        if self.stop_requested():
-            self.budget.finish_call(call_id, status="error", detail="invocation stopped")
-            raise _optional_stop("invocation stopped after optional clarification admission")
         self.admitted.append(stage)
         return Ticket(call_id, timeout)
 

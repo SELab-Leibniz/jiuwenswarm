@@ -34,7 +34,7 @@
       "artifacts.py": "67077e23a8a1c1d5a3fe7404c6785a8c8ee6e20a764115e62115df75ce1503c0",
       "benchmark/__init__.py": "b36824da9955f4c4ec5b847480b84e031286fb9c03d7e4e972400f1e7f3cd4af",
       "benchmark/bridge.py": "7371bc4b4d9a7dd668e48d9fbf095652250786f1f1957f21c9037e40546447f4",
-      "benchmark/budget.py": "b635b2c41b14cd2ec5760905aef43a55ed84e3cbdcf9b5dc972456795513fd76",
+      "benchmark/budget.py": "5434b4e1cdb7ddf2cddcfc0af201478e7e75f54b840684d43689f8e8aad90f26",
       "benchmark/cli.py": "ad7e87ce8e0b28f90823a0b33c9ed8fe153a70b53ad170ac7c00f17c3df74b81",
       "benchmark/driver.py": "6c1abe863182573bffc2ebed64c95ce19225593023b055cf632c04b79af99c51",
       "benchmark/failures.py": "a2bbb4c64e60275dafa3839b28ff2e18c891aab6e2a406d958314c9454a8861e",
@@ -86,8 +86,8 @@
     "On explicit native suite resume, derive the advisory regression handoff from the same Work's current verified candidate; deliver it through the native Worker admission. Persistent SDK session rotation and its cross-Work event ledger stay upstream.",
     "Use consecutive, Work-bound stall counters for implementation, clarification and review. Keep lifetime usage and the original admission deadline across resumes.",
     "Adapt the upstream accepted-file check to native run-JSON patch publication. Compare the caller's Git-visible files and modes with the sealed Core tree; use the caller workspace without a solver session or a new commit.",
-    "Add one typed public-evidence supplement per criterion phase inside the native model; it reuses the original investigation/synthesis sessions, stage receipt, deadline and admission, and never expands the frozen discovered candidate set.",
-    "Project bounded public-review diagnostics (original 1-based criterion index, phase, stop class, completion counts and supplement metrics) into lh.finished; legacy outcome keys and direct --lh stdout stay unchanged."
+    "Add one typed public-evidence supplement per criterion phase inside the native model; it reuses the original investigation/synthesis sessions, stage receipt, deadline and admission, and never expands the frozen discovered candidate set. A failed optional turn remains failed-attempt audit data with its usage, while completed-turn provenance stays strict.",
+    "Project bounded public-review diagnostics (original 1-based criterion index, phase, stop class, completion counts and supplement metrics) into lh.finished; legacy outcome keys and direct --lh stdout stay unchanged. A global timeout clears inherited lane attribution before stamping unknown."
   ],
   "companion_wheels": {
     "pathspec": {
@@ -183,7 +183,7 @@
       "source_sha256": "957cd0fe1db81fcafd3b86fe5de0d17a30dc1c4ef973fe768efe011a69ed8889"
     },
     "jiuwenswarm/lh/file_artifacts.py": {
-      "sha256": "46d62f8b6743c8f6a313dcbc1058d8ae367c62e9fdf708acd1873497f265bc04",
+      "sha256": "0bc5a9838854f9b3fa9b4211aff9db303d64ca1fb2d2d05e5c69db0816b41fd1",
       "source": "src/long_horizon/file_artifacts.py",
       "source_sha256": "af1863a662a8254bb5165dd7178a23b6151386563fca17b3f555b706c509d6d9"
     },
@@ -273,7 +273,7 @@
       "source_sha256": "9b0a78c6b9f13fbc321776286f0875303ff5cfe928000603740215c26311253d"
     },
     "jiuwenswarm/lh/plugins/native.py": {
-      "sha256": "90dc07606e41b6e9b828df9f60c9a3fea14e0b48aa70a4236c2dde0ba77718b5",
+      "sha256": "70a9a8e0c98ed41c3c723f33820de7865279835a0acffc68cad1780c15e75f4b",
       "source": "src/long_horizon/plugins/native.py",
       "source_sha256": "6f535a746d461ff3a1a2bd62cbed6e4d91a0400e750b76501bb860229c77a459"
     },
@@ -318,7 +318,7 @@
       "source_sha256": "187499a4b9ef5e1fffeecc96d5b29f02d9ce51a5b0c0a38bfc4513f7760713a0"
     },
     "jiuwenswarm/lh/public_review.py": {
-      "sha256": "a79dc69063e5ae0e7ae0e43aaf81a23a03a3bc81971b4c568f398579d22535ff",
+      "sha256": "5034fccac1b97d12cc8f3ccad0e2a23eb22286c28f4cf75c6f2fd3726aa0eebf",
       "source": "src/long_horizon/public_review.py",
       "source_sha256": "175c9b7e3943fe08c8d447b3911efa67d77bee95575d13bcab6ffbc4bcd77fab"
     },
@@ -465,7 +465,7 @@
       "source_sha256": "5ed82bc991289844cfeb32a966582a5098dac289fc369bdc6ee749c919145af9"
     },
     "jiuwenswarm/long_horizon/clarification/model.py": {
-      "sha256": "44f5bdfdbbd00e8945f01cee327237b4db15b03c49dec583073abd9cb8ccb6be",
+      "sha256": "c84916585e8925cbe32272c044986894d55933155a0d30eec01ef5b249386698",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/model.py",
       "source_sha256": "142d86aad72cd7e3438e2d36174c3fda5c412592691afb4f15f4c134cb61c897"
     },
@@ -573,7 +573,7 @@
       "source_sha256": "f68c8600e457e5c237c036a263fc4c17561a3b6a87cd820e093633562aeb1c85"
     },
     "jiuwenswarm/long_horizon/pact/long_horizon_evidence.py": {
-      "sha256": "4990cb7cde2a0afd42f55573270625b2282de0009c4298e3fb7f536814ebb82e",
+      "sha256": "5dd8f22027a60a2326e49566f6d9d88129cf03d7526adcb4291af408140eb1b2",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/pact/long_horizon_evidence.py",
       "source_sha256": "0db97439974cc6e2a948263f1a1929d65a61bc027a09ee0c71057fd203c18c96"
     },
