@@ -3673,24 +3673,46 @@ class JiuwenWorker:
         metadata["requested_config_sha256"] = _sha256(output_dir / "native-config.before.yaml")
         views = _stage_views(workspace)
         stage_environment = _state_environment(state, read_only=read_only, views=views)
+        stage_log_dir = state / "openjiuwen-logs"
         if not read_only:
-            # Binding launch invariant: a writable stage's child environment is
-            # byte-identical to baseline 0cb95eb. The companion-wide bytecode
-            # default is retained for read-only stages and for callers that
-            # explicitly supplied it, but it is not injected into a writable
-            # launcher that main started without it.
+            # Binding launch invariant: a writable stage's argv is exactly the
+            # baseline 0cb95eb tuple. Its environment adds only the explicit
+            # stage log destination, consumed before the native CLI chdirs into
+            # the project. The companion-wide bytecode default is retained for
+            # read-only stages and for callers that explicitly supplied it, but
+            # it is not injected into a writable launcher that main started
+            # without it.
             stage_environment = dict(stage_environment)
             stage_environment.pop("PYTHONDONTWRITEBYTECODE", None)
+            stage_environment["JIUWENSWARM_STAGE_LOG_DIR"] = str(stage_log_dir)
+        else:
+            # Read-only stages configure their own absolute log destination in
+            # the companion bootstrap; do not leave a writable-only marker in
+            # the child environment.
+            environment.pop("JIUWENSWARM_STAGE_LOG_DIR", None)
         environment.update(stage_environment)
         metadata["stage_writes"] = {
             "schema": "long-horizon/stage-writes/v1",
             "read_only": read_only,
             "state_dir": str(state),
             "view_dirs": [str(view) for view in views],
-            "log_dir": str(state / "openjiuwen-logs") if read_only else None,
+            "log_dir": str(stage_log_dir) if read_only else None,
             "memory_db": str(state / "memory" / "memory.db") if read_only else None,
             "temporary_dir": str(state / "tmp") if read_only else None,
             "mechanism": "companion-native-entry" if read_only else "native-launcher",
+            # Metadata is written before the child starts. These are configured
+            # destinations, not observations of the child runtime.
+            "configured": {
+                "log_dir": str(stage_log_dir),
+                "log_dir_source": (
+                    "companion-native-entry" if read_only
+                    else "JIUWENSWARM_STAGE_LOG_DIR"
+                ),
+                "coding_memory_root": str(
+                    state / "agent" / "workspace" / "coding_memory"
+                ),
+                "coding_memory_source": "JIUWENSWARM_DATA_DIR",
+            },
         }
         if read_only:
             # Ownership is established before the reviewer credential drop.

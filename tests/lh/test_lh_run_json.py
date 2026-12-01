@@ -7,13 +7,27 @@ import shlex
 import subprocess
 import time
 import sys
+from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from jiuwenswarm.channels.process_cli.machine_io import OneShotWriter
 from jiuwenswarm.lh import cli, run_json
-from jiuwenswarm.lh.controller import BenchmarkOutcome
+from jiuwenswarm.lh.controller import BenchmarkOutcome, LongHorizonBenchmark
+from jiuwenswarm.lh.runtime_error_diagnostics import classify_runtime_error
+from jiuwenswarm.pact_core.runtime import RuntimeContractError, RuntimeStateError
+
+_OUTCOME_KEYS = {
+    "selection",
+    "internal_failure",
+    "stop_reason",
+    "work_id",
+    "candidate_available",
+    "fixed_window_wait_revision",
+    "public_review_basis_sha256",
+}
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -299,6 +313,245 @@ def test_lh_finished_keeps_old_payload_without_public_review_metadata(tmp_path, 
         "event_type", "long_horizon", "outcome", "applied_files", "verified_workspace_tree",
         "apply_error", "elapsed_seconds",
     }
+
+
+class _StrSubclass(str):
+    pass
+
+
+class _CopyTransformingCategoryStr(str):
+    def __deepcopy__(self, memo):
+        return "pact_state"
+
+
+class _CopyTransformingCategoryObject:
+    def __deepcopy__(self, memo):
+        return "pact_state"
+
+
+class _CopyRaisingCategoryStr(str):
+    def __deepcopy__(self, memo):
+        raise RuntimeError("SENTINEL-runtime-category-deepcopy")
+
+
+_MALFORMED_COPY_CATEGORIES = [
+    pytest.param(_CopyTransformingCategoryStr("SENTINEL-runtime-category-7f3a"), id="transforming-str-subclass"),
+    pytest.param(_CopyTransformingCategoryObject(), id="transforming-object"),
+    pytest.param(_CopyRaisingCategoryStr("pact_state"), id="raising-str-subclass"),
+]
+
+
+def _finished_for(tmp_path, monkeypatch, outcome):
+    repo = _repo(tmp_path)
+    source = _run_doc(tmp_path, repo)
+
+    async def fake_controller(options):
+        return outcome
+
+    monkeypatch.setattr(cli, "run_controller", fake_controller)
+    stream = io.StringIO()
+    writer = OneShotWriter(stream, request_id="req-runtime")
+    result = asyncio.run(run_json.run_lh_document(str(source), _support(tmp_path), writer))
+    records = _records(stream)
+    finished = next(record["payload"] for record in records
+                    if record.get("type") == "event" and record.get("event_type") == "lh.finished")
+    return finished, result
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (RuntimeStateError("state"), "pact_state"),
+        (RuntimeContractError("contract"), "pact_contract"),
+        (TimeoutError("timeout"), "timeout"),
+        (OSError("os"), "os_error"),
+        (subprocess.CalledProcessError(1, ["cmd"]), "subprocess"),
+        (subprocess.TimeoutExpired(["cmd"], 1), "timeout"),
+        (RuntimeError("unresolved"), "unknown"),
+    ],
+)
+def test_runtime_error_category_classifies_trusted_families(exc, expected):
+    assert classify_runtime_error(exc) == expected
+
+
+def test_runtime_error_category_rejects_same_named_unrelated_class():
+    spoof = type("RuntimeStateError", (Exception,), {})
+    assert classify_runtime_error(spoof("SENTINEL-spoof-2b1a")) == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_controller_owns_runtime_error_category_after_publication(tmp_path, git_repo_factory, monkeypatch):
+    from test_suite_flow import plugin as suite_plugin, trial
+
+    controller = LongHorizonBenchmark(trial(tmp_path, git_repo_factory), plugin=suite_plugin([]))
+
+    async def fail(runtime, output):
+        raise RuntimeStateError("unresolved runtime failure")
+
+    monkeypatch.setattr(controller, "_execute_with_finish_boundary", fail)
+    outcome = await controller.run()
+    assert outcome.selection is not None and outcome.selection.exists()
+    assert outcome.internal_failure is True and outcome.stop_reason == "runtime_error"
+    assert outcome.runtime_error_category == "pact_state"
+
+
+@pytest.mark.asyncio
+async def test_controller_unresolved_runtime_error_becomes_unknown(tmp_path, git_repo_factory, monkeypatch):
+    from test_suite_flow import plugin as suite_plugin, trial
+
+    controller = LongHorizonBenchmark(trial(tmp_path, git_repo_factory), plugin=suite_plugin([]))
+
+    async def fail(runtime, output):
+        raise RuntimeError("SENTINEL-unresolved-5c2d")
+
+    monkeypatch.setattr(controller, "_execute_with_finish_boundary", fail)
+    outcome = await controller.run()
+    assert outcome.internal_failure is True and outcome.stop_reason == "runtime_error"
+    assert outcome.runtime_error_category == "unknown"
+    assert "SENTINEL-unresolved-5c2d" not in json.dumps(asdict(outcome), default=str)
+
+
+@pytest.mark.asyncio
+async def test_controller_preserves_existing_failure_without_category(tmp_path, git_repo_factory, monkeypatch):
+    from test_suite_flow import plugin as suite_plugin, trial
+
+    controller = LongHorizonBenchmark(trial(tmp_path, git_repo_factory), plugin=suite_plugin([]))
+    prior = {"type": "EarlierFailure", "reason": "public_evidence_unavailable", "detail": "earlier"}
+
+    async def fail(runtime, output):
+        controller._invocation.failure = prior
+        controller._invocation.stop_reason = "public_evidence_unavailable"
+        raise RuntimeStateError("secondary runtime failure")
+
+    monkeypatch.setattr(controller, "_execute_with_finish_boundary", fail)
+    outcome = await controller.run()
+    assert controller._invocation.failure is prior
+    assert outcome.internal_failure is True and outcome.stop_reason == "public_evidence_unavailable"
+    assert outcome.runtime_error_category is None
+
+
+@pytest.mark.asyncio
+async def test_controller_drops_category_when_final_stop_reason_changes(tmp_path, git_repo_factory, monkeypatch):
+    from test_suite_flow import plugin as suite_plugin, trial
+
+    controller = LongHorizonBenchmark(trial(tmp_path, git_repo_factory), plugin=suite_plugin([]))
+    real_publish = controller._publish
+
+    async def fail(runtime, output):
+        raise RuntimeStateError("runtime failure")
+
+    def publish(runtime, output, frozen):
+        controller._invocation.stop_reason = "budget_exhausted"
+        return real_publish(runtime, output, frozen)
+
+    monkeypatch.setattr(controller, "_execute_with_finish_boundary", fail)
+    monkeypatch.setattr(controller, "_publish", publish)
+    outcome = await controller.run()
+    assert outcome.internal_failure is True and outcome.stop_reason == "budget_exhausted"
+    assert outcome.runtime_error_category is None
+
+
+def test_lh_finished_projects_owned_runtime_error_category(tmp_path, monkeypatch):
+    finished, result = _finished_for(
+        tmp_path,
+        monkeypatch,
+        BenchmarkOutcome(None, True, "runtime_error", "work-runtime", runtime_error_category="pact_contract"),
+    )
+    assert finished["runtime_error_category"] == "pact_contract"
+    assert set(finished["outcome"]) == _OUTCOME_KEYS
+    assert "runtime_error_category" not in finished["outcome"]
+    assert "public_review_diagnostics" not in finished["outcome"]
+    assert result.exit_code == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("pact_state", "pact_state"),
+        ("unknown", "unknown"),
+        (None, None),
+        (_StrSubclass("pact_state"), None),
+        (1, None),
+        (True, None),
+        (["pact_state"], None),
+        ({"category": "pact_state"}, None),
+        ("pact_state" + "x" * 64, None),
+        ("SENTINEL-runtime-category-7f3a", None),
+    ],
+)
+def test_lh_finished_sanitizes_runtime_error_category(tmp_path, monkeypatch, value, expected):
+    finished, result = _finished_for(
+        tmp_path,
+        monkeypatch,
+        BenchmarkOutcome(None, True, "runtime_error", "work-runtime", runtime_error_category=value),
+    )
+    if expected is None:
+        assert "runtime_error_category" not in finished
+        assert "SENTINEL-runtime-category-7f3a" not in json.dumps(finished)
+    else:
+        assert finished["runtime_error_category"] == expected
+    assert set(finished["outcome"]) == _OUTCOME_KEYS
+    assert result.exit_code == 1
+
+
+@pytest.mark.parametrize("value", _MALFORMED_COPY_CATEGORIES)
+def test_lh_finished_drops_category_without_copying_raw_value(tmp_path, monkeypatch, value):
+    finished, result = _finished_for(
+        tmp_path,
+        monkeypatch,
+        BenchmarkOutcome(None, True, "runtime_error", "work-runtime", runtime_error_category=value),
+    )
+    assert "runtime_error_category" not in finished
+    assert "SENTINEL-runtime-category" not in json.dumps(finished)
+    assert set(finished["outcome"]) == _OUTCOME_KEYS
+    assert result.exit_code == 1
+
+
+@pytest.mark.parametrize(
+    ("internal_failure", "stop_reason"),
+    [
+        (False, "runtime_error"),
+        (True, "integrity_failure"),
+        (True, "public_evidence_unavailable"),
+        (True, "review_time_admission"),
+        (True, "execution_stop_timeout"),
+        (False, "delivered"),
+    ],
+)
+def test_lh_finished_omits_category_for_non_owning_outcomes(tmp_path, monkeypatch, internal_failure, stop_reason):
+    finished, _ = _finished_for(
+        tmp_path,
+        monkeypatch,
+        BenchmarkOutcome(
+            None, internal_failure, stop_reason, "work-other", runtime_error_category="pact_state",
+        ),
+    )
+    assert "runtime_error_category" not in finished
+    assert set(finished["outcome"]) == _OUTCOME_KEYS
+
+
+def test_direct_lh_payload_keeps_original_outcome_shape(monkeypatch, capsys):
+    async def fake_controller(options):
+        return BenchmarkOutcome(None, True, "runtime_error", "work-runtime", runtime_error_category="pact_state")
+
+    monkeypatch.setattr(cli, "run_controller", fake_controller)
+    code = asyncio.run(cli.run_command(SimpleNamespace()))
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert set(payload) == _OUTCOME_KEYS
+
+
+@pytest.mark.parametrize("value", _MALFORMED_COPY_CATEGORIES)
+def test_direct_lh_payload_drops_category_without_copying_raw_value(monkeypatch, capsys, value):
+    async def fake_controller(options):
+        return BenchmarkOutcome(None, True, "runtime_error", "work-runtime", runtime_error_category=value)
+
+    monkeypatch.setattr(cli, "run_controller", fake_controller)
+    code = asyncio.run(cli.run_command(SimpleNamespace()))
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert set(payload) == _OUTCOME_KEYS
+    assert "SENTINEL-runtime-category" not in json.dumps(payload)
 
 
 def _process(args: list[str]) -> subprocess.CompletedProcess[str]:

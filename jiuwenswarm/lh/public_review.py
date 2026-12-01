@@ -18,11 +18,66 @@ PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS = 15.0
 # from model prose or a message string.
 PUBLIC_REVIEW_PHASES = frozenset({"generation", "review", "aggregate", "unknown"})
 PUBLIC_REVIEW_STOP_CLASSES = frozenset({"evidence_unavailable", "artifact_invalid", "unknown"})
+# A cause is strictly additive evidence about the same selected leaf. It never
+# rewrites the legacy ``(phase, stop_class, criterion_index)`` tuple; in
+# particular ``receipt_proven_invalid_output`` may accompany stop_class
+# ``unknown`` when a native machine receipt itself proves the output invalid.
+PUBLIC_REVIEW_CAUSES = frozenset(
+    {
+        "artifact_invalid",
+        "evidence_unavailable",
+        "receipt_proven_invalid_output",
+        "transport_unavailable",
+        "timeout",
+        "cancelled",
+        "unknown",
+        # Genuine imported native WorkerError subtypes only. Bare base and
+        # name/code look-alikes are never classified here.
+        "worker_configuration",
+        "worker_protocol",
+        "worker_execution",
+        "worker_timeout",
+        "worker_budget",
+    }
+)
+# One supplementary-evidence decision for the selected original criterion and
+# phase. The vocabulary is closed: an opaque admission pair stop becomes
+# ``unknown`` instead of being copied into the terminal diagnostic.
+PUBLIC_SUPPLEMENT_DECISIONS = frozenset(
+    {
+        "consumed",
+        "disabled",
+        "synthesis_quota",
+        "no_candidate",
+        "ambiguous_candidate",
+        "optional_admission_unsupported",
+        "storage_capacity",
+        "hardlink_unsupported",
+        "consumption_receipt",
+        "following_projection_unsupported",
+        "role_budget_exhausted",
+        "capacity",
+        "timeout",
+        "native_budget",
+        "sibling_criterion_pending",
+        "unavailable",
+        "no_progress",
+        "new_evidence",
+        "failed",
+        "not_evaluated",
+        "unknown",
+    }
+)
 PUBLIC_REVIEW_DIAGNOSTICS_SCHEMA = "jiuwenswarm/public-review-diagnostics/v1"
 _PUBLIC_CRITERION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 # Every count that leaves through lh.finished is a bounded integer. Values
 # outside this range are malformed metadata, not very large truthful counts.
 _MAX_PUBLIC_COUNT = 1_000_000
+# Both walkers stop after 64 distinct nodes. The additive walk additionally
+# caps every reference it enqueues (children, cause and context) so a wide or
+# duplicate-heavy group is declined before its unseen suffix is copied.
+_FAILURE_WALK_NODE_LIMIT = 64
+_ADDITIVE_FRONTIER_LIMIT = 128
 
 
 def _safe_enum(value: Any, allowed: frozenset[str]) -> str:
@@ -35,6 +90,11 @@ def _safe_enum(value: Any, allowed: frozenset[str]) -> str:
     return value if type(value) is str and value in allowed else "unknown"
 
 
+def _optional_enum(value: Any, allowed: frozenset[str]) -> str | None:
+    """Return an optional closed-vocabulary member, or omit malformed input."""
+    return value if type(value) is str and value in allowed else None
+
+
 def _valid_index(item: BaseException) -> int | None:
     value = getattr(item, "public_criterion_index", None)
     return value if type(value) is int and 1 <= value <= 100_000 else None
@@ -42,6 +102,11 @@ def _valid_index(item: BaseException) -> int | None:
 
 def _stamped(item: BaseException) -> bool:
     return hasattr(item, "public_review_phase") or hasattr(item, "public_review_stop_class")
+
+
+def _cause_of(item: BaseException) -> str | None:
+    """Read only the additive cause; never inspect messages, notes or details."""
+    return _optional_enum(getattr(item, "public_review_cause", None), PUBLIC_REVIEW_CAUSES)
 
 
 def _metadata_of(item: BaseException) -> tuple[str, str, int | None]:
@@ -56,7 +121,7 @@ def _metadata_of(item: BaseException) -> tuple[str, str, int | None]:
 
 def mark_public_failure(
     exc: BaseException, *, phase: str, stop_class: str, criterion_index: int | None = None,
-    clear_index: bool = False,
+    clear_index: bool = False, cause: str | None = None,
 ) -> BaseException:
     """Attach typed attribution without mixing fields from sibling failures.
 
@@ -67,14 +132,23 @@ def mark_public_failure(
     leaf. An ambiguous chain keeps unknown rather than borrowing fields from a
     sibling. ``clear_index`` is used by global timeout/cancel paths, where no
     single criterion can be blamed: it clears every per-lane field (phase,
-    stop class and ordinal) so an inherited sublane stamp cannot leak into the
-    terminal diagnostic. Monotonic counters live on the progress object, not on
-    the exception, and are left unchanged.
+    stop class, ordinal and additive cause) so an inherited sublane stamp cannot
+    leak into the terminal diagnostic. Monotonic counters live on the progress
+    object, not on the exception, and are left unchanged.
+
+    ``cause`` is additive: it never rewrites ``phase``/``stop_class``. A fresh
+    explicit cause may replace only its own leaf's absent/``unknown`` value; a
+    known conflicting cause is preserved and an ambiguous chain is left alone.
     """
     leaves = _failure_leaves(exc)
     if clear_index:
         for item in leaves:
-            for name in ("public_review_phase", "public_review_stop_class", "public_criterion_index"):
+            for name in (
+                "public_review_phase",
+                "public_review_stop_class",
+                "public_criterion_index",
+                "public_review_cause",
+            ):
                 try:
                     delattr(item, name)
                 except (AttributeError, TypeError):
@@ -113,29 +187,126 @@ def mark_public_failure(
             setattr(target, "public_criterion_index", criterion_index)
         except (AttributeError, TypeError):
             pass
+    requested_cause = _optional_enum(cause, PUBLIC_REVIEW_CAUSES)
+    if requested_cause is not None:
+        current_cause = _cause_of(target)
+        if current_cause is None or current_cause == "unknown" or requested_cause == current_cause:
+            try:
+                setattr(target, "public_review_cause", requested_cause)
+            except (AttributeError, TypeError):
+                pass
     return exc
 
 
-def _failure_leaves(exc: BaseException) -> list[BaseException]:
-    """Walk exception groups/causes without reading messages, notes or details."""
+def _walk_failure_leaves(
+    exc: BaseException, *, require_complete: bool = False,
+) -> tuple[list[BaseException], bool]:
+    """Walk groups/causes up to the historical 64 distinct-node bound.
+
+    The legacy caller keeps the historical collection exactly: every group's
+    children are copied into the frontier before the walk advances. The
+    additive caller sets ``require_complete`` and instead accounts for each
+    child/cause/context reference with a constant-time ``len`` before extending
+    the frontier. It declines before copying a group whose references cannot
+    fit the remaining node or absolute reference allowance, so neither a wide
+    group nor a duplicate-heavy alias set is drained arbitrarily.
+
+    The flag is meaningful for the additive caller: it is ``True`` only when
+    that walk left no pending work. Pending entries beyond the bound are never
+    inspected; one made solely of previously visited cross-edges is still
+    reported conservatively as incomplete so the walk cannot grow past its
+    bound.
+    """
     found: list[BaseException] = []
     seen: set[int] = set()
     pending: list[BaseException] = [exc]
-    while pending and len(found) < 64:
+    frontier = 1
+    while pending and len(found) < _FAILURE_WALK_NODE_LIMIT:
         item = pending.pop()
         if id(item) in seen:
             continue
         seen.add(id(item))
         found.append(item)
-        if isinstance(item, BaseExceptionGroup):
-            pending.extend(item.exceptions)
         cause = item.__cause__
         context = item.__context__
+        children = item.exceptions if isinstance(item, BaseExceptionGroup) else None
+        if require_complete:
+            edges = len(children) if children is not None else 0
+            if isinstance(cause, BaseException):
+                edges += 1
+            if isinstance(context, BaseException):
+                edges += 1
+            if edges > _FAILURE_WALK_NODE_LIMIT - len(found):
+                return found, False
+            if frontier + edges > _ADDITIVE_FRONTIER_LIMIT:
+                return found, False
+            frontier += edges
+        if children is not None:
+            pending.extend(children)
         if isinstance(cause, BaseException):
             pending.append(cause)
         if isinstance(context, BaseException):
             pending.append(context)
-    return found
+    return found, not pending
+
+
+def _failure_leaves(exc: BaseException) -> list[BaseException]:
+    """Return the legacy bounded leaf view without reading message text."""
+    return _walk_failure_leaves(exc)[0]
+
+
+def _additive_failure_leaves(exc: BaseException) -> tuple[list[BaseException], bool]:
+    """Return the bounded additive leaf view and whether it is complete."""
+    return _walk_failure_leaves(exc, require_complete=True)
+
+
+def _agreeing_stamped_leaves(leaves: list[BaseException]) -> list[BaseException] | None:
+    """Return the stamped leaves only when they agree on phase and stop class.
+
+    ``None`` means sibling stamps disagree; an empty list means no leaf was
+    stamped. Keeping this one rule here prevents the legacy metadata selector
+    and the additive cause from drifting apart on sibling arbitration.
+    """
+    stamped = [item for item in leaves if _stamped(item)]
+    if not stamped:
+        return []
+    values = {(_metadata_of(item)[0], _metadata_of(item)[1]) for item in stamped}
+    return stamped if len(values) == 1 else None
+
+
+def _selected_failure_leaf(exc: BaseException) -> BaseException | None:
+    """Return the one authoritative leaf, or ``None`` when attribution is ambiguous.
+
+    The legacy metadata tuple keeps this arbitration exactly: one original
+    ordinal wins; otherwise exactly one stamped leaf; several stamped leaves
+    are accepted only when they agree on phase and stop class. The additive
+    cause applies the same agreement helper, adds its own stricter
+    unanimous-cause rule across those siblings, and additionally requires a
+    complete bounded walk.
+    """
+    leaves = _failure_leaves(exc)
+    indexed = [item for item in leaves if _valid_index(item) is not None]
+    if len(indexed) == 1:
+        return indexed[0]
+    if indexed:
+        return None
+    stamped = _agreeing_stamped_leaves(leaves)
+    if stamped is None:
+        return None
+    if not stamped:
+        return exc
+    return stamped[0]
+
+
+def public_failure_selects_self(exc: BaseException) -> bool:
+    """Return whether the legacy selector picks ``exc`` itself.
+
+    ``mark_public_failure`` may stamp an inner leaf that already owns an
+    original criterion ordinal. Additive classifiers use this read-only check
+    before attaching evidence, so an outer wrapper never writes its cause onto
+    an unrelated selected leaf. The historical selector is unchanged.
+    """
+    return _selected_failure_leaf(exc) is exc
 
 
 def public_failure_metadata(exc: BaseException | None) -> tuple[str, str, int | None]:
@@ -148,21 +319,42 @@ def public_failure_metadata(exc: BaseException | None) -> tuple[str, str, int | 
     """
     if exc is None:
         return "unknown", "unknown", None
-    leaves = _failure_leaves(exc)
+    target = _selected_failure_leaf(exc)
+    if target is None:
+        return "unknown", "unknown", None
+    return _metadata_of(target)
+
+
+def public_failure_cause(exc: BaseException | None) -> str | None:
+    """Return the additive typed cause of the authoritative leaf, if any.
+
+    A unique indexed leaf owns its cause alone: a missing or malformed value is
+    never borrowed from an unindexed sibling. Without an index, one stamped leaf
+    is the authority; several stamped leaves are eligible only when they agree
+    on phase and stop class and each independently stamps the same allowed
+    cause. The cause is omitted entirely when the additive walk cannot prove
+    the view complete within its 64-node/128-reference allowance, because an
+    unexamined sibling could still disagree or own an unseen ordinal. An
+    ambiguous or malformed shape omits the additive cause while leaving the
+    legacy tuple untouched.
+    """
+    if exc is None:
+        return None
+    leaves, complete = _additive_failure_leaves(exc)
+    if not complete:
+        return None
     indexed = [item for item in leaves if _valid_index(item) is not None]
     if len(indexed) == 1:
-        return _metadata_of(indexed[0])
+        return _cause_of(indexed[0])
     if indexed:
-        return "unknown", "unknown", None
-    stamped = [item for item in leaves if _stamped(item)]
-    if len(stamped) == 1:
-        return _metadata_of(stamped[0])
+        return None
+    stamped = _agreeing_stamped_leaves(leaves)
+    if stamped is None:
+        return None
     if not stamped:
-        return "unknown", "unknown", None
-    values = {(_metadata_of(item)[0], _metadata_of(item)[1]) for item in stamped}
-    if len(values) != 1:
-        return "unknown", "unknown", None
-    return _metadata_of(stamped[0])
+        return _cause_of(exc)
+    causes = {_cause_of(item) for item in stamped}
+    return causes.pop() if len(causes) == 1 else None
 
 
 def _bounded_count(value: Any) -> int:
@@ -225,6 +417,12 @@ def sanitize_review_diagnostics(value: Any) -> dict[str, Any] | None:
     index = value.get("criterion_index")
     if type(index) is int and 1 <= index <= required_count:
         result["criterion_index"] = index
+    cause = _optional_enum(value.get("cause"), PUBLIC_REVIEW_CAUSES)
+    if cause is not None:
+        result["cause"] = cause
+    decision = _optional_enum(value.get("supplement_decision"), PUBLIC_SUPPLEMENT_DECISIONS)
+    if "criterion_index" in result and decision is not None:
+        result["supplement_decision"] = decision
     return result
 
 
@@ -274,6 +472,12 @@ def review_diagnostics(progress: PublicReviewProgress) -> dict[str, Any]:
     index = progress.criterion_index
     if type(index) is int and 1 <= index <= required_count:
         result["criterion_index"] = index
+    cause = _optional_enum(progress.cause, PUBLIC_REVIEW_CAUSES)
+    if cause is not None:
+        result["cause"] = cause
+    decision = _optional_enum(progress.supplement_decision, PUBLIC_SUPPLEMENT_DECISIONS)
+    if "criterion_index" in result and decision is not None:
+        result["supplement_decision"] = decision
     return result
 
 
@@ -359,6 +563,10 @@ class PublicReviewProgress:
     criterion_id: str | None = None
     phase: str = "unknown"
     stop_class: str = "unknown"
+    # Additive, optional evidence about the same owning failure. Absent values
+    # preserve the legacy payload byte-for-byte.
+    cause: str | None = None
+    supplement_decision: str | None = None
     supplement_attempts: int = 0
     supplement_new_files: int = 0
     completed_count: int | None = None
@@ -373,7 +581,7 @@ class PublicReviewProgress:
 
     def receipt(self) -> dict[str, Any]:
         completed_count, required_count = _receipt_counts(self)
-        return {
+        result: dict[str, Any] = {
             "schema": "long-horizon/public-review-recovery/v1",
             "reason": self.reason or "incomplete",
             "detail": self.detail[:1000],
@@ -400,6 +608,17 @@ class PublicReviewProgress:
                 if type(self.supplement_new_files) is int and self.supplement_new_files >= 0 else 0
             ),
         }
+        cause = _optional_enum(self.cause, PUBLIC_REVIEW_CAUSES)
+        if cause is not None:
+            result["cause"] = cause
+        decision = _optional_enum(self.supplement_decision, PUBLIC_SUPPLEMENT_DECISIONS)
+        if (
+            type(self.criterion_index) is int
+            and 1 <= self.criterion_index <= 100_000
+            and decision is not None
+        ):
+            result["supplement_decision"] = decision
+        return result
 
 
 # Call-local progress shared by the plugin stage and the suite wrapper. A

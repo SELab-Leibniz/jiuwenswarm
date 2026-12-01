@@ -123,6 +123,7 @@ from .reviewer_execution import (
     verify_recovered_views,
 )
 from .reviewer_privilege import ReviewerLaunchPolicy, ReviewerProtectionError
+from .runtime_error_diagnostics import classify_runtime_error
 from .side_calls import (
     SideCallIntegrityError,
     SideCallRecovered,
@@ -528,6 +529,7 @@ class _Invocation:
     clarification_calls: list[str] = field(default_factory=list)
     driver_result: BenchResult | None = None
     fixed_window_wait_revision: int | None = None
+    runtime_error: tuple[dict[str, object], str] | None = None
 
 
 class _AuditDeadlineExceeded(RuntimeError):
@@ -576,6 +578,7 @@ class BenchmarkOutcome:
     fixed_window_wait_revision: int | None = None
     public_review_basis_sha256: str | None = None
     public_review_diagnostics: dict[str, object] | None = None
+    runtime_error_category: str | None = None
 
 
 async def _ignore_update(_update: object) -> None:
@@ -762,8 +765,11 @@ class LongHorizonBenchmark:
                     else "reviewer_live_workdir_unprotected" if isinstance(exc, ReviewerProtectionError)
                     else "runtime_error"
                 )
-                self._invocation.failure = {"type": type(exc).__name__, "reason": reason, "detail": detail}
+                failure = {"type": type(exc).__name__, "reason": reason, "detail": detail}
+                self._invocation.failure = failure
                 self._invocation.stop_reason = reason
+                if reason == "runtime_error":
+                    self._invocation.runtime_error = (failure, classify_runtime_error(exc))
             # Export only for the trial these exact inputs describe.
             frozen = self._cli_frozen
         if self._join_timed_out:
@@ -779,6 +785,7 @@ class LongHorizonBenchmark:
                 state.work_id if state is not None else None,
                 False,
                 public_review_diagnostics=self._public_review_diagnostics(),
+                runtime_error_category=self._runtime_error_category(),
             )
         if args.external_live_workdir is not None:
             state = self._invocation.state
@@ -791,6 +798,7 @@ class LongHorizonBenchmark:
                 self._invocation.fixed_window_wait_revision,
                 self._invocation.public_review_basis_sha256,
                 self._public_review_diagnostics(),
+                runtime_error_category=self._runtime_error_category(),
             )
         publish = asyncio.create_task(asyncio.to_thread(self._publish, runtime, output, frozen))
         try:
@@ -811,6 +819,7 @@ class LongHorizonBenchmark:
             state.work_id if state is not None else None,
             self._candidate_available,
             public_review_diagnostics=self._public_review_diagnostics(),
+            runtime_error_category=self._runtime_error_category(),
         )
 
     async def _execute_with_finish_boundary(self, runtime: WorkRuntime, output: Path) -> dict[str, object] | None:
@@ -3424,6 +3433,16 @@ class LongHorizonBenchmark:
             )
         self._invocation.state = state
         return state
+
+    def _runtime_error_category(self) -> str | None:
+        """Return the category only while its owning runtime failure is still final."""
+        invocation = self._invocation
+        owner = invocation.runtime_error
+        if owner is None or invocation.failure is not owner[0]:
+            return None
+        if invocation.stop_reason != "runtime_error":
+            return None
+        return owner[1] if invocation.failure.get("reason") == "runtime_error" else None
 
     def _public_review_diagnostics(self) -> dict[str, object] | None:
         """Bounded, free-text-free attribution for the mandatory review."""

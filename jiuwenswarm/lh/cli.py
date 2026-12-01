@@ -18,7 +18,7 @@ import signal
 import sys
 import tempfile
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -221,10 +221,12 @@ def load_plugin(options: argparse.Namespace) -> Any:
 
 async def run_command(options: argparse.Namespace) -> int:
     outcome = await run_controller(options)
-    payload = asdict(outcome)
-    # The direct --lh stdout keeps its pre-change shape. The new bounded public
-    # review metadata is part of the --run-json lh.finished projection only.
+    # Hide the raw category before asdict deep-copies again: the direct --lh
+    # stdout keeps its pre-change shape. The bounded public review and
+    # runtime-error metadata are --run-json lh.finished projections.
+    payload = asdict(replace(outcome, runtime_error_category=None))
     payload.pop("public_review_diagnostics", None)
+    payload.pop("runtime_error_category", None)
     sys.stdout.write(json.dumps(payload, default=str) + "\n")
     return outcome_exit_code(outcome)
 

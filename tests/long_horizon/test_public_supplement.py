@@ -193,6 +193,8 @@ def test_unavailable_supplement_reads_frozen_candidate_and_reaches_tool_free_syn
     assert receipt["supplement_new_files"] == 1
     assert any(step.get("phase") == "supplement" and step.get("status") == "progressed"
                for step in receipt["steps"])
+    assert model.public_supplement_decision("ac1", "generation") == "new_evidence"
+    assert model.public_supplement_decision("ac1", "review") == "not_evaluated"
     assert {turn["stage"] for turn in receipt["native_turns"]} == {
         "public-verification-ac1-investigation", "public-verification-ac1-synthesis",
     }
@@ -307,6 +309,7 @@ def test_real_admission_capacity_preflight_skips_without_consuming_marker(frozen
     capacity_step = next(step for step in receipt["steps"] if step.get("reason") == "capacity")
     assert capacity_step["remaining_calls"] == 1
     assert capacity_step["pair_stop"] == "review_reserved"
+    assert model.public_supplement_decision("ac1", "generation") == "capacity"
     assert not list(consumption.glob("public-supplement-*.json"))
     # A fresh lane with capacity can still use the opportunity exactly once.
     second_budget = BenchBudget(
@@ -360,12 +363,14 @@ def test_resumed_stage_does_not_reissue_supplement(frozen, tmp_path):
     # A resume with the same stage identity reads the persisted consumption
     # marker and never issues a second optional investigation.
     second = ScriptedWorker(workspace, synthesis=[unavailable()], supplement_reads=["src/extra.py"])
+    resumed = model_for(snapshot, second, output)
     with pytest.raises(PublicEvidenceUnavailable):
-        asyncio.run(model_for(snapshot, second, output).generate_public_verification(
+        asyncio.run(resumed.generate_public_verification(
             "Verify value", acceptance_criteria=(CRITERION,)))
     assert not any("targeted evidence supplement" in call["prompt"] for call in second.calls)
     receipt = json.loads((output / "public-stage-public-verification-ac1-0001.json").read_text())
     assert receipt["supplement_used"] is True
+    assert resumed.public_supplement_decision("ac1", "generation") == "consumed"
 
 
 def test_truncated_baseline_still_delivers_supplement_block(frozen, tmp_path, monkeypatch):
@@ -752,12 +757,18 @@ def test_recoverable_progress_uses_original_index_phase_and_counts(monkeypatch):
         def public_review_progress(self, prompt, criteria):
             return ("ac1", "ac2")
 
+        def public_supplement_decision(self, criterion_id, phase):
+            return {("ac3", "review"): "no_progress"}.get((criterion_id, phase))
+
     native = NativeClarification.__new__(NativeClarification)
     native.artifacts = SimpleNamespace(exhausted=Exhausted)
     native.public_verification_degradation = None
     criteria = tuple(PactAcceptanceCriterion(id=f"ac{i}", text=f"Criterion {i}") for i in (1, 2, 3))
     failure = ValueError("The model wrote a fake public-verification-review-ac9 name")
-    mark_public_failure(failure, phase="review", stop_class="artifact_invalid", criterion_index=3)
+    mark_public_failure(
+        failure, phase="review", stop_class="artifact_invalid", criterion_index=3,
+        cause="artifact_invalid",
+    )
     base = PublicReviewProgress(started=True, required_criteria=("ac1", "ac2", "ac3"))
     context = ClarificationContext(None, None, "synthetic", Path("unused"), SimpleNamespace(refused=None), None)
     with pytest.raises(Exhausted) as raised:
@@ -772,6 +783,10 @@ def test_recoverable_progress_uses_original_index_phase_and_counts(monkeypatch):
     assert progress.criterion_id == "ac3"
     assert progress.phase == "review"
     assert progress.stop_class == "artifact_invalid"
+    assert progress.cause == "artifact_invalid"
+    assert progress.supplement_decision == "no_progress"
+    assert progress.receipt()["cause"] == "artifact_invalid"
+    assert progress.receipt()["supplement_decision"] == "no_progress"
     assert progress.completed_criteria == ("ac1", "ac2")
     assert len(progress.required_criteria) == 3
 
@@ -964,6 +979,7 @@ def test_absolute_deadline_after_preflight_outranks_optional_failure(frozen, tmp
     assert getattr(raised.value, "hard_deadline", False) is True
     assert getattr(raised.value, "stop_reason", None) == "trial_budget_exhausted"
     assert len(budget.snapshot()["calls"]) == 2
+    assert model.public_supplement_decision("ac1", "generation") == "timeout"
 
 
 def test_optional_over_repair_denial_does_not_append_shared_capped():
@@ -1638,10 +1654,12 @@ def test_direct_multi_criterion_skips_optional_until_last_criterion(frozen, tmp_
         tmp_path, workspace, name="direct-multi", max_role_calls=12,
     )
     consumption = tmp_path / "consumption"
-    value, _ = asyncio.run(model_for(
+    model = model_for(
         snapshot, worker, tmp_path / "model", admission=admission,
         consumption_root=consumption,
-    ).generate_public_verification("Verify value", acceptance_criteria=criteria))
+    )
+    value, _ = asyncio.run(model.generate_public_verification(
+        "Verify value", acceptance_criteria=criteria))
     assert value.status == "ready"
     supplements = [call for call in worker.calls if "targeted evidence supplement" in call["prompt"]]
     assert len(supplements) == 1
@@ -1654,6 +1672,8 @@ def test_direct_multi_criterion_skips_optional_until_last_criterion(frozen, tmp_
     assert first["supplement_used"] is False
     assert any(step.get("reason") == "sibling_criterion_pending" for step in first["steps"])
     assert last["supplement_used"] is True
+    assert model.public_supplement_decision("ac1", "generation") == "sibling_criterion_pending"
+    assert model.public_supplement_decision("ac2", "generation") == "new_evidence"
     assert len(list(consumption.glob("public-supplement-*.json"))) == 1
 
 
@@ -1747,3 +1767,108 @@ def test_opaque_admission_without_following_projection_skips_generation_suppleme
     step = next(step for step in receipt["steps"]
                 if step.get("pair_stop") == "following_projection_unsupported")
     assert step["reason"] == "capacity"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("review_reserved", "capacity"),
+        ("candidate_reserved", "capacity"),
+        ("role_budget_exhausted", "role_budget_exhausted"),
+        ("following_projection_unsupported", "following_projection_unsupported"),
+        ("trial_budget_exhausted", "timeout"),
+        ("window_budget_exhausted", "timeout"),
+        ("opaque-admission-sentinel", "unknown"),
+        (["review_reserved"], "unknown"),
+        (None, "unknown"),
+    ],
+)
+def test_pair_stop_decisions_use_a_closed_allowlist(raw, expected):
+    from jiuwenswarm.long_horizon.clarification.model import (
+        supplement_decision_for_pair_stop,
+    )
+
+    assert supplement_decision_for_pair_stop(raw) == expected
+
+
+def test_runner_reads_only_the_selected_lane_decision_in_either_order():
+    class Child:
+        def __init__(self, values):
+            self.values = values
+
+        def public_supplement_decision(self, criterion_id, phase):
+            return self.values.get((criterion_id, phase))
+
+    parent = Child({("ac1", "generation"): "no_candidate"})
+    first = Child({("ac2", "generation"): "sibling_criterion_pending"})
+    second = Child({("ac1", "review"): "ambiguous_candidate"})
+
+    runner = NativeStageRunner.__new__(NativeStageRunner)
+    runner.runner = parent
+    for lanes in ([first, second], [second, first]):
+        runner._public_lane_runners = lanes
+        assert runner.public_supplement_decision("ac1", "generation") == "no_candidate"
+        assert runner.public_supplement_decision("ac2", "generation") == "sibling_criterion_pending"
+        assert runner.public_supplement_decision("ac1", "review") == "ambiguous_candidate"
+        assert runner.public_supplement_decision("ac3", "generation") is None
+
+    # Two live answers for the same criterion/phase are ambiguous, not mixed.
+    runner._public_lane_runners = [
+        Child({("ac1", "generation"): "no_candidate"}),
+        Child({("ac1", "generation"): "ambiguous_candidate"}),
+    ]
+    assert runner.public_supplement_decision("ac1", "generation") == "unknown"
+
+
+def test_two_lane_counters_and_selected_reason_are_order_independent():
+    """Lane completion order never mixes global counters with the leaf reason."""
+
+    class Lane:
+        def __init__(self, metrics, decisions):
+            self._metrics = metrics
+            self._decisions = decisions
+
+        @property
+        def public_supplement_metrics(self):
+            return dict(self._metrics)
+
+        def public_supplement_decision(self, criterion_id, phase):
+            return self._decisions.get((criterion_id, phase))
+
+    parent = Lane({"attempts": 0, "new_files": 0}, {})
+    lane_a = Lane(
+        {"attempts": 1, "new_files": 1},
+        {("ac1", "generation"): "no_candidate"},
+    )
+    lane_b = Lane(
+        {"attempts": 2, "new_files": 0},
+        {("ac2", "generation"): "sibling_criterion_pending"},
+    )
+
+    class Runner(NativeStageRunner):
+        def __init__(self, lanes):
+            self.runner = parent
+            self._public_lane_runners = lanes
+            self.integrity_error = SideCallIntegrityError
+            self.stopped = RuntimeError
+
+        @property
+        def public_supplement_metrics(self):
+            return NativeStageRunner.public_supplement_metrics.fget(self)
+
+    first = mark_public_failure(
+        Exception("first lane"), phase="generation", stop_class="unknown",
+        criterion_index=1, cause="artifact_invalid",
+    )
+    second = mark_public_failure(
+        Exception("second lane"), phase="generation", stop_class="unknown",
+        criterion_index=2, cause="evidence_unavailable",
+    )
+    for failures in ({1: first, 2: second}, {2: second, 1: first}):
+        for lanes in ([lane_a, lane_b], [lane_b, lane_a]):
+            runner = Runner(lanes)
+            assert runner.public_supplement_metrics == {"attempts": 3, "new_files": 1}
+            selected = runner._selected_public_failure(failures)
+            assert public_failure_metadata(selected) == ("generation", "unknown", 1)
+            assert runner.public_supplement_decision("ac1", "generation") == "no_candidate"
+            assert runner.public_supplement_decision("ac2", "generation") == "sibling_criterion_pending"

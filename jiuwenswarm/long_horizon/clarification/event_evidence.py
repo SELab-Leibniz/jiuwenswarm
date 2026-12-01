@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 
 from .budget import SideCallIntegrityError
@@ -450,6 +451,339 @@ def discovered_source_paths(
                 if len(candidates) >= 250:
                     return candidates
     return candidates
+
+
+_GREP_MODES = frozenset({"content", "files_with_matches", "count"})
+_GREP_NUMBERED = re.compile(r"^(?P<file>[^:\n]+):(?P<row>[1-9][0-9]*):(?P<body>.*)$")
+_GREP_COUNT = re.compile(r"^(?P<file>.+):(?P<count>[0-9]+)$")
+_GREP_BAD_CHARS = frozenset("{}[]\t")
+
+
+def _tool_event_key(event: dict) -> tuple[str, str, str] | None:
+    """The full provenance identity of one normalized native record."""
+    call_id = event.get("call_id")
+    if not isinstance(call_id, str) or not call_id:
+        return None
+    provenance = event.get("provenance")
+    if not isinstance(provenance, dict):
+        provenance = {}
+    return (str(provenance.get("session_id") or ""),
+            str(provenance.get("request_id") or ""), call_id)
+
+
+def _strict_signature(event: dict) -> str:
+    """Relevant payload identity; sequence and other non-semantic fields are absent."""
+    if event.get("type") == "tool_call":
+        payload = {"name": event.get("name"), "arguments": event.get("arguments")}
+    else:
+        payload = {"name": event.get("name"), "result": event.get("result"),
+                   "rendered": event.get("rendered_result"),
+                   "is_error": event.get("is_error")}
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, default=str)
+
+
+def _strict_pairs(events: list[dict]) -> list[tuple[int, tuple[str, str, str], dict, dict]]:
+    """Bind one call to one result by full identity and original order.
+
+    Identical duplicate records collapse because only their payload signature
+    is retained. A key with differing calls or differing results contributes
+    nothing, regardless of where a forged record appears.
+    """
+    from ..worker import normalize_tool_events
+
+    calls: dict[tuple[str, str, str], list[tuple[int, str, dict]]] = {}
+    results: dict[tuple[str, str, str], list[tuple[int, str, dict]]] = {}
+    first: dict[tuple[str, str, str], int] = {}
+    for index, event in enumerate(normalize_tool_events(events)):
+        key = _tool_event_key(event)
+        if key is None:
+            continue
+        target = calls if event.get("type") == "tool_call" else (
+            results if event.get("type") == "tool_result" else None)
+        if target is None:
+            continue
+        target.setdefault(key, []).append((index, _strict_signature(event), event))
+        first.setdefault(key, index)
+    pairs: list[tuple[int, tuple[str, str, str], dict, dict]] = []
+    for key in sorted(first, key=first.__getitem__):
+        call_items = calls.get(key, [])
+        result_items = results.get(key, [])
+        if not call_items or not result_items:
+            continue
+        if len({signature for _, signature, _ in call_items}) != 1:
+            continue
+        if len({signature for _, signature, _ in result_items}) != 1:
+            continue
+        call_index, _, call = call_items[0]
+        after = [item for item in result_items if item[0] > call_index]
+        if not after:
+            continue
+        pairs.append((call_index, key, call, after[0][2]))
+    return pairs
+
+
+def _strict_authenticated_pairs(
+    events: list[dict],
+) -> list[tuple[int, tuple[str, str, str], dict, dict]]:
+    """Drop full-key pairs whose request/call id is reused with a conflict."""
+    pairs = _strict_pairs(events)
+    shared: dict[tuple[str, str], list[int]] = {}
+    for index, (_, key, _, _) in enumerate(pairs):
+        if key[1]:
+            shared.setdefault((key[1], key[2]), []).append(index)
+    rejected: set[int] = set()
+    for indices in shared.values():
+        if len({pairs[index][1][0] for index in indices}) < 2:
+            continue
+        if len({_strict_signature(pairs[index][2]) + "\n" + _strict_signature(pairs[index][3])
+                for index in indices}) < 2:
+            continue
+        rejected.update(indices)
+    return [pair for index, pair in enumerate(pairs) if index not in rejected]
+
+
+def _grep_mode_and_numbers(arguments: dict) -> tuple[str, bool] | None:
+    """Mirror the native output-mode and ``-n`` defaults."""
+    raw_mode = arguments.get("output_mode")
+    if raw_mode is None or raw_mode == "":
+        mode = "content"
+    elif isinstance(raw_mode, str) and raw_mode in _GREP_MODES:
+        mode = raw_mode
+    else:
+        return None
+    raw_numbers = arguments.get("-n", True)
+    if raw_numbers is None:
+        numbers = True
+    elif isinstance(raw_numbers, bool):
+        numbers = raw_numbers
+    elif isinstance(raw_numbers, (int, float)):
+        numbers = bool(raw_numbers)
+    else:
+        numbers = str(raw_numbers).strip().lower() not in {"0", "false", "no", "off"}
+    return mode, numbers
+
+
+def _strict_relative(value: str, root: Path) -> tuple[str, ...] | None:
+    """Lexically resolve a value under the frozen root, rejecting hidden/traversal."""
+    try:
+        path = Path(value)
+    except (TypeError, ValueError):
+        return None
+    if path.is_absolute():
+        try:
+            parts = path.relative_to(root).parts
+        except ValueError:
+            return None
+    else:
+        parts = path.parts
+    parts = tuple(part for part in parts if part not in {"", "."})
+    if any(part == ".." for part in parts):
+        return None
+    if any(part.startswith(".") for part in parts):
+        return None
+    return parts
+
+
+def _strict_existing(parts: tuple[str, ...], root: Path) -> Path | None:
+    """Return a path with no symlink component whose resolution is lexical."""
+    current = root
+    try:
+        if current.is_symlink():
+            return None
+        for index, part in enumerate(parts):
+            current = current / part
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                return None
+            if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+                return None
+        if current.resolve(strict=True) != current.absolute():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return current
+
+
+def _grep_search_base(arguments: dict, root: Path) -> tuple[Path, str | None] | None:
+    """Resolve the real search directory and, for a file search, that exact file."""
+    raw_path = arguments.get("path")
+    if raw_path is None or raw_path == "":
+        raw_path = "."
+    if not isinstance(raw_path, str):
+        return None
+    parts = _strict_relative(raw_path, root)
+    if parts is None:
+        return None
+    target = _strict_existing(parts, root)
+    if target is None:
+        return None
+    try:
+        info = target.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            return target, None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return target.parent, target.relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def _grep_result_text(event: dict) -> str | None:
+    """Use typed raw stdout/content; rendered text is only a legacy fallback.
+
+    A supplied rendered string is accepted only when it is the captured raw
+    text or an exact native rendering of it, including the native appliedLimit
+    footer and the stream rail's 60000-character clip. Any disagreement rejects
+    the whole result rather than contributing either side's filenames.
+    """
+    raw = event.get("result")
+    rendered = event.get("rendered_result")
+    if raw is None:
+        return rendered if isinstance(rendered, str) else None
+    if isinstance(raw, str):
+        captured = raw
+        applied_limit = None
+    elif isinstance(raw, dict):
+        data = raw
+        if "data" in data:
+            data = data["data"]
+            if not isinstance(data, dict):
+                return None
+        stdout = data.get("stdout")
+        content = data.get("content")
+        if stdout is not None and not isinstance(stdout, str):
+            return None
+        if content is not None and not isinstance(content, str):
+            return None
+        if isinstance(stdout, str) and isinstance(content, str) and stdout != content:
+            return None
+        captured = stdout if isinstance(stdout, str) else content if isinstance(content, str) else None
+        if captured is None:
+            return None
+        applied_limit = data.get("appliedLimit")
+    else:
+        return None
+    if rendered is None:
+        return captured
+    if not isinstance(rendered, str):
+        return None
+    native = captured
+    if applied_limit is not None:
+        native += f"\n(Results truncated to {applied_limit} entries; pass offset to see more.)"
+    elif not native:
+        native = "No matches found."
+    forms = {captured, captured[:60000], native, native[:60000]}
+    return captured if rendered in forms else None
+
+
+def _grep_filename(line: str, *, mode: str, numbers: bool, single_file: bool) -> str | None:
+    """Extract the genuine filename field for the native mode, if any."""
+    text = line.removeprefix("File: ")
+    if not text:
+        return None
+    if mode == "files_with_matches":
+        return text
+    if mode == "count":
+        match = _GREP_COUNT.fullmatch(text)
+        if match is None or not any(char != "0" for char in match["count"]):
+            return None
+        return match["file"]
+    # A single-file content line has no filename field; its body may look like one.
+    if single_file:
+        return None
+    if numbers:
+        match = _GREP_NUMBERED.fullmatch(text)
+        return match["file"] if match is not None else None
+    candidate, separator, _body = text.partition(":")
+    return candidate if separator else None
+
+
+def _resolve_grep_filename(value: str, search_dir: Path, root: Path) -> str | None:
+    """Resolve one genuine filename relative to the actual search directory."""
+    base = _strict_relative(str(search_dir), root)
+    if base is None:
+        return None
+    try:
+        raw = Path(value)
+    except (TypeError, ValueError):
+        return None
+    if raw.is_absolute():
+        parts = _strict_relative(value, root)
+        if parts is None or parts[:len(base)] != base:
+            return None
+    else:
+        if any(part == ".." for part in raw.parts):
+            return None
+        if any(part.startswith(".") for part in raw.parts):
+            return None
+        parts = (*base, *raw.parts)
+    parts = tuple(part for part in parts if part not in {"", "."})
+    if not parts:
+        return None
+    target = _strict_existing(parts, root)
+    if target is None:
+        return None
+    try:
+        if not stat.S_ISREG(target.lstat().st_mode) or not target.suffix:
+            return None
+        return target.relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def iter_discovered_source_paths(
+    events: list[dict], snapshot: WorkspaceSnapshot, *, retain: int | None = None,
+) -> Iterator[str]:
+    """Yield fully authenticated search filenames in original discovery order.
+
+    Only the complete successful call/result pair from the bound call's own
+    arguments and authoritative output contributes a candidate. The targeted
+    supplement uses this stream instead of the bounded ordinary hint helper.
+    """
+    root = snapshot_workspace(snapshot)
+    memo: dict[tuple[str, str], str | None] = {}
+    seen: set[str] = set()
+    for _, _, call, result in _strict_authenticated_pairs(events):
+        if str(call.get("name", "")).lower() != "grep":
+            continue
+        if str(result.get("name", "")).lower() != "grep":
+            continue
+        if result.get("is_error") is not False:
+            continue
+        arguments = _arguments(call.get("arguments"))
+        query = arguments.get("query") or arguments.get("pattern") or arguments.get("glob") or ""
+        if not isinstance(query, str) or not query.strip():
+            continue
+        mode_and_numbers = _grep_mode_and_numbers(arguments)
+        if mode_and_numbers is None:
+            continue
+        mode, numbers = mode_and_numbers
+        base = _grep_search_base(arguments, root)
+        if base is None:
+            continue
+        search_dir, requested = base
+        text = _grep_result_text(result)
+        if not text or not text.strip():
+            continue
+        for line in _lf_lines(text):
+            candidate = _grep_filename(line, mode=mode, numbers=numbers,
+                                       single_file=requested is not None)
+            if not candidate or len(candidate) >= 4096 or any(
+                    char in candidate for char in _GREP_BAD_CHARS):
+                continue
+            memo_key = (str(search_dir), candidate)
+            if memo_key in memo:
+                path = memo[memo_key]
+            else:
+                path = _resolve_grep_filename(candidate, search_dir, root)
+                memo[memo_key] = path
+            if path is None or (requested is not None and path != requested):
+                continue
+            if path in seen:
+                continue
+            seen.add(path)
+            yield path
 
 
 def verified_evidence(proposal: ClarificationProposal, calls: list[InvestigationToolCall]) -> tuple[list[VerifiedEvidenceReference], list[str]]:

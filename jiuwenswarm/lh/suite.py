@@ -146,6 +146,8 @@ def _incomplete_public_review(value: dict[str, Any]) -> PublicReviewProgress | N
     phase = degradation.get("phase") if isinstance(degradation, dict) else None
     stop_class = degradation.get("stop_class") if isinstance(degradation, dict) else None
     index = degradation.get("criterion_index") if isinstance(degradation, dict) else None
+    cause = degradation.get("cause") if isinstance(degradation, dict) else None
+    decision = degradation.get("supplement_decision") if isinstance(degradation, dict) else None
     return PublicReviewProgress(
         started=True,
         reason=reason,
@@ -153,6 +155,8 @@ def _incomplete_public_review(value: dict[str, Any]) -> PublicReviewProgress | N
         degradation=degradation,
         phase=phase if isinstance(phase, str) else "unknown",
         stop_class=stop_class if isinstance(stop_class, str) else "unknown",
+        cause=cause if type(cause) is str else None,
+        supplement_decision=decision if type(decision) is str else None,
         criterion_index=index if type(index) is int and 1 <= index <= 100_000 else None,
         supplement_attempts=integer("supplement_attempts"),
         supplement_new_files=integer("supplement_new_files"),

@@ -144,24 +144,37 @@ from jiuwenswarm.common.utils import (
 logger = logging.getLogger(__name__)
 
 
-class _CodingMemoryToolWorkspace:
-    """Expose the app-owned Coding Memory path to its dedicated tools only.
+def _build_coding_memory_workspace(coding_memory_dir: str, language: str) -> Any:
+    """Build the app-owned workspace shared by Coding Memory tools and manager.
 
-    ``Workspace.directories`` is materialized below the project root by
-    openJiuwen's ``DirectoryBuilder`` and therefore only accepts relative
-    project paths. Coding Memory is intentionally outside that tree. The
-    dedicated tools only need ``get_node_path`` for path validation, so this
-    narrow adapter keeps their storage path independent from the project
-    workspace without widening filesystem access for command tools.
+    The manager resolves its SQLite database as ``coding_memory`` node path plus
+    the relative ``memory.db`` store path, watches the relative ``daily_memory``
+    directory, and may read ``USER.md`` from the workspace root. A real
+    ``Workspace`` rooted at the app-owned project directory gives all of those
+    paths the same narrow scope instead of the task project workspace.
     """
+    from openjiuwen.harness.workspace.workspace import Workspace
 
-    def __init__(self, coding_memory_dir: str) -> None:
-        self._coding_memory_dir = coding_memory_dir
-
-    def get_node_path(self, node_name: str) -> str | None:
-        if node_name in {"memory", "coding_memory"}:
-            return self._coding_memory_dir
-        return None
+    workspace = Workspace(root_path=coding_memory_dir, language=language)
+    # Both logical names identify the same app-owned root. The manager and
+    # tools resolve ``coding_memory``, while the pinned rail still reads the
+    # legacy ``memory`` node for tool settings; a default Workspace would map
+    # that second name to ``<root>/memory`` and split the store.
+    workspace.set_directory([
+        {
+            "name": "coding_memory",
+            "path": ".",  # The workspace root itself is the coding_memory node.
+            "description": "App-owned project coding memory",
+            "children": [],
+        },
+        {
+            "name": "memory",
+            "path": ".",
+            "description": "Legacy alias for app-owned coding memory",
+            "children": [],
+        },
+    ])
+    return workspace
 
 
 class CodingMemoryRail(_BaseCodingMemoryRail):
@@ -170,16 +183,26 @@ class CodingMemoryRail(_BaseCodingMemoryRail):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._manager_init_task: asyncio.Task[None] | None = None
+        self._coding_memory_workspace = _build_coding_memory_workspace(
+            self._coding_memory_dir,
+            getattr(self, "_language", "en"),
+        )
+        self.workspace = self._coding_memory_workspace
+
+    def set_workspace(self, workspace: Any) -> None:  # noqa: ARG002 - intentionally ignored
+        """Keep the dedicated app-owned workspace for this rail's lifecycle.
+
+        The same rail instance is shared with code sub-agents. Those agents call
+        ``set_workspace`` with the project workspace, but Coding Memory tools and
+        its background manager must stay inside the app-owned project directory.
+        """
+        self.workspace = self._coding_memory_workspace
 
     def _register_coding_memory_tools(self, agent: Any) -> None:
-        """Bind Coding Memory tools to their system-owned storage directory."""
+        """Bind Coding Memory tools to the app-owned storage directory."""
 
-        workspace = self.workspace
-        self.workspace = _CodingMemoryToolWorkspace(self._coding_memory_dir)
-        try:
-            super()._register_coding_memory_tools(agent)
-        finally:
-            self.workspace = workspace
+        self.workspace = self._coding_memory_workspace
+        super()._register_coding_memory_tools(agent)
 
     async def before_invoke(self, ctx: Any) -> None:
         """Start manager initialization without delaying the user request."""

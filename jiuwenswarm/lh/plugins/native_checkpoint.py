@@ -24,6 +24,7 @@ from pydantic import TypeAdapter
 from ..capacity import scaled
 from ..planning_checkpoint import NativeArtifactInvalid, PlanningCheckpointError
 from ..public_review import (
+    PUBLIC_SUPPLEMENT_DECISIONS,
     PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS,
     PublicModelOutputStop,
     PublicTransportStop,
@@ -424,6 +425,37 @@ class NativeStageRunner:
                 new_files += value
         return {"attempts": min(attempts, 100_000), "new_files": min(new_files, 100_000)}
 
+    def public_supplement_decision(self, criterion_id: str, phase: str) -> str | None:
+        """Return only the selected criterion/phase child decision.
+
+        Decisions are owned by the child model that actually evaluated the
+        supplement opportunity. The parent facade is consulted only because the
+        serial path shares it. Several distinct live answers are ambiguous and
+        therefore omitted rather than mixed.
+        """
+        if type(criterion_id) is not str or type(phase) is not str:
+            return None
+        values: set[str] = set()
+        seen: set[int] = set()
+        for candidate in (self.runner, *self._public_lane_runners):
+            if id(candidate) in seen:
+                continue
+            seen.add(id(candidate))
+            probe = getattr(candidate, "public_supplement_decision", None)
+            if not callable(probe):
+                continue
+            try:
+                value = probe(criterion_id, phase)
+            except Exception:  # Diagnostic only: never change the invocation outcome.
+                continue
+            if type(value) is str and value in PUBLIC_SUPPLEMENT_DECISIONS:
+                values.add(value)
+        if len(values) == 1:
+            return next(iter(values))
+        if values:
+            return "unknown"
+        return None
+
     def public_identity(self, prompt, criterion):
         # Exact public augmentation in the pinned native model. Binding also
         # includes that model's bytes, so upstream changes require a new key.
@@ -534,7 +566,10 @@ class NativeStageRunner:
         except (ValueError, TypeError) as exc:
             if invalid_is_fatal:
                 error = NativeArtifactInvalid("native public verification did not pass its own contract")
-                mark_public_failure(error, phase="aggregate", stop_class="artifact_invalid")
+                mark_public_failure(
+                    error, phase="aggregate", stop_class="artifact_invalid",
+                    cause="artifact_invalid",
+                )
                 raise error from exc
             # The service may perform additional sanitation/correction. An
             # invalid raw result must never become a completed checkpoint.
@@ -630,14 +665,20 @@ class NativeStageRunner:
                 raise
             if proof["reason"] == _REPEATED_OUTPUT_REASON:
                 failure.public_model_output_stop = PublicModelOutputStop(criterion.id, proof)
-                mark_public_failure(failure, phase="aggregate", stop_class="artifact_invalid")
+                mark_public_failure(
+                    failure, phase="aggregate", stop_class="artifact_invalid",
+                    cause="receipt_proven_invalid_output",
+                )
                 raise
             review_deadline = self.context.deadline - PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
             if review_deadline - time.time() <= 5:
                 failure.public_transport_stop = PublicTransportStop(
                     "public_transport_retry_no_time", criterion.id, proof
                 )
-                mark_public_failure(failure, phase="aggregate", stop_class="unknown")
+                mark_public_failure(
+                    failure, phase="aggregate", stop_class="unknown",
+                    cause="transport_unavailable",
+                )
                 raise
             # Exactly one extra call, still admitted by the public native API.
             # Its local investigation/synthesis session variables start fresh;
@@ -699,12 +740,18 @@ class NativeStageRunner:
                         receipt["retry_failure"] = retry_proof
                         if retry_proof["reason"] == _REPEATED_OUTPUT_REASON:
                             retry_error.public_model_output_stop = PublicModelOutputStop(criterion.id, retry_proof)
-                            mark_public_failure(retry_error, phase="aggregate", stop_class="artifact_invalid")
+                            mark_public_failure(
+                                retry_error, phase="aggregate", stop_class="artifact_invalid",
+                                cause="receipt_proven_invalid_output",
+                            )
                         else:
                             retry_error.public_transport_stop = PublicTransportStop(
                                 "public_transport_retry_exhausted", criterion.id, proof, retry_proof
                             )
-                            mark_public_failure(retry_error, phase="aggregate", stop_class="unknown")
+                            mark_public_failure(
+                                retry_error, phase="aggregate", stop_class="unknown",
+                                cause="transport_unavailable",
+                            )
                 raise
             finally:
                 try:
@@ -753,6 +800,27 @@ class NativeStageRunner:
             stop_class=getattr(selected, "public_review_stop_class", "unknown"),
             criterion_index=selected_index,
         )
+        # Downstream receipt enrichment happens on the same selected leaf only.
+        # A matching native machine receipt proves the output invalid even when
+        # the legacy stop class stayed ``unknown``; the legacy tuple above is
+        # never rewritten. A known conflicting cause wins inside the helper.
+        model_output_stop = getattr(selected, "public_model_output_stop", None)
+        if isinstance(model_output_stop, PublicModelOutputStop):
+            proof = model_output_stop.failure
+            if isinstance(proof, dict) and proof.get("reason") == _REPEATED_OUTPUT_REASON:
+                mark_public_failure(
+                    selected,
+                    phase=getattr(selected, "public_review_phase", "unknown"),
+                    stop_class=getattr(selected, "public_review_stop_class", "unknown"),
+                    cause="receipt_proven_invalid_output",
+                )
+        if isinstance(selected, NativeArtifactInvalid):
+            mark_public_failure(
+                selected,
+                phase=getattr(selected, "public_review_phase", "unknown"),
+                stop_class=getattr(selected, "public_review_stop_class", "unknown"),
+                cause="artifact_invalid",
+            )
         for _, index, exc in candidates:
             if exc is selected:
                 continue

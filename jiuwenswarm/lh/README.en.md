@@ -21,10 +21,26 @@ S0 or the candidate before applying. It then checks the Git-visible file bytes,
 executable bits and symlink targets against the candidate tree and records it in
 the `lh.finished` payload as `verified_workspace_tree`. A caller already at that
 tree needs no second patch. Partial exports retain a null verified tree.
-When a mandatory public review is closed, the same event adds a fixed-shape
-`public_review` block (schema, phase, stop class, original 1-based ordinal,
-completed/required counts and supplement counters). No criterion ID is
-projected. Payloads without that stage keep their previous keys.
+When a mandatory public review is closed, the same event adds a
+`public_review` block that has fixed baseline keys (schema, phase, stop class,
+original 1-based ordinal, completed/required counts and supplement counters)
+and may carry optional diagnostics. No criterion ID is projected. If the
+review was not closed, the same `lh.finished` event omits `public_review` but
+may still report `runtime_error_category`.
+
+`lh.finished` may also carry three optional diagnostics with closed values,
+each omitted when it does not apply. At the top level, `runtime_error_category`
+appears only when `internal_failure` is true and the first caught exception
+still determines the final `runtime_error`. Its six fixed labels are
+`pact_state`, `pact_contract`, `timeout`, `os_error`, `subprocess` and
+`unknown`. `public_review.cause` gives the reason for the selected review
+failure. `public_review.supplement_decision` records the supplement decision
+for the selected original criterion and its generation or review phase, and is
+omitted when no criterion and phase are uniquely selected, even if aggregate
+`supplement_attempts` is nonzero. `supplement_attempts` and
+`supplement_new_files` total all participating lanes. These three optional
+diagnostics disclose only fixed labels, with no raw errors, exception text,
+model text, addresses or paths.
 
 The default `suite` workflow freezes S0, runs P0, investigates the original
 requirements on S0, constructs a Goal Contract and Initial Plan, runs P1, and

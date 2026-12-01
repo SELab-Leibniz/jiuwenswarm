@@ -14,6 +14,7 @@ from pathlib import Path
 
 def main() -> None:
     request = json.load(sys.stdin)
+    initial_cwd = Path.cwd()
     workspace = Path(request["workspace"]["cwd"])
     os.chdir(workspace)
 
@@ -35,6 +36,17 @@ def main() -> None:
     db.execute("INSERT INTO memory VALUES ('solver')")
     db.commit()
     db.close()
+
+    receipt_value = os.environ.get("STAGE_WRITE_RECEIPT")
+    if receipt_value:
+        receipt = Path(receipt_value)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text(json.dumps({
+            "initial_cwd": str(initial_cwd),
+            "cwd": str(Path.cwd()),
+            "stage_log_dir": os.environ.get("JIUWENSWARM_STAGE_LOG_DIR"),
+            "bytecode_disabled": os.environ.get("PYTHONDONTWRITEBYTECODE"),
+        }), encoding="utf-8")
 
     print(json.dumps({
         "schema_version": "0.1", "type": "result", "sequence": 0,

@@ -512,26 +512,88 @@ def test_stage_state_survives_continuation(worker_module, tmp_path):
 
 
 def test_mutable_stage_behavior_preserved(worker_module, tmp_path):
+    """Genuine task tools may still change project files with reserved names.
+
+    The legacy value of this test (writes landing in the project) is retained
+    only for the task-owned files the fixture deliberately creates. Framework
+    logging is redirected by the separate Process CLI regression below.
+    """
     view = tmp_path / "workspace"
     view.mkdir()
     binary = tmp_path / "mutable-native"
     _write(binary, (ROOT / "tests" / "lh" / "fixtures" / "stage-writes-mutable-native.py").read_text())
     binary.chmod(0o700)
+    receipt = tmp_path / "out/state/writable-receipt.json"
     worker = worker_module.JiuwenWorker(binary, _config(tmp_path / "config.yaml"))
     result = _run(worker_module, worker, output=tmp_path / "out", view=view,
                   stage="native-code", read_only=False, environment={
                       "PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path / "home"),
+                      "STAGE_WRITE_RECEIPT": str(receipt),
                   })
     assert result.status == "completed"
     assert (view / "memory.db").is_file()
     assert (view / "logs/mutable.log").is_file()
     state = tmp_path / "out/state"
     assert not (state / "stage-writes").exists()
+    observed = json.loads(receipt.read_text(encoding="utf-8"))
+    assert observed["initial_cwd"] == str(state)
+    assert observed["cwd"] == str(view.resolve())
+    assert observed["stage_log_dir"] == str(state / "openjiuwen-logs")
+    assert Path(observed["stage_log_dir"]).is_absolute()
+    assert observed["bytecode_disabled"] is None
     metadata = json.loads((tmp_path / "out/metadata.json").read_text())
     # Writable stages keep the baseline launch tuple exactly: the launcher is
-    # started directly, never replaced by a resolved probe interpreter.
+    # started directly, never replaced by a resolved probe interpreter. The
+    # environment adds only the explicit absolute stage log destination.
     assert metadata["command"] == [str(binary.resolve()), "--run-json", "-"]
     assert metadata["stage_writes"]["read_only"] is False
+    assert metadata["stage_writes"]["log_dir"] is None
+    assert metadata["stage_writes"]["configured"] == {
+        "log_dir": str(state / "openjiuwen-logs"),
+        "log_dir_source": "JIUWENSWARM_STAGE_LOG_DIR",
+        "coding_memory_root": str(state / "agent" / "workspace" / "coding_memory"),
+        "coding_memory_source": "JIUWENSWARM_DATA_DIR",
+    }
+
+
+def test_writable_stage_state_survives_continuation(worker_module, tmp_path):
+    view = tmp_path / "workspace"
+    view.mkdir()
+    binary = tmp_path / "mutable-native"
+    _write(binary, (ROOT / "tests" / "lh" / "fixtures" / "stage-writes-mutable-native.py").read_text())
+    binary.chmod(0o700)
+    worker = worker_module.JiuwenWorker(binary, _config(tmp_path / "config.yaml"))
+    first_receipt = tmp_path / "first-environment.json"
+    first = _run(worker_module, worker, output=tmp_path / "first", view=view,
+                 stage="native-code", read_only=False, environment={
+                     "PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path / "home"),
+                     "STAGE_WRITE_RECEIPT": str(first_receipt),
+                 })
+    second_receipt = tmp_path / "second-environment.json"
+    second = _run(worker_module, worker, output=tmp_path / "second", view=view,
+                  stage="native-code", read_only=False, session_id=first.session_id,
+                  environment={
+                      "PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path / "home"),
+                      "STAGE_WRITE_RECEIPT": str(second_receipt),
+                  })
+    first_metadata = json.loads((tmp_path / "first/metadata.json").read_text())
+    second_metadata = json.loads((tmp_path / "second/metadata.json").read_text())
+    first_state = tmp_path / "first/state"
+
+    assert second.session_id == first.session_id
+    assert second_metadata["session_continuation"] is True
+    assert second_metadata["state_dir"] == str(first_state)
+    assert second_metadata["stage_writes"]["configured"]["log_dir"] == str(
+        first_state / "openjiuwen-logs"
+    )
+    assert first_metadata["stage_writes"]["configured"]["log_dir"] == str(
+        first_state / "openjiuwen-logs"
+    )
+    observed = json.loads(second_receipt.read_text(encoding="utf-8"))
+    assert observed["initial_cwd"] == str(first_state)
+    assert observed["stage_log_dir"] == str(first_state / "openjiuwen-logs")
+    assert (view / "memory.db").is_file()
+    assert (view / "logs/mutable.log").is_file()
 
 
 def test_tool_free_synthesis_config_disables_compression_recall_only(worker_module, tmp_path):

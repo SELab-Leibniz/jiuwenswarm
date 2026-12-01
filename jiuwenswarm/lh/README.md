@@ -56,13 +56,23 @@ jiuwenswarm-process --run-json /tmp/jiuwenswarm_run.json --lh [控制器参数..
 - 控制器在工作区的私有副本里运行，`.pact` 账本和角色 worktree 不进入原仓库；结束后只把导出的
   候选补丁写回原工作区，由调用方采集 diff。对已验收的候选，写回前核对工作区仍与 S0 或候选一致，
   写回后逐项核对文件内容、可执行位和符号链接目标。`lh.finished` 事件的 `verified_workspace_tree` 字段记录核对通过的 Git 树。
-  强制公开复审被关闭时，同一事件另带固定字段的 `public_review` 块（schema、阶段、停止子类、原始序号、
-  完成/必需数量和补证计数），不输出 `criterion_id`；旧 payload 在无该阶段时保持原键集合。
-  工作区已包含相同候选时直接返回，部分候选仍可导出供外部评分，该字段为 `null`。
+  强制公开复审被关闭时，同一事件另带 `public_review` 块，包含固定基线键（schema、阶段、停止子类、
+  原始序号、完成/必需数量和补证计数）并可能带有可选诊断。该块不输出 `criterion_id`。强制公开复审
+  未关闭时，同一条 `lh.finished` 事件省略 `public_review`，但仍可能带有 `runtime_error_category`。
+  工作区已包含相同候选时直接返回，部分候选仍可导出供外部评分，`verified_workspace_tree` 为 `null`。
 - 标准输出仍是机器协议 JSONL：启动时一条 `lh.enabled` 事件（启用证据，含 workflow、预算、
   控制器输出目录），结束时一条 `lh.finished` 事件（stop_reason、应用的文件），最后一条
   `result`，其 `usage` 为全部原生 worker 调用的 `usage.json` 之和。
 - 退出码：0 已应用候选；4 无可导出候选；3 控制器内部失败；1 未发布 selection；5 补丁应用失败。
+
+`lh.finished` 还可能带有三个可选诊断，均使用封闭取值，字段不适用时整键省略。顶层的
+`runtime_error_category` 仅在 `internal_failure` 为 true 且最先捕获的异常仍决定最终 `runtime_error`
+时出现，其六个固定标签为 `pact_state`、`pact_contract`、`timeout`、`os_error`、`subprocess` 和
+`unknown`。`public_review.cause` 给出所选复审失败的原因。`public_review.supplement_decision` 记录
+针对所选原始 criterion 及其 generation 或 review 阶段作出的补证决定，若没有唯一选定的 criterion
+和阶段，即使汇总的 `supplement_attempts` 非零也整键省略。`supplement_attempts` 和
+`supplement_new_files` 汇总所有参与复审的通道。这三个可选诊断只披露固定标签，不含原始错误、异常文本、
+模型文本、地址或路径。
 
 默认工作流为 `suite`：S0 → P0 → S0 上澄清/定位 → Goal Contract / Initial Plan →
 P1 → 审查与修复循环 → 验收与交付，由 PACT Core 管理公开检查与接纳。各阶段

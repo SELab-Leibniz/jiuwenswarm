@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -39,6 +39,7 @@ from jiuwenswarm.channels.process_cli.protocol import (
 
 from .publication import apply_candidate, caller_tracked, git_env
 from .public_review import sanitize_review_diagnostics
+from .runtime_error_diagnostics import sanitize_runtime_error_category
 
 LH_EVENT_ENABLED = "lh.enabled"
 LH_EVENT_FINISHED = "lh.finished"
@@ -241,10 +242,15 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
                 detail = exc.stderr.decode(errors="replace") if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.stderr, bytes) else str(exc)
                 apply_error = f"{type(exc).__name__}: {detail}"[:2000]
         usage = collect_usage(options.output)
-        outcome_payload = asdict(outcome)
+        # Sanitize the raw value before asdict: asdict deep-copies field values,
+        # so a malformed category could otherwise transform into a permitted
+        # builtin string or raise before the projection gets to reject it.
+        runtime_error_category = sanitize_runtime_error_category(outcome.runtime_error_category)
+        outcome_payload = asdict(replace(outcome, runtime_error_category=None))
         public_review = sanitize_review_diagnostics(
             outcome_payload.pop("public_review_diagnostics", None)
         )
+        outcome_payload.pop("runtime_error_category", None)
         finished_payload = {
             "long_horizon": True,
             "outcome": outcome_payload | {"selection": str(outcome.selection) if outcome.selection else None},
@@ -258,6 +264,12 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
         # when no mandatory public review was closed.
         if public_review is not None:
             finished_payload["public_review"] = public_review
+        if (
+            runtime_error_category is not None
+            and outcome.internal_failure is True
+            and outcome.stop_reason == "runtime_error"
+        ):
+            finished_payload["runtime_error_category"] = runtime_error_category
         _event(writer, LH_EVENT_FINISHED, finished_payload)
     code = outcome_exit_code(outcome)
     if code == 0 and apply_error is not None:

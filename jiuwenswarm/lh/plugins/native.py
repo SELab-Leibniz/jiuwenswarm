@@ -17,6 +17,7 @@ from ..confirmed_behavior import CONFIRMED_BEHAVIOR_CHECK
 from ..planning_checkpoint import NativeArtifactInvalid, PlanningCheckpoint, PlanningCheckpointError
 from ..ports import Capabilities, ClarificationContext
 from ..public_review import (
+    PUBLIC_SUPPLEMENT_DECISIONS,
     PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS,
     PublicModelOutputStop,
     PublicReviewProgress,
@@ -24,7 +25,9 @@ from ..public_review import (
     capacity_os_error,
     clear_public_review,
     mark_public_failure,
+    public_failure_cause,
     public_failure_metadata,
+    public_failure_selects_self,
     recoverable_public_review_error,
     set_public_review,
 )
@@ -399,6 +402,70 @@ class NativeClarification(SideCalls):
             required_count=len(criteria),
         )
 
+    @staticmethod
+    def _worker_failure_cause(exc: BaseException) -> str | None:
+        """Classify only a genuine imported native WorkerError subtype.
+
+        Dynamic ``code``, message text and a class-name look-alike are not
+        evidence. The bare base and inherited execution subclasses are ordered
+        explicitly; an unknown worker shape stays unknown.
+
+        The additive cause is only safe when ``mark_public_failure``'s selector
+        also picks this same outer instance. A WorkerError that wraps a
+        previously indexed unrelated leaf would otherwise write ``worker_*``
+        onto that inner original criterion. Such an ambiguous chain stays
+        unknown instead.
+        """
+        from jiuwenswarm.long_horizon.worker import (
+            WorkerBudgetExhaustedError,
+            WorkerConfigurationError,
+            WorkerError,
+            WorkerExecutionError,
+            WorkerProtocolError,
+            WorkerTimeoutError,
+        )
+
+        if not isinstance(exc, WorkerError) or not public_failure_selects_self(exc):
+            return None
+        if isinstance(exc, WorkerTimeoutError):
+            return "worker_timeout"
+        if isinstance(exc, WorkerBudgetExhaustedError):
+            return "worker_budget"
+        if isinstance(exc, WorkerProtocolError):
+            return "worker_protocol"
+        if isinstance(exc, WorkerConfigurationError):
+            return "worker_configuration"
+        if isinstance(exc, WorkerExecutionError):
+            return "worker_execution"
+        return None
+
+    @staticmethod
+    def _supplement_decision(
+        runner: Any, criteria: tuple, index: int | None, phase: str,
+    ) -> str | None:
+        """Read the selected criterion's decision from its owning child model.
+
+        This is a read-only diagnostic lookup: it adds no admission/projection
+        call, never inspects sibling decisions and is omitted whenever the
+        selected criterion or phase is unknown. A malformed or opaque value is
+        dropped rather than exposed.
+        """
+        if index is None or type(index) is not int or not (1 <= index <= len(criteria)):
+            return None
+        if phase not in {"generation", "review"}:
+            return None
+        criterion_id = getattr(criteria[index - 1], "id", None)
+        if type(criterion_id) is not str:
+            return None
+        probe = getattr(runner, "public_supplement_decision", None)
+        if not callable(probe):
+            return None
+        try:
+            decision = probe(criterion_id, phase)
+        except Exception:  # Diagnostic only: never change the invocation outcome.
+            return None
+        return decision if type(decision) is str and decision in PUBLIC_SUPPLEMENT_DECISIONS else None
+
     def _recoverable_public_review(
         self,
         runner,
@@ -415,6 +482,8 @@ class NativeClarification(SideCalls):
     ) -> None:
         progress = self._review_progress(runner, prompt, criteria, base, entered=entered)
         phase, stop_class, index = public_failure_metadata(failure)
+        cause = public_failure_cause(failure)
+        decision = self._supplement_decision(runner, criteria, index, phase)
         criterion_id = None
         if index is not None and 1 <= index <= len(criteria):
             candidate = getattr(criteria[index - 1], "id", None)
@@ -430,6 +499,10 @@ class NativeClarification(SideCalls):
             "completed_count": progress.completed_count if progress.completed_count is not None else len(progress.completed_criteria),
             "required_count": progress.required_count if progress.required_count is not None else len(progress.required_criteria),
         }
+        if cause is not None:
+            degradation["cause"] = cause
+        if decision is not None:
+            degradation["supplement_decision"] = decision
         progress = replace(
             progress,
             reason=reason,
@@ -440,6 +513,8 @@ class NativeClarification(SideCalls):
             criterion_id=criterion_id,
             phase=phase,
             stop_class=stop_class,
+            cause=cause,
+            supplement_decision=decision,
             completed_count=degradation["completed_count"],
             required_count=degradation["required_count"],
         )
@@ -530,6 +605,7 @@ class NativeClarification(SideCalls):
             except NativeArtifactInvalid as exc:
                 failure = mark_public_failure(
                     exc, phase="aggregate", stop_class="artifact_invalid",
+                    cause="artifact_invalid",
                 )
                 reason, detail = "invalid_public_verification_artifact", str(exc)
             except PlanningCheckpointError:
@@ -543,7 +619,10 @@ class NativeClarification(SideCalls):
                     reason = "storage_capacity"
                 elif isinstance(exc, self._public_evidence_unavailable):
                     reason = "public_evidence_unavailable"
-                    mark_public_failure(exc, phase="unknown", stop_class="evidence_unavailable")
+                    mark_public_failure(
+                        exc, phase="unknown", stop_class="evidence_unavailable",
+                        cause="evidence_unavailable",
+                    )
                 elif (
                     isinstance(exc, TimeoutError)
                     and timeout_scope is not None
@@ -558,7 +637,11 @@ class NativeClarification(SideCalls):
                     )
                 elif cap.capped:
                     reason = "repair_cap_reached"
-                    mark_public_failure(exc, phase="aggregate", stop_class="artifact_invalid")
+                    # A shared cap is scheduling evidence, not proof that this
+                    # leaf's artifact is invalid; keep the legacy tuple only.
+                    mark_public_failure(
+                        exc, phase="aggregate", stop_class="artifact_invalid",
+                    )
                 elif isinstance(exc, TimeoutError):
                     # A real timeout is not attributable to one criterion.
                     reason = "timeout_before_planning_deadline"
@@ -580,16 +663,28 @@ class NativeClarification(SideCalls):
                     model_output_stop = stop
                     reason = stop.failure["reason"]
                     detail = f"{stop.failure['stage']}: {stop.failure['field']} repeated {stop.failure['repeat_count']} times"
-                    mark_public_failure(exc, phase="aggregate", stop_class="artifact_invalid")
+                    mark_public_failure(
+                        exc, phase="aggregate", stop_class="artifact_invalid",
+                        cause="receipt_proven_invalid_output",
+                    )
                 elif isinstance(stop := getattr(exc, "public_transport_stop", None), PublicTransportStop):
                     transport_stop = stop
                     reason = stop.reason
                     terminal = stop.retry_failure or stop.parent
                     detail = f"{terminal['stage']}: {terminal['reason']}"
-                    mark_public_failure(exc, phase="aggregate", stop_class="unknown")
+                    mark_public_failure(
+                        exc, phase="aggregate", stop_class="unknown",
+                        cause="transport_unavailable",
+                    )
                 else:
                     reason = "invalid_public_verification_artifact"
-                    mark_public_failure(exc, phase="unknown", stop_class="unknown")
+                    # Only an actually imported worker subtype adds evidence;
+                    # the bare base, look-alikes and generic programming errors
+                    # remain unknown.
+                    mark_public_failure(
+                        exc, phase="unknown", stop_class="unknown",
+                        cause=self._worker_failure_cause(exc) or "unknown",
+                    )
         degradation = {
             "reason": reason,
             "detail": detail[:1000],
@@ -599,6 +694,12 @@ class NativeClarification(SideCalls):
         if failure is not None:
             phase, stop_class, index = public_failure_metadata(failure)
             degradation.update({"phase": phase, "stop_class": stop_class, "criterion_index": index})
+            cause = public_failure_cause(failure)
+            if cause is not None:
+                degradation["cause"] = cause
+            decision = self._supplement_decision(runner, criteria, index, phase)
+            if decision is not None:
+                degradation["supplement_decision"] = decision
         if model_output_stop is not None:
             degradation["model_output"] = asdict(model_output_stop)
         if transport_stop is not None:

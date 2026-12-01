@@ -25,6 +25,9 @@ from jiuwenswarm.long_horizon.clarification import (
     snapshot_workspace,
 )
 from jiuwenswarm.long_horizon.clarification.budget import SideCallBudgetExhausted
+from jiuwenswarm.long_horizon.clarification.event_evidence import (
+    discovered_source_paths, iter_discovered_source_paths,
+)
 from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable
 from jiuwenswarm.long_horizon.clarification.public_checkpoint import PublicCriterionStore
 from jiuwenswarm.long_horizon.clarification.types import PactAcceptanceCriterion
@@ -65,6 +68,79 @@ def frozen(tmp_path):
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "base")
     return repo, capture_workspace(repo, tmp_path / "s0")
+
+
+BOUNDARY_PATHS = tuple(f"tests/boundary/c{index:03d}.py" for index in range(251))
+
+
+STRADDLING_EARLY = "tests/early.py"
+STRADDLING_LATE = "tests/late.py"
+STRADDLING_HIDDEN = tuple(f".padding/h{index:03d}.py" for index in range(249))
+
+
+@pytest.fixture
+def straddling(tmp_path):
+    """Two valid unread candidates separated by safety-rejected old-window hints."""
+    repo = tmp_path / "straddling"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Typed Reference Test")
+    git(repo, "config", "user.email", "test@localhost")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src/api.py").write_text("def value():\n    return 1\n")
+    (repo / "tests/test_api.py").write_text("def test_value():\n    assert True\n")
+    (repo / STRADDLING_EARLY).write_text("def test_early():\n    assert True\n")
+    (repo / STRADDLING_LATE).write_text("def test_late():\n    assert True\n")
+    (repo / ".padding").mkdir()
+    for path in STRADDLING_HIDDEN:
+        (repo / path).write_text("def test_hidden():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "straddling")
+    return repo, capture_workspace(repo, tmp_path / "straddling-s0")
+
+
+@pytest.fixture
+def boundary(tmp_path):
+    """A real frozen repository whose authenticated grep order crosses 250."""
+    repo = tmp_path / "boundary"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Typed Reference Test")
+    git(repo, "config", "user.email", "test@localhost")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src/api.py").write_text("def value():\n    return 1\n")
+    (repo / "tests/test_api.py").write_text("def test_value():\n    assert True\n")
+    (repo / "tests/boundary").mkdir()
+    for index, path in enumerate(BOUNDARY_PATHS):
+        (repo / path).write_text(f"def test_boundary_{index:03d}():\n    assert True\n")
+    (repo / "tests/injected.py").write_text("def test_injected():\n    assert True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "boundary")
+    return repo, capture_workspace(repo, tmp_path / "boundary-s0")
+
+
+@pytest.fixture
+def basename_collision(tmp_path):
+    """The same basename exists at the root and in the actual grep directory."""
+    repo = tmp_path / "collision"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Typed Reference Test")
+    git(repo, "config", "user.email", "test@localhost")
+    (repo / "src").mkdir()
+    (repo / "tests/sub").mkdir(parents=True)
+    (repo / "src/api.py").write_text("def value():\n    return 1\n")
+    (repo / "tests/test_api.py").write_text("def test_value():\n    assert True\n")
+    (repo / "test_api.py").write_text("def test_root_only():\n    assert True\n")
+    (repo / "tests/sub/test_api.py").write_text("def test_sub_only():\n    assert True\n")
+    (repo / "tests" / "odd name's.py").write_text("def test_odd():\n    assert True\n")
+    (repo / ".hidden").mkdir()
+    (repo / ".hidden/secret.py").write_text("SECRET = True\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "collision")
+    return repo, capture_workspace(repo, tmp_path / "collision-s0")
 
 
 def pair(call_id: str, name: str, arguments: dict, result: object, *, session: str,
@@ -839,3 +915,375 @@ def test_repair_cap_without_inner_optional_support_does_not_consume_marker(froze
     assert receipt["supplement_used"] is False
     assert any(step.get("reason") == "optional_admission_unsupported"
                for step in supplement_steps(receipt))
+
+
+def test_discovery_streams_past_250_and_rejects_unauthenticated_hits(boundary):
+    _, snapshot = boundary
+    workspace = snapshot_workspace(snapshot)
+    events = evidence(workspace, grep_paths=list(BOUNDARY_PATHS), read_paths=[],
+                      tag="boundary", session="native-boundary", request="boundary")
+    # A successful pair naming a real-shaped but nonexistent file contributes
+    # nothing; the 251 genuine candidates stay complete.
+    events += pair("grep-ghost", "grep", {"pattern": "value", "path": "."},
+                   "tests/boundary/ghost.py:1:needle", session="native-boundary",
+                   request="boundary")
+    events += pair("grep-failed", "grep", {"pattern": "value", "path": "."},
+                   "tests/injected.py:1:needle", session="native-boundary",
+                   request="boundary", success=False)
+    # A path mentioned inside an authenticated hit body is not a file field.
+    events += pair("grep-body", "grep", {"pattern": "value", "path": "."},
+                   "tests/boundary/c000.py:1: mentions tests/injected.py", session="native-boundary",
+                   request="boundary")
+    # A replayed result after the 250th authenticated path has the real grep
+    # request/call but no call of its own in the replaying session.
+    replayed = json.loads(json.dumps(events[1]))
+    replayed["session_id"] = "native-boundary-replay"
+    replayed["payload"]["tool_result"]["result"] = "tests/injected.py:1:needle"
+    events.append(replayed)
+
+    # Ordinary hints keep their independent 250-path window even though the
+    # retained tool-call window is larger.
+    assert discovered_source_paths(events, snapshot) == list(BOUNDARY_PATHS[:250])
+    assert discovered_source_paths(events, snapshot, retain=1) == ["tests/boundary/c000.py"]
+
+    # The typed selection stream is complete and still authenticated only.
+    full = list(iter_discovered_source_paths(events, snapshot, retain=None))
+    assert full == list(BOUNDARY_PATHS)
+    assert "tests/injected.py" not in full
+
+
+def test_legacy_hint_cap_keeps_unique_tokens_across_250(boundary):
+    _, snapshot = boundary
+    workspace = snapshot_workspace(snapshot)
+    order = [*BOUNDARY_PATHS[:249], BOUNDARY_PATHS[0], BOUNDARY_PATHS[249],
+             BOUNDARY_PATHS[250]]
+    events = evidence(workspace, grep_paths=order, read_paths=[])
+    # The ordinary hint cap counts distinct resolved paths in discovery order;
+    # repeated tokens consume no slot and the 250th hit closes the window.
+    assert discovered_source_paths(events, snapshot) == list(BOUNDARY_PATHS[:250])
+    assert list(iter_discovered_source_paths(events, snapshot)) == list(BOUNDARY_PATHS)
+
+
+def test_typed_unique_target_after_250_reaches_ready_with_recorded_read(boundary, tmp_path):
+    _, snapshot = boundary
+    workspace = snapshot_workspace(snapshot)
+    target = BOUNDARY_PATHS[250]
+    worker = ScriptedWorker(
+        workspace,
+        synthesis=[payload(f"python3 -m pytest {target}"),
+                   payload(f"python3 -m pytest {target}")],
+        supplement_reads=[target],
+        investigation_grep=list(BOUNDARY_PATHS),
+        investigation_reads=["src/api.py", "tests/test_api.py"],
+    )
+    output = tmp_path / "model"
+    value, _ = asyncio.run(model_for(snapshot, worker, output).generate_public_verification(
+        "Verify value", acceptance_criteria=(CRITERION,)))
+    assert value.status == "ready"
+
+    supplement = [call for call in worker.calls if "targeted evidence supplement" in call["prompt"]]
+    assert len(supplement) == 1
+    assert target in supplement[0]["prompt"]
+    assert BOUNDARY_PATHS[0] not in supplement[0]["prompt"]
+
+    receipt = receipt_for(output)
+    assert receipt["supplement"]["candidates"] == [target]
+    assert receipt["supplement_new_files"] == 1
+    assert receipt["supplement"]["delivered_reads"] == 1
+    assert receipt["supplement"]["delivered"][0]["path"] == target
+    assert target in receipt["inspected_paths"]
+
+    repair_synthesis = [
+        call for call in worker.calls
+        if call["stage"] == SYNTHESIS and "<supplement-evidence" in call["prompt"]
+    ]
+    assert len(repair_synthesis) == 1
+    assert target in repair_synthesis[0]["prompt"]
+
+
+def test_typed_negative_after_250_is_not_supplemented(boundary, tmp_path):
+    _, snapshot = boundary
+    workspace = snapshot_workspace(snapshot)
+    # The 251st genuine hit remains a body mention, not a discovered field.
+    grep_result = "\n".join(f"{path}:1:needle" for path in BOUNDARY_PATHS)
+    grep_result += "\ntests/boundary/c000.py:1: mentions tests/injected.py"
+    worker = ScriptedWorker(
+        workspace,
+        synthesis=[payload("python3 -m pytest tests/injected.py"),
+                   payload("python3 -m pytest tests/test_api.py")],
+        investigation_grep=[],
+        investigation_reads=["src/api.py", "tests/test_api.py"],
+        grep_result=grep_result,
+    )
+    output = tmp_path / "model"
+    value, _ = asyncio.run(model_for(snapshot, worker, output).generate_public_verification(
+        "Verify value", acceptance_criteria=(CRITERION,)))
+    assert value.status == "ready"
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
+
+    receipt = receipt_for(output)
+    assert receipt["supplement_used"] is False
+    assert [step["status"] for step in synthesis_steps(receipt)] == ["rejected", "accepted"]
+    assert any(step.get("reason") == "no_candidate" for step in supplement_steps(receipt))
+
+
+def test_unavailable_does_not_treat_early_candidate_as_unique_across_250(straddling, tmp_path):
+    _, snapshot = straddling
+    workspace = snapshot_workspace(snapshot)
+    # Hidden hints are discovered by the ordinary helper and rejected by the
+    # safety gate. They fill the old 250-path window, so the old code saw only
+    # early.py even though late.py is the next eligible target.
+    grep_order = [STRADDLING_EARLY, *STRADDLING_HIDDEN, STRADDLING_LATE]
+    events = evidence(workspace, grep_paths=grep_order, read_paths=[])
+    assert discovered_source_paths(events, snapshot) == grep_order[:250]
+    assert list(iter_discovered_source_paths(events, snapshot)) == [
+        STRADDLING_EARLY, STRADDLING_LATE,
+    ]
+    worker = ScriptedWorker(
+        workspace,
+        synthesis=[unavailable()],
+        supplement_reads=[STRADDLING_EARLY],
+        investigation_grep=grep_order,
+        investigation_reads=["src/api.py", "tests/test_api.py"],
+    )
+    output = tmp_path / "model"
+    with pytest.raises(PublicEvidenceUnavailable):
+        asyncio.run(model_for(snapshot, worker, output).generate_public_verification(
+            "Verify value", acceptance_criteria=(CRITERION,)))
+
+    assert not any("targeted evidence supplement" in call["prompt"] for call in worker.calls)
+    receipt = receipt_for(output)
+    assert receipt["status"] == "unavailable"
+    assert receipt["supplement_used"] is False
+    ambiguous = [step for step in supplement_steps(receipt)
+                 if step.get("reason") == "ambiguous_candidate"]
+    assert len(ambiguous) == 1
+    assert ambiguous[0]["candidates"] == 2
+
+
+def test_directory_discovery_uses_relative_or_absolute_genuine_names(basename_collision):
+    repo, snapshot = basename_collision
+    workspace = snapshot_workspace(snapshot)
+    # Both the workspace root and tests/sub contain test_api.py. A filename
+    # field is relative to the actual search directory, not the root.
+    events = pair("grep-sub", "grep", {"pattern": "needle", "path": "tests/sub"},
+                  "test_api.py:1:needle", session="native-sub", request="sub")
+    assert list(iter_discovered_source_paths(events, snapshot)) == ["tests/sub/test_api.py"]
+    absolute = pair("grep-sub-abs", "grep", {"pattern": "needle", "path": "tests/sub"},
+                    f"{workspace / 'tests/sub/test_api.py'}:1:needle",
+                    session="native-sub", request="sub")
+    assert list(iter_discovered_source_paths(absolute, snapshot)) == ["tests/sub/test_api.py"]
+
+    # The identical raw token keeps a different resolution for the root dir.
+    root_events = pair("grep-root", "grep", {"pattern": "needle", "path": "."},
+                       "test_api.py:1:needle", session="native-root", request="root")
+    assert list(iter_discovered_source_paths([*events, *root_events], snapshot)) == [
+        "tests/sub/test_api.py", "test_api.py",
+    ]
+
+    # Genuine spaces and quote characters are kept, not reinterpreted.
+    odd = pair("grep-odd", "grep", {"pattern": "needle", "path": "tests"},
+               "odd name's.py:1:needle", session="native-odd", request="odd")
+    assert list(iter_discovered_source_paths(odd, snapshot)) == ["tests/odd name's.py"]
+
+    # Hidden/escaped search roots and hidden filename parts contribute nothing.
+    outside = repo.parent / "outside.py"
+    outside.write_text("OUTSIDE = True\n")
+    hidden_result = pair("grep-hidden-result", "grep", {"pattern": "needle", "path": "."},
+                         ".hidden/secret.py:1:needle", session="native-hidden",
+                         request="hidden")
+    hidden_root = pair("grep-hidden-root", "grep", {"pattern": "needle", "path": ".hidden"},
+                       "secret.py:1:needle", session="native-hidden", request="hidden")
+    escaped = pair("grep-escaped", "grep", {"pattern": "needle", "path": "../outside"},
+                   "outside.py:1:needle", session="native-hidden", request="hidden")
+    absolute_outside = pair("grep-abs-outside", "grep", {"pattern": "needle", "path": "."},
+                            f"{outside}:1:needle", session="native-hidden",
+                            request="hidden")
+    assert list(iter_discovered_source_paths([*hidden_result, *hidden_root, *escaped,
+                                              *absolute_outside], snapshot)) == []
+
+
+def test_single_file_discovery_only_accepts_the_requested_file(frozen):
+    _, snapshot = frozen
+    arguments = {"pattern": "value", "path": "src/api.py"}
+    body = pair("grep-file", "grep", {**arguments, "-n": False},
+                "tests/other.py:1:needle", session="native-file", request="file")
+    exact_files = pair("grep-file-files", "grep",
+                       {**arguments, "output_mode": "files_with_matches"},
+                       "api.py", session="native-file", request="file")
+    exact_count = pair("grep-file-count", "grep",
+                       {**arguments, "output_mode": "count"},
+                       "api.py:2", session="native-file", request="file")
+    sibling_files = pair("grep-sibling-files", "grep",
+                         {**arguments, "output_mode": "files_with_matches"},
+                         "extra.py", session="native-file", request="file")
+    sibling_count = pair("grep-sibling-count", "grep",
+                         {**arguments, "output_mode": "count"},
+                         "extra.py:2", session="native-file", request="file")
+    assert list(iter_discovered_source_paths(body, snapshot)) == []
+    assert list(iter_discovered_source_paths(exact_files, snapshot)) == ["src/api.py"]
+    assert list(iter_discovered_source_paths(exact_count, snapshot)) == ["src/api.py"]
+    assert list(iter_discovered_source_paths(sibling_files, snapshot)) == []
+    assert list(iter_discovered_source_paths(sibling_count, snapshot)) == []
+
+
+def test_discovery_requires_an_exact_pair_and_rejects_conflicts(frozen):
+    _, snapshot = frozen
+    real = pair("grep-real", "grep", {"pattern": "value", "path": "."},
+                "tests/other.py:1:needle", session="native-real", request="shared")
+    injected = "src/injected_only.py:1:needle"
+
+    replay_result = json.loads(json.dumps(real[1]))
+    replay_result["session_id"] = "native-replay"
+    replay_result["payload"]["tool_result"]["result"] = injected
+    # A result with no call is unbound, before or after the genuine pair.
+    assert list(iter_discovered_source_paths([replay_result], snapshot)) == []
+    for events in ([*real, replay_result], [replay_result, *real]):
+        assert list(iter_discovered_source_paths(events, snapshot)) == ["tests/other.py"]
+
+    # Differing results for one exact full key fail closed in either order.
+    forged = json.loads(json.dumps(real[1]))
+    forged["payload"]["tool_result"]["result"] = injected
+    for events in ([*real, forged], [forged, *real]):
+        assert list(iter_discovered_source_paths(events, snapshot)) == []
+
+    # Identical duplicate records collapse, ignoring sequence position.
+    identical = json.loads(json.dumps(real[1]))
+    assert list(iter_discovered_source_paths([identical, *real, identical], snapshot)) == [
+        "tests/other.py",
+    ]
+
+    # A complete replay with the same request/call in another session is
+    # affected by a conflicting payload and both claims are discarded.
+    replay_pair = pair("grep-real", "grep", {"pattern": "value", "path": "."},
+                       injected, session="native-replay", request="shared")
+    assert list(iter_discovered_source_paths([*real, *replay_pair], snapshot)) == []
+    # Identical replay payloads resolve to the same single path.
+    same_pair = pair("grep-real", "grep", {"pattern": "value", "path": "."},
+                     "tests/other.py:1:needle", session="native-replay", request="shared")
+    assert list(iter_discovered_source_paths([*real, *same_pair], snapshot)) == [
+        "tests/other.py",
+    ]
+
+    # Missing identity fields equal only missing values, never wildcards.
+    missing_session = json.loads(json.dumps(real))
+    missing_session[0].pop("session_id")
+    assert list(iter_discovered_source_paths(missing_session, snapshot)) == []
+    one_sided_request = json.loads(json.dumps(real))
+    one_sided_request[0].pop("request_id")
+    assert list(iter_discovered_source_paths(one_sided_request, snapshot)) == []
+    both_missing_request = json.loads(json.dumps(real))
+    both_missing_request[0].pop("request_id")
+    both_missing_request[1].pop("request_id")
+    assert list(iter_discovered_source_paths(both_missing_request, snapshot)) == [
+        "tests/other.py",
+    ]
+
+
+def test_directory_discovery_reads_mode_specific_filename_fields(frozen):
+    _, snapshot = frozen
+    arguments = {"pattern": "value", "path": "."}
+    files = pair("grep-files", "grep", {**arguments, "output_mode": "files_with_matches"},
+                 "src/api.py\ntests/other.py", session="native-modes", request="modes")
+    counts = pair("grep-counts", "grep", {**arguments, "output_mode": "count"},
+                  "src/api.py:2\ntests/other.py:1", session="native-modes", request="modes")
+    assert list(iter_discovered_source_paths([*files, *counts], snapshot, retain=None)) == [
+        "src/api.py", "tests/other.py",
+    ]
+
+    unnumbered = pair("grep-unnumbered", "grep", {**arguments, "-n": False},
+                      "src/api.py:mentions tests/injected_only.py", session="native-modes",
+                      request="modes")
+    assert list(iter_discovered_source_paths(unnumbered, snapshot, retain=None)) == ["src/api.py"]
+
+    # An unknown output mode fails natively; an unknown -n value falls back to
+    # the native default (true), so its genuine numbered filename is still read.
+    bad_mode = pair("grep-bad-mode", "grep",
+                    {**arguments, "output_mode": "synthetic"},
+                    "src/injected_only.py:1:needle", session="native-modes", request="modes")
+    bad_numbers = pair("grep-bad-numbers", "grep", {**arguments, "-n": "sometimes"},
+                       "src/injected_only.py:1:needle", session="native-modes", request="modes")
+    assert list(iter_discovered_source_paths(bad_mode, snapshot)) == []
+    assert list(iter_discovered_source_paths(bad_numbers, snapshot)) == [
+        "src/injected_only.py",
+    ]
+
+    # A huge count is nonzero without constructing an unbounded integer.
+    huge = pair("grep-huge-count", "grep", {**arguments, "output_mode": "count"},
+                "src/api.py:" + "9" * 5000, session="native-modes", request="modes")
+    assert list(iter_discovered_source_paths(huge, snapshot)) == ["src/api.py"]
+    malformed = pair("grep-malformed-count", "grep", {**arguments, "output_mode": "count"},
+                     "src/api.py:not-a-count", session="native-modes", request="modes")
+    zero = pair("grep-zero-count", "grep", {**arguments, "output_mode": "count"},
+                "src/api.py:0", session="native-modes", request="modes")
+    assert list(iter_discovered_source_paths([*malformed, *zero], snapshot)) == []
+
+
+def test_discovery_rejects_disagreeing_fields_and_keeps_lf_lines(frozen):
+    _, snapshot = frozen
+    arguments = {"pattern": "value", "path": "."}
+    structured = pair("grep-structured", "grep", arguments,
+                      {"stdout": "src/api.py:1:needle", "content": "src/api.py:1:needle"},
+                      session="native-fields", request="fields")
+    assert list(iter_discovered_source_paths(structured, snapshot)) == ["src/api.py"]
+
+    disagreeing_output = pair("grep-output", "grep", arguments,
+                              {"stdout": "src/api.py:1:needle",
+                               "content": "tests/other.py:1:needle"},
+                              session="native-fields", request="fields")
+    rendered = pair("grep-rendered", "grep", arguments, "src/api.py:1:needle",
+                    session="native-fields", request="fields")
+    rendered[-1]["payload"]["tool_result"]["rendered_result"] = "tests/other.py:1:needle"
+    assert list(iter_discovered_source_paths(disagreeing_output, snapshot)) == []
+    assert list(iter_discovered_source_paths(rendered, snapshot)) == []
+
+    # Native output is LF-delimited. A U+2028 inside a match body must not
+    # become a second filename record.
+    unicode_body = pair("grep-unicode", "grep", arguments,
+                        "src/api.py:1:needle\u2028tests/other.py:7:needle",
+                        session="native-fields", request="fields")
+    assert list(iter_discovered_source_paths(unicode_body, snapshot)) == ["src/api.py"]
+
+
+def test_grep_raw_stdout_is_authoritative_over_rendered_display(frozen):
+    _, snapshot = frozen
+    arguments = {"pattern": "value", "path": "."}
+    hit = "src/api.py:1:needle"
+    footer = "\n(Results truncated to 250 entries; pass offset to see more.)"
+    fake = "\ntests/other.py:9:needle"
+    flat = pair("grep-flat", "grep", arguments,
+                {"stdout": hit, "content": hit, "appliedLimit": 250},
+                session="raw", request="raw")
+    flat[-1]["payload"]["tool_result"]["rendered_result"] = hit + footer
+    nested = pair("grep-nested", "grep", arguments,
+                  {"success": True, "data": {"stdout": hit, "content": hit,
+                                             "appliedLimit": 250}},
+                  session="raw", request="raw")
+    nested[-1]["payload"]["tool_result"]["rendered_result"] = hit + footer
+    direct = pair("grep-direct", "grep", arguments, hit, session="raw", request="raw")
+    # Native render is clipped to 60000 characters, so a footer may be cut.
+    huge = hit + "\n" + "x" * (60000 - len(hit) - 11)
+    clipped = pair("grep-clipped", "grep", arguments,
+                   {"data": {"stdout": huge, "content": huge, "appliedLimit": 250}},
+                   session="raw", request="raw")
+    clipped[-1]["payload"]["tool_result"]["rendered_result"] = (huge + footer)[:60000]
+    added = pair("grep-added", "grep", arguments,
+                 {"stdout": hit, "content": hit, "appliedLimit": 250},
+                 session="raw", request="raw")
+    added[-1]["payload"]["tool_result"]["rendered_result"] = hit + fake + footer
+    empty = pair("grep-empty", "grep", arguments,
+                 {"data": {"stdout": "", "content": "", "appliedLimit": None}},
+                 session="raw", request="raw")
+    empty[-1]["payload"]["tool_result"]["rendered_result"] = "tests/other.py:9:needle"
+    blank = pair("grep-blank", "grep", arguments, "", session="raw", request="raw")
+    blank[-1]["payload"]["tool_result"]["rendered_result"] = "tests/other.py:9:needle"
+    conflict = pair("grep-conflict", "grep", arguments,
+                    {"stdout": hit, "content": "tests/other.py:9:needle"},
+                    session="raw", request="raw")
+    unknown = pair("grep-unknown", "grep", arguments, {"notes": "unknown"},
+                   session="raw", request="raw")
+    unknown[-1]["payload"]["tool_result"]["rendered_result"] = "tests/other.py:9:needle"
+    assert list(iter_discovered_source_paths(
+        [*flat, *nested, *direct, *clipped], snapshot)) == ["src/api.py"]
+    assert list(iter_discovered_source_paths(
+        [*added, *empty, *blank, *conflict, *unknown], snapshot)) == []
