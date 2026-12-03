@@ -13,7 +13,7 @@ import os
 import re
 import stat
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -356,6 +356,23 @@ def _reviewed_origin(root: Path, criterion: Any, value: Any, store_type: Any, ex
     if len(matches) != 1:
         raise PlanningCheckpointError("native reviewed criterion origin is absent or ambiguous")
     return matches[0]
+
+
+_PUBLIC_PENDING_STAGE = {
+    "generation": "public-verification-ac1",
+    "review": "public-verification-review-ac1",
+}
+
+
+@dataclass(frozen=True)
+class _DeferredPublicCriterion:
+    """One typed sibling-gated unavailable kept for a single late replay."""
+
+    criterion: Any
+    child: Any
+    phase: str
+    error: BaseException
+    epoch: int
 
 
 class NativeStageRunner:
@@ -759,6 +776,83 @@ class NativeStageRunner:
                 except (OSError, ValueError):
                     _LOG.warning("public transport retry receipt update failed; inspect retained intent/native records")
 
+    def _public_pending_gate(self, exc: BaseException, child: Any, criterion: Any) -> str | None:
+        """Return the exact typed phase for this child attempt, if proven.
+
+        The native model writes the named value only at the one sibling-gated
+        supplement branch. It contains no prose and never authorizes a replay by
+        itself: the snapshot and the invoked child token must also match here.
+        """
+        from jiuwenswarm.long_horizon.clarification.model import PublicSupplementGate
+
+        gate = getattr(exc, "public_supplement_gate", None)
+        if type(gate) is not PublicSupplementGate:
+            return None
+        phase = gate.phase
+        if type(phase) is not str or phase not in _PUBLIC_PENDING_STAGE:
+            return None
+        snapshot = self.context.snapshot
+        expected = PublicSupplementGate(
+            criterion_id=criterion.id,
+            phase=phase,
+            stage=_PUBLIC_PENDING_STAGE[phase],
+            snapshot_id=getattr(snapshot, "snapshot_id", None),
+            manifest_hash=getattr(snapshot, "manifest_hash", None),
+            child_token=id(child),
+        )
+        if gate != expected:
+            return None
+        if (
+            getattr(exc, "stage", None) != gate.stage
+            or getattr(exc, "public_review_phase", None) != phase
+            or getattr(exc, "public_review_stop_class", None) != "evidence_unavailable"
+        ):
+            return None
+        return phase
+
+    def _replay_allowed(self, record: _DeferredPublicCriterion) -> bool:
+        """Propagate hard/integrity stops; decline local time/quota shortfalls.
+
+        Exceptions from the original stop check and the durable projection are
+        hard/capacity contracts and must propagate. The authoritative original
+        stop is checked before any local time refusal so it wins even when the
+        public-review margin or the child deadline has also expired. A returned
+        stop only means this local replay lacks capacity, so the original typed
+        failure stands.
+        """
+        self.guard()
+        admission = getattr(record.child, "side_call_admission", None)
+        if admission is None:
+            return False
+        check = getattr(admission, "raise_if_optional_stopped", None)
+        if callable(check):
+            check(_PUBLIC_PENDING_STAGE[record.phase])
+        if self.context.deadline - time.time() <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
+            return False
+        deadline = getattr(record.child, "_deadline", None)
+        if (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or deadline <= time.monotonic()
+        ):
+            return False
+        if getattr(admission, "supports_following_optional_projection", False) is not True:
+            return False
+        project = getattr(admission, "optional_pair_stop", None)
+        if not callable(project):
+            return False
+        generation = (_PUBLIC_PENDING_STAGE["generation"] + "-investigation",
+                      _PUBLIC_PENDING_STAGE["generation"] + "-synthesis")
+        review = (_PUBLIC_PENDING_STAGE["review"] + "-investigation",
+                  _PUBLIC_PENDING_STAGE["review"] + "-synthesis")
+        supplement = generation if record.phase == "generation" else review
+        stages = (
+            (*generation, *supplement, *review)
+            if record.phase == "generation"
+            else (*generation, *review, *supplement)
+        )
+        return project(stages[0], stages[1], following_stages=stages[2:]) is None
+
     def _public_failure_priority(self, exc: BaseException) -> int | None:
         """Select a stable original failure; never expose a TaskGroup wrapper."""
         if isinstance(exc, asyncio.CancelledError):
@@ -926,15 +1020,36 @@ class NativeStageRunner:
                 guard_bindings[key] = (child, getattr(child, "_optional_supplement_guard", None))
             method(guard)
 
-        async def chain(index: int, criterion: Any) -> None:
+        deferrals: dict[int, _DeferredPublicCriterion] = {}
+        # Once a second authenticated deferral exists the group can never be
+        # replayed. A synchronous cut-off stops every lane from taking another
+        # queued original criterion before TaskGroup can cancel and join them.
+        cutoff = False
+        # A sibling's own validated checkpoint is the only credit for a late
+        # revisit. Warm cache hits and the baseline state never advance this.
+        genuine_epoch = 0
+
+        async def evaluate(
+            index: int, criterion: Any, *, existing_child: Any = None, allow_defer: bool,
+            usage_before: tuple[dict, ...] = (),
+        ) -> None:
+            nonlocal genuine_epoch, cutoff
             inputs = self._public_inputs(prompt, full, full[index - 1])
-            child = None
+            child = existing_child
             current_id = criterion.id
+            rejected_epoch: list[int] = []
+            invoked = False
 
             def optional_allowed() -> bool:
-                return not any(
+                allowed = not any(
                     item.id != current_id and item.id not in finished for item in criteria
                 )
+                if not allowed:
+                    # Capture synchronously at the exact rejection. The lane
+                    # catches only after PlanningCalls publishes its failed
+                    # state, during which a sibling may persist a new result.
+                    rejected_epoch.append(genuine_epoch)
+                return allowed
 
             def use_child():
                 nonlocal child
@@ -968,25 +1083,80 @@ class NativeStageRunner:
                 proofs[index - 1] = proof
                 return proof
 
-            value, usage = await self.cached(
-                "public-criterion",
-                inputs,
-                self.verification,
-                lambda: self.public_invoke(prompt, criterion, inputs, use_child()),
-                valid,
-                origin=origin,
-                origin_root=lambda: Path(use_child().output_dir),
-                invalid_is_fatal=True,
-            )
+            async def invoke():
+                nonlocal invoked
+                invoked = True
+                value, usage = await self.public_invoke(prompt, criterion, inputs, use_child())
+                if usage_before:
+                    known, unknown = known_retry_usage(list(usage_before), usage)
+                    usage = {**known, **({"usage_unknown_fields": unknown} if unknown else {})}
+                return value, usage
+
+            try:
+                value, usage = await self.cached(
+                    "public-criterion",
+                    inputs,
+                    self.verification,
+                    invoke,
+                    valid,
+                    origin=origin,
+                    origin_root=lambda: Path(use_child().output_dir),
+                    invalid_is_fatal=True,
+                )
+            except BaseException as exc:
+                if (
+                    allow_defer
+                    and self.public_runner_factory is not None
+                    and existing_child is None
+                    and child is not None
+                    and rejected_epoch
+                ):
+                    from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable
+
+                    if isinstance(exc, PublicEvidenceUnavailable):
+                        phase = self._public_pending_gate(exc, child, criterion)
+                        if phase is not None:
+                            if deferrals:
+                                # The second authenticated original deferral
+                                # makes the group unreplayable. Publish both
+                                # original failures for the existing priority
+                                # selection, then fail synchronously in this
+                                # lane so TaskGroup cancels every sibling and
+                                # no lane can dispatch queued work.
+                                first_index, first = next(iter(deferrals.items()))
+                                failures.setdefault(first_index, first.error)
+                                failures.setdefault(index, exc)
+                                cutoff = True
+                                raise exc
+                            deferrals[index] = _DeferredPublicCriterion(
+                                criterion=criterion,
+                                child=child,
+                                phase=phase,
+                                error=exc,
+                                epoch=rejected_epoch[-1],
+                            )
+                            return
+                raise
+            if invoked:
+                genuine_epoch += 1
             results[index - 1] = value
             finished.add(criterion.id)
             self.public_review_completed.add(criterion.id)
             usages[index - 1] = usage
 
+        async def chain(index: int, criterion: Any) -> None:
+            await evaluate(index, criterion, allow_defer=True)
+
         async def lane() -> None:
             # A lane takes the next original criterion only after it has joined
             # the prior chain, so #5 starts as soon as any first lane is free.
-            for index in order:
+            # The synchronous cut-off is checked before consuming an index so a
+            # second deferral cannot race a sibling into queued work.
+            while not cutoff:
+                try:
+                    index = next(order)
+                except StopIteration:
+                    return
                 try:
                     await chain(index, criteria[index - 1])
                 except BaseException as exc:
@@ -1022,6 +1192,40 @@ class NativeStageRunner:
                     failures,
                     cancelling=owner is not None and owner.cancelling() > before,
                 ) from None
+
+            # One narrowly proven deferral may be replayed once, and only
+            # after every other original criterion has genuinely completed
+            # since the deferral. Two deferrals, no new sibling checkpoint, or
+            # a local time/quota refusal surface the original stable failure.
+            if deferrals:
+                if len(deferrals) != 1:
+                    selected = self._selected_public_failure(
+                        {index: record.error for index, record in deferrals.items()}
+                    )
+                    raise selected if selected is not None else next(iter(deferrals.values())).error
+                index, record = next(iter(deferrals.items()))
+                if (
+                    len(finished) != count - 1
+                    or any(results[offset] is None for offset in range(count) if offset != index - 1)
+                    or record.epoch >= genuine_epoch
+                    or not self._replay_allowed(record)
+                ):
+                    selected = self._selected_public_failure({index: record.error})
+                    raise selected if selected is not None else record.error
+                usage_before = tuple(dict(item) for item in getattr(record.child, "usage_details", ()))
+                try:
+                    await evaluate(
+                        index,
+                        record.criterion,
+                        existing_child=record.child,
+                        allow_defer=False,
+                        usage_before=usage_before,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as replay_error:
+                    selected = self._selected_public_failure({index: replay_error})
+                    raise selected if selected is not None else replay_error
 
             # Only concurrent independent runners need this extra separation proof.
             # The historical serial path intentionally shares one native directory.

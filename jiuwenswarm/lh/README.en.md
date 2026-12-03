@@ -21,6 +21,96 @@ S0 or the candidate before applying. It then checks the Git-visible file bytes,
 executable bits and symlink targets against the candidate tree and records it in
 the `lh.finished` payload as `verified_workspace_tree`. A caller already at that
 tree needs no second patch. Partial exports retain a null verified tree.
+
+### Host deadline and run-JSON budget
+
+The run JSON `timeout_seconds` is the controller/model clock: without an
+explicit `--budget-seconds` it sets the model budget and the accepted
+publication deadline, but by itself it is not a hard ceiling, so a sealed
+partial export may still be applied after a late controller return. The
+run-json-only `--host-timeout-seconds` and the optional absolute
+`JIUWENSWARM_HOST_DEADLINE_UNIX` are the hard ceilings. All are measured from
+the one-shot entry; when a host ceiling is active, an earlier JSON timeout also
+becomes an authoritative hard ceiling for both accepted and partial work, and
+the hard deadline is the earliest active limit. It does not move with
+`--budget-started-at-unix`, and arena/resource setup time counts against it.
+
+A host without an absolute timer should pass its relative budget as an extra
+CLI string, for example when its wall-clock allowance is 10200 seconds:
+
+```bash
+jiuwenswarm-process --run-json /tmp/run.json --lh --host-timeout-seconds 10200
+```
+
+A host that owns the real wall clock may instead provide the absolute epoch:
+
+```bash
+JIUWENSWARM_HOST_DEADLINE_UNIX=1767225600 \
+  jiuwenswarm-process --run-json /tmp/run.json --lh
+```
+
+The controller/model budget is separate. It is the explicit
+`--budget-seconds`, otherwise the run-JSON `timeout_seconds` when that is the
+only supplied duration (including values longer than benchmark's implicit
+default), otherwise the established workflow default. Without a host, the JSON
+timeout only bounds the controller and the accepted-publication clock; it is
+not a hard bound, and an explicit CLI model budget still takes priority. When a
+host ceiling is active, an earlier JSON timeout is authoritative for both
+accepted and partial work. The real limits still constrain each other: a
+CLI/model budget may be stricter than the hard ceiling but never extends it,
+and a JSON/host hard ceiling is not relaxed by a longer CLI budget. When an
+explicit host ceiling is present, the controller stops one bounded
+`finish_grace_seconds(hard_duration)` before the hard deadline so the export
+still has real time; an explicitly shorter model budget that already ends
+before that reserved cutoff is left unchanged. Without an explicit host
+ceiling, the unhosted JSON-only and default budgets keep their prior exact
+values. The flag is accepted only on the run-JSON entry, not on direct `--lh`.
+
+With `--deadline-only-turns`, an explicit `--turn-timeout` must equal the
+original untrimmed task duration (the explicit `--budget-seconds`, otherwise
+the JSON-only `timeout_seconds`). Only when it matches and a host tightens the
+effective budget does the entry synchronize the turn timeout to that tightened
+model budget; a mismatch returns `INVALID_ARGUMENTS` before the arena is
+created, and an omitted turn timeout keeps its prior derivation.
+
+Invalid, non-finite, non-representable or already expired values produce an
+`INVALID_ARGUMENTS` result before the arena is prepared. An explicitly present
+but empty `JIUWENSWARM_HOST_DEADLINE_UNIX` is invalid (fail closed) rather than
+"unset"; invalid or out-of-range host data is never replaced by another budget
+source. A millisecond epoch is rejected as outside the standard representable
+range. Expiry is checked again after arena/resource setup and before the
+controller starts.
+
+Only an explicit host ceiling adds clock fields. `lh.enabled` and
+`lh.finished` then report the concrete effective controller `budget_seconds`,
+`budget_source`, the model cutoff `deadline_unix`, the earliest
+`hard_deadline_unix` and its source, the explicit `host_deadline_unix`, and
+`publish_reserve_seconds`. When the controller cutoff is the host reserve in
+`min(model, hard - reserve)`, publication receives the full end-to-end hard
+window for both accepted and partial work; only a genuinely earlier explicit
+model cutoff is retained, and an accepted clock is never extended. Partial
+publication is bounded only by an explicit hard deadline (a host, or an earlier
+JSON timeout while a host is active). Without a host ceiling the machine
+records keep their prior shape and an explicit CLI budget takes priority; the
+run-JSON timeout remains the controller budget and accepted-publication clock,
+and a late sealed partial export may still be applied.
+
+Deadline checks are cooperative: publication samples the clock around each Git
+or file operation and does not preempt an operation already blocked in the
+kernel. Once such an operation returns, a result that is past the applicable
+deadline is rejected, so it cannot complete publication or acceptance; an
+apply that already started may leave only partial bytes. Publication evidence
+is recorded only after successful verification, and a failed, timed-out or
+cancelled verification omits it.
+
+After the publication helper has actually verified the caller workspace,
+`lh.finished` may add a `publication` diagnostic block: `selected_tree` is the
+verified selected tree and `has_task_changes` says whether it differs from S0.
+The block appears only after successful verification and is never inferred from
+`applied_files`, which can be empty for an idempotent candidate that is already
+present. Partial candidates keep a null `verified_workspace_tree` and are not
+marked accepted; a failed, timed-out or cancelled verification omits the block.
+
 When a mandatory public review is closed, the same event adds a
 `public_review` block that has fixed baseline keys (schema, phase, stop class,
 original 1-based ordinal, completed/required counts and supplement counters)
@@ -28,8 +118,8 @@ and may carry optional diagnostics. No criterion ID is projected. If the
 review was not closed, the same `lh.finished` event omits `public_review` but
 may still report `runtime_error_category`.
 
-`lh.finished` may also carry three optional diagnostics with closed values,
-each omitted when it does not apply. At the top level, `runtime_error_category`
+`lh.finished` may also carry three other optional diagnostics with closed
+values, each omitted when it does not apply. At the top level, `runtime_error_category`
 appears only when `internal_failure` is true and the first caught exception
 still determines the final `runtime_error`. Its six fixed labels are
 `pact_state`, `pact_contract`, `timeout`, `os_error`, `subprocess` and
@@ -142,3 +232,24 @@ jiuwenswarm-process --lh --help
 ```
 
 To migrate from `python -m jiuwenswarm.long_horizon`, start a new Work with `jiuwenswarm-process --lh --workflow suite --task task.md --cwd /path/to/repo`. Select `--workflow benchmark` for the original-task workflow. [Core version, origin and per-file hashes](SOURCE.json)
+
+## Unchanged-draft retry (opt-in)
+
+`--retry-unchanged-draft` is off by default and applies only to the `Code`
+profile. When enabled, a completed and sealed first P0 whose candidate tree is
+exactly the frozen S0 tree may receive one extra pre-clarification draft,
+provided no public check has passed or been selected and clarification, review,
+acceptance or delivery has not started. The limit is one additional draft:
+whether or not the second draft changes the tree, it does not trigger another
+retry, and any entered clarification attempt (including partial, exhausted or
+failed public evidence) blocks it.
+
+The retry never buys a new window. It reuses the original absolute purpose
+deadline recorded when the first P0 was admitted, covering setup, sealing and
+the public check; it does not use the bounded phase's Worker-deadline fallback
+after the original allotment elapsed. If that boundary has passed, or less than
+`min(60, max(1, turn_timeout_seconds))` remains, the retry is skipped. The
+original P0 receipt, snapshot and progress stay under the retry marker. If the
+second draft was saved but not yet sealed, resume seals it and closes the marker
+without replaying the external call. With the default off, frozen input bytes
+are unchanged, including for old Works.

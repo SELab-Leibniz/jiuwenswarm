@@ -49,8 +49,10 @@ python -m jiuwenswarm.lh --task task.md --workdir /path/to/repo --output /tmp/lh
 jiuwenswarm-process --run-json /tmp/jiuwenswarm_run.json --lh [控制器参数...]
 ```
 
-- run JSON 提供题目（`input`）、工作区（`workspace.cwd`）和 `timeout_seconds`（作为控制器总预算，
-  可用 `--budget-seconds` 覆盖）；`--lh` 之后的参数配置控制器，如 `--verify`、`--control-profile`。
+- run JSON 提供题目（`input`）、工作区（`workspace.cwd`）和可选的 `timeout_seconds`（无显式
+  `--budget-seconds` 时作为控制器/模型预算和 accepted 发布时钟，但不是 partial 发布的 hard 上限；
+  有显式 CLI 模型预算且无宿主时 JSON 不改变该预算；显式宿主上限生效时，更早的 JSON timeout 仍是
+  accepted 与 partial 共同的 hard 上限）；`--lh` 之后的参数配置控制器，如 `--verify`、`--control-profile`。
   不能再给 prompt、`--task`、`--cwd`；未知参数、`mode` 非 `agent.code.normal`、带
   `session_id`/`model`/`output_schema`/`host_tools` 时，输出 `failed` 的 `result` 记录并以 2 退出。
 - 控制器在工作区的私有副本里运行，`.pact` 账本和角色 worktree 不进入原仓库；结束后只把导出的
@@ -65,7 +67,65 @@ jiuwenswarm-process --run-json /tmp/jiuwenswarm_run.json --lh [控制器参数..
   `result`，其 `usage` 为全部原生 worker 调用的 `usage.json` 之和。
 - 退出码：0 已应用候选；4 无可导出候选；3 控制器内部失败；1 未发布 selection；5 补丁应用失败。
 
-`lh.finished` 还可能带有三个可选诊断，均使用封闭取值，字段不适用时整键省略。顶层的
+### 宿主截止时间与 run JSON 预算
+
+run JSON 的 `timeout_seconds` 是控制器/模型时限：无显式 `--budget-seconds` 时它决定模型预算，并作为
+accepted 发布的截止时钟；单独使用时它不是 hard 上限，因此控制器晚返回后，已封存的 partial 仍可实际写回。
+run-json 专用参数 `--host-timeout-seconds` 与可选的绝对 `JIUWENSWARM_HOST_DEADLINE_UNIX` 才是 hard 上限。
+它们都从一次性入口起算；存在宿主时，更早的 JSON timeout 会与宿主上限取最早值，并作为 accepted 与 partial
+共同的 hard 上限。硬截止时间取生效上限的最早值，不随 `--budget-started-at-unix` 移动，arena/资源准备耗时
+也计入其中。
+
+没有绝对计时器的宿主应把相对预算作为额外 CLI 字符串传入；例如宿主允许的墙钟预算为 10200 秒时：
+
+```bash
+jiuwenswarm-process --run-json /tmp/jiuwenswarm_run.json --lh --host-timeout-seconds 10200
+```
+
+掌握真实墙钟的宿主也可以提供绝对 Unix 时间戳：
+
+```bash
+JIUWENSWARM_HOST_DEADLINE_UNIX=1767225600 \
+  jiuwenswarm-process --run-json /tmp/jiuwenswarm_run.json --lh
+```
+
+控制器/模型预算单独计算：显式 `--budget-seconds` 优先；否则在 run JSON `timeout_seconds` 是唯一提供的
+时长时使用它（包括长于 benchmark 隐式默认值的情况）；否则使用既有工作流默认值。无宿主时 JSON timeout
+只约束控制器和 accepted 发布时钟，不是独立 hard bound；显式 CLI 模型预算仍优先于 JSON timeout。有宿主时
+真实上限仍相互约束：CLI/模型预算可以比硬上限更严格，但永远不能延长硬上限，JSON/宿主硬上限也不会因更长
+的 CLI 预算而放宽。存在显式宿主上限时，控制器会在硬截止前保留一段有界
+`finish_grace_seconds(hard_duration)` 供导出；若显式模型预算本来就在该保留点之前安全结束，则不再缩短。
+没有显式宿主上限时，unhosted 的 JSON-only/默认预算保持原有精确值；该参数只在 run JSON 入口接受，直接的
+`--lh` 不接受。
+
+`--deadline-only-turns` 下，显式 `--turn-timeout` 必须等于原始未裁切的任务时长（显式
+`--budget-seconds`，否则 JSON-only 的 `timeout_seconds`）。仅当该值匹配且宿主收紧有效预算时，入口才把
+turn timeout 同步为收紧后的模型预算；不匹配会在创建 arena 前返回 `INVALID_ARGUMENTS`，未显式给出
+turn timeout 时仍按原规则推导。
+
+非法、非有限、无法表示为 UTC 时间或已过期的时间值会在准备 arena 前返回 `INVALID_ARGUMENTS` structured
+result。显式存在但为空的 `JIUWENSWARM_HOST_DEADLINE_UNIX` 按非法处理（fail closed），而不是当作未设置；
+非法或超出标准 Unix epoch 可表示范围的值也不会回退到其它预算来源。毫秒级 epoch 会因超出可表示范围而被
+拒绝。arena/资源准备完成后、控制器启动前还会再次检查是否过期。
+
+只有存在显式宿主上限时才增加时钟字段。此时 `lh.enabled` 与 `lh.finished` 会报告具体的有效控制器
+`budget_seconds`、`budget_source`、模型截止 `deadline_unix`、最早的 `hard_deadline_unix` 及其来源、
+显式 `host_deadline_unix` 和 `publish_reserve_seconds`。当控制器截止取
+`min(model, hard - reserve)` 中的宿主保留点时，发布获得完整的端到端硬窗口（accepted 与 partial 一致）；
+只有显式模型截止早于该保留点时，才沿用更早的模型窗口，accepted 时钟绝不会被延长。没有宿主上限时机器
+输出保持原形状；此时显式 CLI 预算优先，run JSON `timeout_seconds` 仅在无显式 CLI 预算时作为控制器预算和
+accepted 发布时钟，partial 发布不受该 JSON 时钟的 hard 约束，控制器晚返回后仍可写回。
+
+截止检查是协作式的：发布在每次 Git/文件操作前后采样时钟，不会抢占已经阻塞在内核中的文件操作。该操作
+返回后若已超过适用截止时间，结果会被拒绝，不能据此完成发布或验收；已经开始的 apply 也可能只留下部分
+写入。只有在核对成功后才记录发布证据，失败、超时或取消时仍整键省略 `publication`。
+
+发布函数完成对调用方工作树的真实核对后，`lh.finished` 可能增加 `publication` 诊断块：`selected_tree`
+是已核对的选中树，`has_task_changes` 表示该树是否不同于 S0。该块只在核对成功时出现，绝不从
+`applied_files` 推断任务是否有改动——幂等候选可能已经存在，因而返回空的 changed 路径但仍有任务改动。
+partial 候选的 `verified_workspace_tree` 仍为 `null`，也不会被标记为已验收；核对失败、超时或取消时整键省略。
+
+`lh.finished` 还可能带有三个其它可选诊断，均使用封闭取值，字段不适用时整键省略。顶层的
 `runtime_error_category` 仅在 `internal_failure` 为 true 且最先捕获的异常仍决定最终 `runtime_error`
 时出现，其六个固定标签为 `pact_state`、`pact_contract`、`timeout`、`os_error`、`subprocess` 和
 `unknown`。`public_review.cause` 给出所选复审失败的原因。`public_review.supplement_decision` 记录
@@ -148,3 +208,16 @@ jiuwenswarm-process --lh --help
 ```
 
 从旧的 `python -m jiuwenswarm.long_horizon` 迁移时，用 `jiuwenswarm-process --lh --workflow suite --task task.md --cwd /path/to/repo` 启动新 Work。运行原始任务流程时将 `suite` 改为 `benchmark`。[Core 版本、来源和源码校验值](SOURCE.json)
+
+## 未变更草稿重试（可选）
+
+`--retry-unchanged-draft` 默认关闭，仅对 `Code` 配置生效。开启后，若首次 P0 已完成并封存，
+其候选树与冻结的 S0 完全一致，没有已通过或已选中的公开检查，也尚未进入澄清、审查、验收或
+交付，则允许在澄清前再执行一次未变更草稿重试。该重试最多一次：第二次草稿无论是否修改树，
+都不会再次触发；已有澄清尝试（包括 partial/exhausted/failed 公开证据）也会阻止重试。
+
+重试不会购买新窗口。它复用首次 P0 准入时记录的原始绝对 purpose deadline，覆盖准备、封存和
+公开检查；不会采用 bounded 阶段在原配额耗尽后回退到的 Worker deadline。若该边界已过，或剩余
+时间不足 `min(60, max(1, turn_timeout_seconds))`，则跳过。原始 P0 回执、快照和原始进度保留在
+重试标记中；若第二次草稿已保存但尚未封存，恢复时先封存并终结该标记，不会重放外部调用。
+默认关闭时冻结输入不变，旧 Work 的配置字节保持不变。

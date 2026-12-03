@@ -100,6 +100,11 @@ def build_parser(prog: str = "jiuwenswarm --lh") -> argparse.ArgumentParser:
     parser.add_argument("--review-each-round", action="store_true")
     parser.add_argument("--window-seconds", type=float)
     parser.add_argument("--verify", help="Public check command run by PACT Core")
+    parser.add_argument(
+        "--retry-unchanged-draft",
+        action="store_true",
+        help="Allow one extra pre-clarification Code draft when a completed sealed P0 left the exact S0 tree; default off",
+    )
     parser.add_argument("--agent", default="Code", help="Native role profile")
     parser.add_argument("--model", default="bench")
     parser.add_argument("--worktree-root", type=Path)
@@ -145,6 +150,11 @@ def _complete_options(options: argparse.Namespace) -> argparse.Namespace:
     return options
 
 
+def default_budget_seconds(workflow: str) -> float:
+    """Return the established suite/benchmark budget default for ``workflow``."""
+    return 172800.0 if workflow == "suite" else 3600.0
+
+
 def arguments_from_namespace(options: argparse.Namespace) -> Any:
     from .controller import BenchmarkArguments
 
@@ -164,7 +174,11 @@ def arguments_from_namespace(options: argparse.Namespace) -> Any:
         workflow=options.workflow,
         control_profile=options.control_profile,
         snapshot_max_total_bytes=options.snapshot_max_total_bytes,
-        budget_seconds=options.budget_seconds if options.budget_seconds is not None else 172800.0 if suite else 3600.0,
+        budget_seconds=(
+            options.budget_seconds
+            if options.budget_seconds is not None
+            else default_budget_seconds(options.workflow)
+        ),
         budget_started_at_unix=options.budget_started_at_unix,
         finish_reserve_override_seconds=options.finish_reserve_seconds,
         cutoff_at_unix=options.cutoff_at_unix,
@@ -180,6 +194,7 @@ def arguments_from_namespace(options: argparse.Namespace) -> Any:
         allow_user_interaction=options.allow_user_interaction,
         clarification_max_rounds=options.clarification_max_rounds,
         clarification_budget_ratio=options.clarification_budget_ratio,
+        retry_unchanged_draft=options.retry_unchanged_draft,
         max_role_calls=options.max_role_calls,
         max_turns=options.max_turns,
         deadline_only_budget_seconds=options.budget_seconds if deadline_only else None,

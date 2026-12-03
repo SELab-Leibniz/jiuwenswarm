@@ -15,7 +15,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, NamedTuple, TypeVar
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -139,6 +139,21 @@ _COMBINED_FLOW_DIFFERENCE = (
 )
 
 
+class PublicSupplementGate(NamedTuple):
+    """Typed provenance for the one sibling-gated supplement branch.
+
+    It is machine metadata, never model prose, and is set only at the exact
+    branch that deferred this original criterion.
+    """
+
+    criterion_id: str
+    phase: str
+    stage: str
+    snapshot_id: str
+    manifest_hash: str
+    child_token: int
+
+
 class PublicEvidenceUnavailable(RuntimeError):
     """A well-formed synthesis reported no executable public check."""
 
@@ -146,6 +161,7 @@ class PublicEvidenceUnavailable(RuntimeError):
         super().__init__(message)
         self.stage = stage
         self.reason = reason
+        self.public_supplement_gate: PublicSupplementGate | None = None
 
 
 _OPTIONAL_SKIP_REASONS = frozenset({"capacity", "native_budget", "timeout"})
@@ -1444,6 +1460,22 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             remaining = _remaining_side_calls(admission)
             if not self._optional_supplement_allowed():
                 record_supplement_decision("sibling_criterion_pending")
+                if (
+                    isinstance(trigger_exc, PublicEvidenceUnavailable)
+                    and trigger == "unavailable"
+                    and len(candidates) == 1
+                    and not supplement_used
+                    and type(decision_criterion) is str
+                    and decision_phase in {"generation", "review"}
+                ):
+                    trigger_exc.public_supplement_gate = PublicSupplementGate(
+                        criterion_id=decision_criterion,
+                        phase=decision_phase,
+                        stage=stage,
+                        snapshot_id=self.snapshot.snapshot_id,
+                        manifest_hash=self.snapshot.manifest_hash,
+                        child_token=id(self),
+                    )
                 step = {"phase": "supplement", "attempt": attempt, "trigger": trigger,
                         "status": "skipped", "reason": "sibling_criterion_pending",
                         "candidates": len(candidates)}

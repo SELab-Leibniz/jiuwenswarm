@@ -53,7 +53,15 @@ from jiuwenswarm.pact_core.benchmark.driver import BenchDriver  # noqa: F401 - c
 from jiuwenswarm.pact_core.benchmark.types import BenchConfig, BenchResult
 from jiuwenswarm.pact_core.kernel import default_worktree_root
 from jiuwenswarm.pact_core.prompts import build_runtime_handoff_instructions
-from jiuwenswarm.pact_core.runtime import AcceptancePolicy, RuntimeContractError, RuntimeStateError, WorkRuntime, WorkSnapshot
+from jiuwenswarm.pact_core.runtime import (
+    AcceptancePolicy,
+    CandidateRef,
+    RuntimeContractError,
+    RuntimeStateError,
+    VerificationEvidence,
+    WorkRuntime,
+    WorkSnapshot,
+)
 from jiuwenswarm.pact_core.runtime.export import ExportReceipt, LatestCandidateExport, verify_export
 from jiuwenswarm.pact_core.runtime.text_plan import read_text_plan
 
@@ -352,6 +360,7 @@ class BenchmarkArguments:
     allow_user_interaction: bool = False
     clarification_max_rounds: int = 3
     clarification_budget_ratio: float = 0.20
+    retry_unchanged_draft: bool = False
     cutoff_at_unix: float | None = None
     external_prompt_verbatim: str | None = None
     external_regression_context: str = ""
@@ -441,6 +450,8 @@ class BenchmarkArguments:
             or not 0 < self.clarification_budget_ratio <= 1
         ):
             raise RuntimeContractError("clarification_budget_ratio must be greater than 0 and at most 1")
+        if not isinstance(self.retry_unchanged_draft, bool):
+            raise RuntimeContractError("retry_unchanged_draft must be boolean")
         for name in ("review_diagnosis_limit", "review_acceptance_limit"):
             value = getattr(self, name)
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
@@ -657,6 +668,8 @@ class LongHorizonBenchmark:
         # A worker-only repair round cannot create acceptance. If its last
         # candidate fails the public check, retain the last passing candidate.
         self._review_quota_passed_receipt: ExportReceipt | None = None
+        self._review_quota_passed_verification: VerificationEvidence | None = None
+        self._review_quota_passed_sha256: str | None = None
         # Time-and-progress governance evidence is metadata only, never a
         # substitute for Core acceptance.
         self._review_governance: dict[str, object] = {}
@@ -2734,6 +2747,10 @@ class LongHorizonBenchmark:
                 "clarification_max_rounds": args.clarification_max_rounds,
                 "clarification_budget_ratio": args.clarification_budget_ratio,
             },
+            # Default-off, so its absence is the historical frozen input. Only
+            # an explicit opt-in changes the binding, and every resume must
+            # repeat it rather than silently inherit a new retry policy.
+            **({"retry_unchanged_draft": True} if args.retry_unchanged_draft else {}),
             **(
                 {
                     "turn_budget_policy": "original_global_deadline_v1",
@@ -2924,6 +2941,18 @@ class LongHorizonBenchmark:
             state = self._check_candidate(runtime, state, "p0")
             if self._stop_for_public_check(state):
                 return state, turns
+        if self._phase(state) == "p0_saved":
+            state, retried = self._retry_unchanged_draft(runtime, output, turn_root, budget, window, state)
+            turns += int(retried)
+            if self._invocation.failure is not None or self._abort.is_set():
+                return state, turns
+            # A public check made after the extra draft keeps priority over
+            # clarification: a newly reported error must not be papered over by
+            # continuing with the second candidate.
+            if self._stop_for_public_check(state):
+                return state, turns
+            if self._phase(state) not in ("p0_saved", "clarification_started"):
+                return state, turns
         if self._phase(state) in ("p0_saved", "clarification_started"):
             if self._abort.is_set():
                 return state, turns
@@ -3096,6 +3125,15 @@ class LongHorizonBenchmark:
 
     def _reconcile_p0(self, runtime: WorkRuntime, budget: BenchBudget, state: WorkSnapshot) -> WorkSnapshot:
         """After Core recovery, only a never-attempted P0 may run; never replay one."""
+        retry = self._progress(state).get("unchanged_draft_retry")
+        if isinstance(retry, dict) and retry.get("status") == "admitted":
+            # The extra draft was admitted but its save never completed. Its
+            # external effects are unconfirmed, and retrying would spend a
+            # second unplanned role call. Only an explicit inspection can
+            # decide what to do; the normal reconcile path must not replay it.
+            raise RuntimeStateError(
+                "not_auto_resumable: unchanged-draft retry was admitted but its candidate was not saved"
+            )
         if "prior_failed_draft" in self._progress(state):
             # An in-flight recovery has no saved result. Even if its budget
             # admission is absent, the external side effects are unconfirmed.
@@ -3111,6 +3149,211 @@ class LongHorizonBenchmark:
             raise RuntimeStateError("not_auto_resumable: candidate changed without a recorded P0 save")
         return self._advance(runtime, state, "s0_frozen")
 
+    def _unchanged_draft_has_passing_verification(self, state: WorkSnapshot) -> bool:
+        """Return whether this exact candidate already has an applicable public pass."""
+        verification = state.verification
+        if verification is not None and verification.candidate == state.candidate and verification.status == "passed":
+            return True
+        gate = getattr(self, "_gate", None)
+        selected = getattr(gate, "selected", None) if gate is not None else None
+        return bool(selected is not None and selected[0] == state.candidate)
+
+    def _unchanged_draft_retry_evidence(
+        self, state: WorkSnapshot, budget: BenchBudget, output: Path
+    ) -> tuple[dict[str, object], float] | None:
+        """Return the sealed original P0 record when one extra draft is permitted.
+
+        The retry is narrower than the ordinary P0: the host explicitly opted
+        in, the original P0 completed and sealed the exact S0 tree, and no
+        accepted/passing evidence, clarification attempt, review or stop
+        condition already makes a fresh turn impossible. The extra attempt
+        shares the original P0 absolute purpose deadline; a stale bounded-phase
+        fallback must never buy a new window. A missing or malformed piece of
+        evidence fails closed.
+        """
+        if not self._args.retry_unchanged_draft or self._args.profile_name != "Code":
+            return None
+        if self._args.external_prompt_verbatim is not None or self._args.external_live_workdir is not None:
+            return None
+        if self._invocation.failure is not None or self._abort.is_set():
+            return None
+        if self._phase(state) != "p0_saved" or state.acceptance is not None or state.delivery is not None:
+            return None
+        progress = self._progress(state)
+        retry = progress.get("unchanged_draft_retry")
+        if retry is not None:
+            if not isinstance(retry, dict):
+                # A malformed advisory cannot prove the extra draft was never
+                # admitted, but it also must not create a fresh one.
+                return None
+            status = retry.get("status")
+            if status in ("saved", "finished", "refused"):
+                return None
+            if status == "admitted":
+                # An admission marker without a terminal record means a previous
+                # attempt may have reached the external worker. Never repeat it.
+                raise RuntimeStateError(
+                    "not_auto_resumable: unchanged-draft retry was admitted but its candidate was not saved"
+                )
+            return None
+        stages = self._stages(state)
+        if "clarification" in stages:
+            return None
+        # Any entered clarification phase is terminal for this opt-in, including
+        # partial, exhausted or failed public-evidence attempts. The label is
+        # not a reliable proxy for whether a clarification call was admitted.
+        if progress.get("clarification_attempts"):
+            return None
+        if _bench_progress(state).get("review_attempts"):
+            return None
+        if self._unchanged_draft_has_passing_verification(state):
+            return None
+        p0 = progress.get("p0")
+        if not isinstance(p0, dict) or p0.get("status") != "completed":
+            return None
+        if p0.get("executed") is not True or p0.get("stopped") is not None:
+            return None
+        p0_record, s0_record = stages.get("p0"), stages.get("s0")
+        if not isinstance(p0_record, dict) or not isinstance(s0_record, dict):
+            return None
+        if p0_record.get("stage") != "p0" or s0_record.get("stage") != "s0":
+            return None
+        tree = state.candidate.tree
+        if p0_record.get("candidate_tree") != tree or s0_record.get("candidate_tree") != tree:
+            return None
+        if p0_record.get("candidate_tree") != s0_record.get("candidate_tree"):
+            return None
+        if p0_record.get("candidate_checkpoint") != state.candidate.checkpoint:
+            return None
+        if not isinstance(p0_record.get("export"), str) or not p0_record["export"]:
+            return None
+        if not isinstance(p0_record.get("export_sha256"), str) or not p0_record["export_sha256"]:
+            return None
+        try:
+            # Re-read the sealed P0 and frozen S0 exports through the repository
+            # validator and artifact loader rather than trusting advisory paths.
+            from .suite import _validate_saved_p0
+
+            _validate_saved_p0(self, output, state)
+            self._artifacts.load_stage_snapshot(output, s0_record)
+        except (RuntimeStateError, RuntimeContractError, KeyError, OSError, ValueError):
+            return None
+        if self._args.cutoff_at_unix is not None and budget.clock() >= self._args.cutoff_at_unix:
+            return None
+        anchor = p0.get("purpose_deadline")
+        if isinstance(anchor, bool) or not isinstance(anchor, (int, float)) or not math.isfinite(float(anchor)):
+            # The native call ledger keeps only the per-call timeout, which is
+            # not the original phase cutoff. Without the recorded absolute
+            # anchor the retry would have to buy a new window; skip it.
+            return None
+        deadline = float(anchor)
+        if self._model_window_closed() or budget.stop_reason(deadline, purpose="implementation") is not None:
+            return None
+        from .suite import MIN_RECOVERY_TURN_SECONDS
+
+        minimum = min(MIN_RECOVERY_TURN_SECONDS, max(1.0, float(self._args.turn_timeout_seconds)))
+        if deadline - budget.clock() < minimum:
+            return None
+        return p0_record, deadline
+
+    def _finalize_unchanged_draft_retry(
+        self, runtime: WorkRuntime, output: Path, state: WorkSnapshot
+    ) -> WorkSnapshot:
+        """Close a saved retry that crashed before its terminal marker was written."""
+        marker = self._progress(state).get("unchanged_draft_retry")
+        if not isinstance(marker, dict) or marker.get("status") != "saved":
+            return state
+        try:
+            from .suite import _validate_saved_p0
+
+            _validate_saved_p0(self, output, state)
+        except (RuntimeStateError, RuntimeContractError, KeyError, OSError, ValueError) as exc:
+            raise RuntimeStateError(
+                f"not_auto_resumable: saved unchanged-draft retry could not be verified: {exc}"
+            ) from exc
+        p0_record = self._stages(state).get("p0")
+        if not isinstance(p0_record, dict):
+            raise RuntimeStateError("not_auto_resumable: saved unchanged-draft retry has no sealed P0")
+        tree = state.candidate.tree
+        return self._advance(
+            runtime,
+            state,
+            self._phase(state),
+            unchanged_draft_retry={
+                **marker,
+                "status": "finished",
+                "finished_at": self._budget.clock() if self._budget is not None else time.time(),
+                "ran": True,
+                "retry_p0": p0_record,
+                "retry_tree": tree,
+                "changed": tree != marker.get("candidate_tree"),
+            },
+        )
+
+    def _retry_unchanged_draft(
+        self,
+        runtime: WorkRuntime,
+        output: Path,
+        turn_root: Path,
+        budget: BenchBudget,
+        window: BudgetWindow,
+        state: WorkSnapshot,
+    ) -> tuple[WorkSnapshot, bool]:
+        """Spend at most one extra pre-clarification draft on the same Work."""
+        state = self._finalize_unchanged_draft_retry(runtime, output, state)
+        permitted = self._unchanged_draft_retry_evidence(state, budget, output)
+        if permitted is None:
+            return state, False
+        original, anchor = permitted
+        original_progress = self._progress(state).get("p0")
+        marker: dict[str, object] = {
+            "schema": "long-horizon/unchanged-draft-retry/v1",
+            "status": "admitted",
+            "admission_id": uuid.uuid4().hex,
+            "admitted_at": budget.clock(),
+            "continuation": "unchanged_draft_retry",
+            "candidate_tree": state.candidate.tree,
+            "original_p0_purpose_deadline": anchor,
+            "original_p0": original,
+            "original_p0_progress": (
+                copy.deepcopy(original_progress) if isinstance(original_progress, dict) else None
+            ),
+            "original_p0_receipt": original.get("export"),
+            "original_p0_receipt_sha256": original.get("export_sha256"),
+        }
+        # Persist the admission and the original receipt before the external
+        # call. A crash after this point resumes fail-closed.
+        state = self._advance(runtime, state, "p0_saved", unchanged_draft_retry=marker)
+        state, ran = self._run_p0(
+            runtime,
+            output,
+            turn_root,
+            budget,
+            window,
+            state,
+            unchanged_draft_retry=True,
+            admission_deadline=anchor,
+        )
+        current = self._progress(state).get("unchanged_draft_retry")
+        if isinstance(current, dict):
+            retry_p0 = self._stages(state).get("p0") if ran else None
+            state = self._advance(
+                runtime,
+                state,
+                self._phase(state),
+                unchanged_draft_retry={
+                    **current,
+                    "status": "finished" if ran else "refused",
+                    "finished_at": budget.clock(),
+                    "ran": bool(ran),
+                    "retry_p0": retry_p0 if isinstance(retry_p0, dict) else None,
+                    "retry_tree": state.candidate.tree,
+                    "changed": state.candidate.tree != marker["candidate_tree"],
+                    **({} if ran else {"refused_reason": self._invocation.stop_reason}),
+                },
+            )
+        return state, ran
+
     def _run_p0(
         self,
         runtime: WorkRuntime,
@@ -3121,18 +3364,26 @@ class LongHorizonBenchmark:
         state: WorkSnapshot,
         *,
         recover: bool = False,
+        unchanged_draft_retry: bool = False,
+        admission_deadline: float | None = None,
     ) -> tuple[WorkSnapshot, bool]:
-        deadline = budget.purpose_deadline(window, "implementation")
-        if self._phase_policy is not None:
-            deadline = min(deadline, self._phase_policy.deadline_for("p0"))
+        if admission_deadline is None:
+            deadline = budget.purpose_deadline(window, "implementation")
+            if self._phase_policy is not None:
+                deadline = min(deadline, self._phase_policy.deadline_for("p0"))
+        else:
+            # The extra draft shares the original P0 absolute purpose deadline.
+            # In particular, do not consult deadline_for("p0") here: its
+            # stale-window fallback may have moved to the Worker deadline.
+            deadline = float(admission_deadline)
         stop = budget.stop_reason(deadline, purpose="implementation")
         if stop is not None or self._model_window_closed():
             self._invocation.stop_reason = stop or "window_budget_exhausted"
             return state, False
         prompt = (
             self._args.external_prompt_verbatim
-            if self._args.external_prompt_verbatim is not None
-            else _p0_prompt(state)
+            if not unchanged_draft_retry and self._args.external_prompt_verbatim is not None
+            else _p0_prompt(state, unchanged_draft_retry=unchanged_draft_retry)
         )
         prior = {"prior_failed_draft": self._stages(state)["p0"]} if recover else {}
         # Persist before admission. A crash after admission still takes the
@@ -3154,10 +3405,54 @@ class LongHorizonBenchmark:
             if self._adapters[0].budget_failure == "TurnBudgetExhausted":
                 self._raise_native_turn_refusal(window, budget)
             executed = wrapped.stopped is None
+            if unchanged_draft_retry and not executed:
+                lh = self._progress(state)
+                retry = lh.get("unchanged_draft_retry")
+                if not isinstance(retry, dict) or retry.get("status") != "admitted":
+                    raise RuntimeStateError(
+                        "not_auto_resumable: refused unchanged-draft retry has no admitted marker"
+                    )
+                # The extra draft was refused before a native invocation was
+                # admitted. Close the staged handle to release its process locks
+                # and reset the unstarted Core operation; never save this handle
+                # as a new candidate over the original sealed P0.
+                handle.close()
+                try:
+                    state = runtime.reset_operation(
+                        state.work_id,
+                        expected_revision=state.revision,
+                        reason=f"unchanged-draft retry refused before native invocation: {wrapped.stopped}",
+                        executor_stopped=True,
+                    )
+                except (RuntimeContractError, RuntimeStateError) as exc:
+                    raise RuntimeStateError(
+                        f"not_auto_resumable: refused unchanged-draft retry could not be closed: {exc}"
+                    ) from exc
+                state = self._advance(
+                    runtime,
+                    state,
+                    "p0_saved",
+                    unchanged_draft_retry={
+                        **retry,
+                        "status": "refused",
+                        "refused_at": budget.clock(),
+                        "ran": False,
+                        "retry_p0": None,
+                        "retry_tree": state.candidate.tree,
+                        "changed": False,
+                        "refused_reason": wrapped.stopped,
+                    },
+                )
+                self._invocation.state = state
+                self._invocation.stop_reason = wrapped.stopped or "p0_not_started"
+                return state, False
             progress = _bench_progress(state)
             if executed:
                 progress.update(
-                    worker_turns=(int(progress.get("worker_turns", 0)) if recover else 0) + len(wrapped.results),
+                    worker_turns=(
+                        int(progress.get("worker_turns", 0)) if recover or unchanged_draft_retry else 0
+                    )
+                    + len(wrapped.results),
                     ready=result.status == "completed"
                     and re.search(r"(?im)^\s*PACT_REVIEW_READY\s*$", result.final_text) is not None,
                     milestone_ready=result.status == "completed"
@@ -3165,15 +3460,23 @@ class LongHorizonBenchmark:
                     last_worker_status=result.status,
                 )
             p0 = {"status": result.status, "executed": executed, "stopped": wrapped.stopped}
+            if self._args.retry_unchanged_draft and not unchanged_draft_retry:
+                # Native call records keep only timeout_seconds, not the full
+                # purpose deadline. Persist the absolute cutoff with the P0
+                # completion so a later opt-in retry cannot mistake a per-call
+                # timeout for the original phase boundary.
+                p0["purpose_deadline"] = deadline
             if self._args.external_live_workdir is not None:
                 p0["native_status"] = getattr(self._adapters[0], "last_native_status", None)
             lh = self._progress(state)
             summary = result.final_text or result.stderr_tail or f"Worker {result.status}; partial files retained."
             # A refused P0 made no model call; its saved tree equals S0 and a
             # later explicit resume may still run the first implementation.
-            if recover and executed:
-                # Recovery saves a new candidate. A crash before _seal_p0
-                # must not leave the active stage pointing at its predecessor.
+            if (recover or unchanged_draft_retry) and executed:
+                # Recovery or the extra draft saves a new candidate. A crash
+                # before _seal_p0 must not leave the active stage pointing at
+                # its predecessor; the original record is retained in the
+                # retry marker for audit.
                 lh["stages"] = {k: v for k, v in self._stages(state).items() if k != "p0"}
             if recover and not executed:
                 from jiuwenswarm.pact_core.kernel import read_work_candidate
@@ -3183,6 +3486,18 @@ class LongHorizonBenchmark:
                 summary = read_work_candidate(state.candidate.artifact).summary.read_text(encoding="utf-8")
             else:
                 lh.update(phase="p0_saved" if executed else "s0_frozen", p0=p0)
+            if unchanged_draft_retry and executed:
+                retry = lh.get("unchanged_draft_retry")
+                if isinstance(retry, dict) and retry.get("status") == "admitted":
+                    # Record the save in the same durable mutation as the
+                    # candidate. A crash before sealing then resumes from a
+                    # saved marker instead of replaying the external call.
+                    lh["unchanged_draft_retry"] = {
+                        **retry,
+                        "status": "saved",
+                        "saved_at": budget.clock(),
+                        "ran": True,
+                    }
             state = runtime.save_candidate(
                 handle,
                 summary=summary,
@@ -3197,7 +3512,10 @@ class LongHorizonBenchmark:
         self._invocation.p0_ran = True
         self._note_role_failures()
         state = self._seal_p0(runtime, output, turn_root, state)
-        state = self._check_candidate(runtime, state, "p0")
+        if unchanged_draft_retry:
+            state = self._check_candidate(runtime, state, "p0", deadline=deadline)
+        else:
+            state = self._check_candidate(runtime, state, "p0")
         if wrapped.stopped is not None or result.status != "completed":
             self._invocation.stop_reason = wrapped.stopped or f"worker_{result.status}"
         return state, True
@@ -4361,6 +4679,8 @@ class LongHorizonBenchmark:
             return state
         receipt = self._review_quota_passed_receipt
         if receipt is not None and receipt.candidate == passed_state.candidate:
+            if self._review_quota_passed_verification is None:
+                self._remember_review_quota_passed_verification(verification)
             return state
         verify_recovered_views()
         try:
@@ -4369,16 +4689,28 @@ class LongHorizonBenchmark:
                 output / "exports" / f"review-quota-repair-{uuid.uuid4().hex}",
             )
             self._review_quota_passed_receipt = receipt
+            digest = self._remember_review_quota_passed_verification(verification)
             evidence["delivery_candidate"] = {
                 "export": str(receipt.artifact),
                 "candidate_tree": receipt.candidate.tree,
                 "candidate_checkpoint": receipt.candidate.checkpoint,
+                "verification": str(verification.artifact),
+                "verification_sha256": digest,
             }
         except NonDegradableIntegrityError:
             raise
         except Exception as exc:
             evidence["delivery_candidate_error"] = f"{type(exc).__name__}: {exc}"[:2000]
         return state
+
+    def _remember_review_quota_passed_verification(self, verification: VerificationEvidence) -> str | None:
+        """Keep the real public-pass proof tied to the retained legacy receipt."""
+        self._review_quota_passed_verification = verification
+        digest: str | None = None
+        with contextlib.suppress(OSError):
+            digest = sha256_file(verification.artifact)
+        self._review_quota_passed_sha256 = digest
+        return digest
 
     def _try_final_acceptance(
         self,
@@ -5349,6 +5681,87 @@ class LongHorizonBenchmark:
             logger.exception("failed to publish benchmark selection")
             return None
 
+    def _verification_source(
+        self,
+        source: VerificationEvidence | dict[str, object] | None,
+        target: CandidateRef,
+        recorded_sha256: str | None,
+        rejected: set[Path],
+    ) -> tuple[dict[str, object], str | None] | None:
+        """Return JSON evidence and its digest only for the exact exported candidate."""
+        if isinstance(source, VerificationEvidence):
+            if source.candidate != target:
+                return None
+            artifact = source.artifact
+            payload = cast(dict[str, object], self._json_value(source))
+        elif isinstance(source, dict):
+            # The early-audit field is already persisted in canonical JSON form.
+            if source.get("candidate") != self._json_value(target):
+                return None
+            raw_artifact = source.get("artifact")
+            if not isinstance(raw_artifact, str) or not raw_artifact:
+                return None
+            artifact = Path(raw_artifact)
+            payload = cast(dict[str, object], self._json_value(source))
+        else:
+            return None
+        if artifact in rejected:
+            return None
+        try:
+            digest = sha256_file(artifact)
+        except OSError:
+            return None
+        if recorded_sha256 is not None and digest != recorded_sha256:
+            # The sealed artifact changed. Never let a later unhashed source
+            # re-qualify the same bytes after this recorded digest mismatch.
+            rejected.add(artifact)
+            return None
+        return payload, digest
+
+    def _public_verification_evidence(
+        self,
+        state: WorkSnapshot | None,
+        export: LatestCandidateExport | None,
+    ) -> tuple[dict[str, object] | None, str | None]:
+        """Select public proof that describes only the full exported candidate.
+
+        Historical pass receipts stay authoritative after a later candidate
+        regresses, but their verification artifact and digest are returned
+        together. Missing, mismatched or unrelated evidence yields no proof
+        instead of borrowing a digest from a different candidate.
+        """
+        receipt = export.receipt if export is not None else None
+        if receipt is None:
+            return None, None
+        target = receipt.candidate
+        # Recorded digests are authoritative. Check them before weaker sources
+        # so an unhashed fallback cannot re-hash a modified artifact.
+        sources: list[tuple[VerificationEvidence | dict[str, object] | None, str | None]] = []
+        if self._gate is not None:
+            # The selected candidate may be a newer gate attempt, so retain a
+            # fully bound pass from the qualified history when one still matches.
+            for candidate, verification, _stage, digest in reversed(self._gate.entries):
+                if (
+                    candidate == target
+                    and verification.candidate == target
+                    and verification.status == "passed"
+                ):
+                    sources.append((verification, digest))
+        retained = self._review_quota_passed_receipt
+        if retained is not None and retained.candidate == target:
+            sources.append((self._review_quota_passed_verification, self._review_quota_passed_sha256))
+        fallback = self._early_audit_fallback_receipt
+        if fallback is not None and not self._early_audit_replaced and receipt.artifact == fallback.artifact:
+            sources.append((self._early_audit_verification, None))
+        if state is not None and state.verification is not None:
+            sources.append((state.verification, None))
+        rejected: set[Path] = set()
+        for source, recorded in sources:
+            resolved = self._verification_source(source, target, recorded, rejected)
+            if resolved is not None:
+                return resolved
+        return None, None
+
     def _record(
         self,
         runtime: WorkRuntime,
@@ -5378,25 +5791,7 @@ class LongHorizonBenchmark:
             if export.receipt and export.receipt.accepted and state.acceptance
             else None
         )
-        verification_payload = (
-            self._early_audit_verification
-            if fallback_selected
-            else asdict(self._gate.selected[1])
-            if self._gate and self._gate.selected
-            else asdict(state.verification)
-            if self._gate is None and state.verification
-            else None
-        )
-        verification_sha256: str | None = None
-        if isinstance(verification_payload, dict):
-            verification_artifact = verification_payload.get("artifact")
-            if isinstance(verification_artifact, str) and verification_artifact:
-                try:
-                    verification_sha256 = sha256_file(Path(verification_artifact))
-                except OSError:
-                    verification_sha256 = None
-        if verification_sha256 is None and self._gate is not None and self._gate.selected is not None:
-            verification_sha256 = self._gate.selected[3]
+        verification_payload, verification_sha256 = self._public_verification_evidence(state, export)
         delivery_payload = (
             asdict(state.delivery)
             if (
@@ -5618,13 +6013,9 @@ class LongHorizonBenchmark:
         )
         if record is None:
             base["stop_reason"] = invocation.stop_reason
-        if not base.get("public_verification_sha256"):
-            if self._gate is not None and self._gate.selected is not None:
-                # The check summary is part of the binding, not a decorative status.
-                base["public_verification_sha256"] = self._gate.selected[3]
-            elif state is not None and state.verification is not None:
-                with contextlib.suppress(OSError):
-                    base["public_verification_sha256"] = sha256_file(Path(state.verification.artifact))
+            verification_payload, verification_sha256 = self._public_verification_evidence(state, export)
+            base["public_verification"] = verification_payload
+            base["public_verification_sha256"] = verification_sha256
         return base
 
     def _review_isolation(self) -> str:
@@ -5977,10 +6368,19 @@ def _acceptance_input(state: WorkSnapshot) -> dict[str, object]:
     }
 
 
-def _p0_prompt(state: WorkSnapshot) -> str:
+def _p0_prompt(state: WorkSnapshot, *, unchanged_draft_retry: bool = False) -> str:
+    lead = (
+        "Re-check the fixed benchmark task against the existing checkout before editing. This is one "
+        "additional implementation draft after the previous completed turn left the tree exactly equal "
+        "to the frozen baseline. Inspect the current files first: if the repository already satisfies "
+        "the original requirement, make no change and explain the evidence; an already-correct tree is "
+        "legitimate. Otherwise implement only the requested behavior and leave working code alone. "
+        if unchanged_draft_retry
+        else "Implement the fixed benchmark task in this isolated checkout. This is the first implementation. "
+    )
     return (
-        "Implement the fixed benchmark task in this isolated checkout. This is the first implementation. "
-        "The original requirement below is authoritative. No interactive user is available; document "
+        lead
+        + "The original requirement below is authoritative. No interactive user is available; document "
         "uncertainty without inventing an answer or weakening the task. Keep all changes in this checkout. "
         "When the full task is ready for independent acceptance, optionally put PACT_REVIEW_READY on its own "
         "line. For an intermediate functional milestone, optionally put PACT_MILESTONE_READY on its own line. "

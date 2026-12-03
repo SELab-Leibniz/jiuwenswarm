@@ -155,7 +155,7 @@
       "source_sha256": "44677172410af83a0abf12805fd5792d931d18273bbabe2421648481a74211a6"
     },
     "jiuwenswarm/lh/cli.py": {
-      "sha256": "9dd6e7a0319ea487f337ea3eec1fd65267da661c58ee3938b2c6c63b16b986c0",
+      "sha256": "65b8070d5a06258fdcda39748dac0440fa4857038c44157927b67caa3d36dfd8",
       "source": "src/long_horizon/cli.py",
       "source_sha256": "0b14fa97f39c9537f6a0194be3c6e553f0812fbb98c5b011a1e85e9239d9300d"
     },
@@ -170,7 +170,7 @@
       "source_sha256": "a2ada25efb4c34b53ce977cf30500ae8671e5bd2d6a07e20ea10a2bc94a74484"
     },
     "jiuwenswarm/lh/controller.py": {
-      "sha256": "9d7859187c9c4ea95afd130742c4e5b4337ed6a2f10c731fae9df1bbbe757074",
+      "sha256": "79a242c5a4d85a359e32f18d4c1ed2ae4b11480b291854a95d76306cceb77c97",
       "source": "src/long_horizon/controller.py",
       "source_sha256": "a2a623bbcc31fb6a9b36bf245bc7bee34d4ea6a2033c15a96786ef62082a3471"
     },
@@ -190,7 +190,7 @@
       "source_sha256": "af1863a662a8254bb5165dd7178a23b6151386563fca17b3f555b706c509d6d9"
     },
     "jiuwenswarm/lh/generalization_check.py": {
-      "sha256": "c36812f16f00bbdc6114e21433d94fc9e694b7cd6209a407ca85364d925da1cd",
+      "sha256": "c0a6448a117e7592eb7e5331a0b377ab93cfe74494f81370f32857084d44b77f",
       "source": "src/long_horizon/generalization_check.py",
       "source_sha256": "c36812f16f00bbdc6114e21433d94fc9e694b7cd6209a407ca85364d925da1cd"
     },
@@ -280,7 +280,7 @@
       "source_sha256": "6f535a746d461ff3a1a2bd62cbed6e4d91a0400e750b76501bb860229c77a459"
     },
     "jiuwenswarm/lh/plugins/native_checkpoint.py": {
-      "sha256": "92a2cdf52ea7da82a1deef5508e47b6152d4e4aaecfebe57d0aa39145fc59b94",
+      "sha256": "d3659df81b6b7590e91f99a09be0d27f125decf40b5d9ae1a02232b300302bc6",
       "source": "src/long_horizon/plugins/native_checkpoint.py",
       "source_sha256": "1c30c1f79616950e27a4e10ded46bb7a84887e869ffae65955931311322771b1"
     },
@@ -325,7 +325,7 @@
       "source_sha256": "175c9b7e3943fe08c8d447b3911efa67d77bee95575d13bcab6ffbc4bcd77fab"
     },
     "jiuwenswarm/lh/publication.py": {
-      "sha256": "0f94467defd3902fd6fdaa448aee25431ffc7d76b54d92745f71c3c23ec1d215",
+      "sha256": "df189cea050440ab71d4814587af7e68f172480f173806cedf1dabb8b7f72dea",
       "source": "src/long_horizon/external_suite.py",
       "source_sha256": "de3f678288e4d3672fdef87b3518696fb6298a66453a94f578772d5750f7a9d3"
     },
@@ -373,7 +373,7 @@
       "sha256": "67351d15dfb32d029b453692770ca1e764d6c4bd1faf241cbbf36135280968a5"
     },
     "jiuwenswarm/lh/run_json.py": {
-      "sha256": "23bc7189d433b3fff78826bf20143e29c47eed62d2b3ac1f394b980a434158eb"
+      "sha256": "b6374316d07b64a19185af1d6cdc096dd2767a82737386041e9daca843419235"
     },
     "jiuwenswarm/lh/runtime_error_diagnostics.py": {
       "sha256": "e89811e4d3cc46356d775f6fc550e794779d8f833a1890a597c6b31c58943d79"
@@ -470,7 +470,7 @@
       "source_sha256": "5ed82bc991289844cfeb32a966582a5098dac289fc369bdc6ee749c919145af9"
     },
     "jiuwenswarm/long_horizon/clarification/model.py": {
-      "sha256": "bdc478582c370acff69ceb36c8d892d778510da81c048b0383c9b4fbcda0d96a",
+      "sha256": "d3a4058ca13215bebadd2141cbd90d2dccd081c3b6387a354e249d076db9e207",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/model.py",
       "source_sha256": "142d86aad72cd7e3438e2d36174c3fda5c412592691afb4f15f4c134cb61c897"
     },

@@ -17,6 +17,9 @@ from jiuwenswarm.pact_core._runtime_serialization import decode
 from jiuwenswarm.pact_core.runtime.export import ExportReceipt, verify_export
 from jiuwenswarm.pact_core.runtime.types import AcceptanceReceipt, CandidateRef
 
+_MAX_REPORTED_PATHS = 20
+_READ_TIMEOUT = 30.0
+
 
 def git_env() -> dict[str, str]:
     return {
@@ -131,6 +134,77 @@ def _matches(live: Path, core: Path, tree: str, remaining: Callable[[], float | 
     return True
 
 
+def _path_summary(changed: list[bytes]) -> tuple[str, int]:
+    """Describe affected paths within a bounded length while keeping the total."""
+    total = len(changed)
+    shown = [os.fsdecode(name) for name in changed[:_MAX_REPORTED_PATHS]]
+    suffix = f"{total} total" if total <= len(shown) else f"{total} total, showing {len(shown)}"
+    return f"{suffix}: {', '.join(shown) or '(none)'}", total
+
+
+class PublicationWriteError(RuntimeError):
+    """The caller worktree may have changed and could not be verified.
+
+    ``stage == "apply"`` means the write may only be partial.
+    ``stage == "verify"`` means git apply returned but final verification failed.
+    The caller's Git index and HEAD are never modified by publication.
+    """
+
+    def __init__(self, stage: str, changed: list[bytes], cause: BaseException) -> None:
+        paths, total = _path_summary(changed)
+        if stage == "apply":
+            summary = "git apply did not complete; the working tree may be partially updated"
+        else:
+            summary = "git apply completed but the published tree could not be verified"
+        super().__init__(
+            f"{summary} (the caller's Git index and HEAD were not modified). "
+            f"Affected paths ({paths}). Cause: {type(cause).__name__}: {cause}"
+        )
+        self.stage = stage
+        self.changed_paths = tuple(os.fsdecode(name) for name in changed[:_MAX_REPORTED_PATHS])
+        self.changed_total = total
+        self.write_completed = stage == "verify"
+
+
+def _remaining(
+    limit: float | None,
+    cancelled: Event | None,
+    message: str,
+    *,
+    cap: float | None = _READ_TIMEOUT,
+) -> float | None:
+    """Return the next timeout, preferring cancellation over deadline expiry."""
+    if cancelled is not None and cancelled.is_set():
+        raise asyncio.CancelledError()
+    if limit is None:
+        return None
+    left = limit - time.time()
+    if left <= 0:
+        raise TimeoutError(message)
+    return left if cap is None else min(left, cap)
+
+
+def _cancelled_note(changed: list[bytes], *, completed: bool) -> str:
+    paths, _ = _path_summary(changed)
+    if completed:
+        state = (
+            "publication was cancelled after git apply completed but the published tree "
+            "could not be verified"
+        )
+    else:
+        state = (
+            "publication was cancelled after git apply began but before it completed; "
+            "the working tree may be partially updated"
+        )
+    return f"{state} (the caller's Git index and HEAD were not modified). Affected paths ({paths})."
+
+
+def _record_publication(evidence: dict[str, object] | None, tree: str, baseline: str) -> None:
+    """Publish evidence only after the caller tree matched the selected tree."""
+    if evidence is not None:
+        evidence.update({"selected_tree": tree, "has_task_changes": tree != baseline})
+
+
 def apply_candidate(
     selection: Path,
     live: Path,
@@ -140,18 +214,16 @@ def apply_candidate(
     work_id: str,
     deadline: float | None,
     cancelled: Event | None = None,
+    hard_deadline: float | None = None,
+    publication_evidence: dict[str, object] | None = None,
 ) -> tuple[list[str], str | None]:
-    """Return changed paths and, for accepted work, the verified caller tree."""
+    """Return changed paths and, for accepted work, the verified caller tree.
 
-    def remaining() -> float | None:
-        if cancelled is not None and cancelled.is_set():
-            raise asyncio.CancelledError()
-        if deadline is None:
-            return None
-        left = deadline - time.time()
-        if left <= 0:
-            raise TimeoutError("accepted candidate publication exceeded its deadline")
-        return min(left, 30.0)
+    ``deadline`` is the model budget for accepted work and is intentionally
+    ignored for partial exports. ``hard_deadline`` always applies. When both
+    apply, the earlier one wins. Cancellation always wins over a deadline.
+    ``publication_evidence`` is filled only after the caller tree is verified.
+    """
 
     core = core.resolve(strict=True)
     report = json.loads(selection.read_bytes())
@@ -169,9 +241,18 @@ def apply_candidate(
         or report.get("internal_accepted") is not receipt.accepted
     ):
         raise ValueError("selection does not bind this Work, baseline and exported candidate")
-    if not receipt.accepted:
-        # Partial candidates can still be published after the model budget expires.
-        deadline = None
+
+    model_deadline = deadline if receipt.accepted else None
+    if hard_deadline is not None and (model_deadline is None or hard_deadline <= model_deadline):
+        limit = hard_deadline
+        limit_message = "candidate publication exceeded its hard deadline"
+    else:
+        limit = model_deadline
+        limit_message = "accepted candidate publication exceeded its deadline"
+
+    def remaining(cap: float | None = _READ_TIMEOUT) -> float | None:
+        return _remaining(limit, cancelled, limit_message, cap=cap)
+
     remaining()
     payload = verify_export(receipt)
     if payload.get("candidate_artifact") != str(candidate.artifact):
@@ -205,18 +286,68 @@ def apply_candidate(
     )
     if tree != candidate.tree:
         raise ValueError("exported checkpoint tree differs from the selected tree")
-    if receipt.accepted:
-        if _matches(live, core, tree, remaining):
-            return [], tree
-        if not _matches(live, core, baseline, remaining):
-            raise ValueError("caller workspace differs from both S0 and the accepted candidate")
+
+    target_kind = "accepted candidate" if receipt.accepted else "selected candidate"
+    if baseline == tree:
+        # No-op exports need a single full check; there is no second tree state.
+        if not _matches(live, core, tree, remaining):
+            raise ValueError(f"caller workspace differs from both S0 and the {target_kind}")
+        _record_publication(publication_evidence, tree, baseline)
+        return [], tree if receipt.accepted else None
+    if not _matches(live, core, baseline, remaining):
+        if not _matches(live, core, tree, remaining):
+            raise ValueError(f"caller workspace differs from both S0 and the {target_kind}")
+        _record_publication(publication_evidence, tree, baseline)
+        return [], tree if receipt.accepted else None
 
     patch = receipt.patch.read_bytes()
     if hashlib.sha256(patch).hexdigest() != receipt.artifact_hashes["candidate.patch"]:
         raise ValueError("candidate patch changed after export verification")
+    if not patch:
+        raise ValueError("candidate patch is empty but exported trees differ")
     names = _git(core, core, "diff", "--name-only", "--no-renames", "-z", baseline, tree, remaining=remaining)
-    if patch:
-        _git(core, live, "apply", "--binary", "--whitespace=nowarn", "-", data=patch, remaining=remaining)
-    if receipt.accepted and not _matches(live, core, tree, remaining):
-        raise ValueError("published workspace differs from the accepted candidate")
-    return [os.fsdecode(name) for name in names.split(b"\0")[:-1]], tree if receipt.accepted else None
+    changed = names.split(b"\0")[:-1]
+
+    apply_started = False
+    apply_completed = False
+    try:
+        _git(
+            core,
+            live,
+            "apply",
+            "--check",
+            "--binary",
+            "--whitespace=nowarn",
+            "-",
+            data=patch,
+            remaining=remaining,
+        )
+        # Sample the real budget once, immediately before the only writing step.
+        write_timeout = remaining(cap=None)
+        apply_started = True
+        _git(
+            core,
+            live,
+            "apply",
+            "--binary",
+            "--whitespace=nowarn",
+            "-",
+            data=patch,
+            remaining=lambda: write_timeout,
+        )
+        apply_completed = True
+        remaining()
+        if not _matches(live, core, tree, remaining):
+            raise ValueError(f"published workspace differs from the {target_kind}")
+    except asyncio.CancelledError as exc:
+        if apply_started:
+            add_note = getattr(exc, "add_note", None)
+            if add_note is not None:
+                add_note(_cancelled_note(changed, completed=apply_completed))
+        raise
+    except Exception as exc:
+        if apply_started:
+            raise PublicationWriteError("verify" if apply_completed else "apply", changed, exc) from exc
+        raise
+    _record_publication(publication_evidence, tree, baseline)
+    return [os.fsdecode(name) for name in changed], tree if receipt.accepted else None
