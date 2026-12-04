@@ -54,6 +54,23 @@ class PublicRepairCap:
         self._attempts = attempts
         self.capped: list[str] = []
 
+    def with_deadline(self, deadline: float) -> "PublicRepairCap | None":
+        """Return a deadline-bound view sharing this cap's repair evidence.
+
+        The inner admission owns refusal and admitted-call accounting. If it
+        cannot supply a distinct deadline view, the caller keeps the legacy
+        path instead of applying a wider bound to the original admission.
+        """
+        widen = getattr(self._inner, "with_deadline", None)
+        if not callable(widen):
+            return None
+        view = widen(float(deadline))
+        if view is None or view is self._inner:
+            return None
+        bounded = PublicRepairCap(view, self._exhausted, attempts=self._attempts)
+        bounded.capped = self.capped
+        return bounded
+
     def admit(self, stage: str) -> Any:
         match = _PUBLIC_ATTEMPT.search(stage)
         if match is not None and int(match.group(1)) > self._attempts:
@@ -276,15 +293,22 @@ class NativeClarification(SideCalls):
             ),
             register_calls=self._register_planning_calls,
         )
-        key = (str(context.session_dir.absolute()), checkpoint.binding, wrapped.calls.deadline)
+        key = self._planning_call_key(context.session_dir, checkpoint.binding)
         if key in self._planning_call_managers:
             wrapped.calls = self._planning_call_managers[key]
         else:
             self._planning_call_managers[key] = wrapped.calls
         return wrapped
 
+    @staticmethod
+    def _planning_call_key(session_dir: Path, binding: str, lane: str | None = None) -> tuple:
+        key = (str(Path(session_dir).absolute()), binding)
+        return key if lane is None else (*key, lane)
+
     def _register_planning_calls(self, session_dir: Path, binding: str, manager: Any) -> None:
-        key = (str(Path(session_dir).absolute()), binding, manager.deadline)
+        review = manager is getattr(self, "public_calls", None)
+        lane = f"public-review:{manager.deadline}" if review else None
+        key = self._planning_call_key(session_dir, binding, lane)
         self._planning_call_managers.setdefault(key, manager)
 
     async def control_planning_call(self, command):
@@ -373,11 +397,13 @@ class NativeClarification(SideCalls):
             NonDegradableIntegrityError,
             self.artifacts.stopped,
         ]
-        native = getattr(  # Native package boundary: not every agent defines it.
-            importlib.import_module(self._types.__package__ + ".budget"), "SideCallIntegrityError", None
-        )
-        if isinstance(native, type):
-            errors.append(native)
+        package = getattr(getattr(self, "_types", None), "__package__", None)
+        if package:
+            native = getattr(  # Native package boundary: not every agent defines it.
+                importlib.import_module(package + ".budget"), "SideCallIntegrityError", None
+            )
+            if isinstance(native, type):
+                errors.append(native)
         return tuple(errors)
 
     def _review_progress(self, runner, prompt, criteria, base, *, entered: bool) -> PublicReviewProgress:
@@ -530,6 +556,23 @@ class NativeClarification(SideCalls):
         self.public_verification_degradation = degradation
         raise recoverable_public_review_error(self.artifacts.exhausted, progress)
 
+    async def _cancel_and_join(self, task: asyncio.Task) -> bool:
+        """Cancel a review task, join it, and report caller cancellation.
+
+        The child's own cancellation must not be mistaken for the caller's.
+        Waiting for the child's cleanup also must not swallow the caller's
+        cancellation request; the child is always joined before returning.
+        """
+        task.cancel()
+        current = asyncio.current_task()
+        caller_cancelled = bool(current is not None and current.cancelling())
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                caller_cancelled = True
+        return caller_cancelled
+
     async def _watch_public_review(
         self,
         runner: Any,
@@ -552,7 +595,7 @@ class NativeClarification(SideCalls):
             boundary = float(window.soft_deadline) - margin
             ceiling = float(window.ceiling)
             slice_seconds = max(0.0, float(window.slice_seconds))
-        except (TypeError, ValueError):
+        except (AttributeError, TypeError, ValueError):
             raise PlanningWindowElapsed("unknown") from None
 
         def probe() -> set[str]:
@@ -565,6 +608,7 @@ class NativeClarification(SideCalls):
         task = asyncio.create_task(
             runner.generate_public_verification(prompt, acceptance_criteria=criteria)
         )
+        outcome: BaseException | None = None
         try:
             while True:
                 if task.done():
@@ -575,8 +619,13 @@ class NativeClarification(SideCalls):
                     if task in done:
                         return task.result()
                 if self._side_context["abort"].is_set():
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+                    caller_cancelled = await self._cancel_and_join(task)
+                    if not task.cancelled():
+                        error = task.exception()
+                        if error is not None and isinstance(error, self._integrity_errors()):
+                            raise error
+                    if caller_cancelled:
+                        raise asyncio.CancelledError()
                     raise self.artifacts.stopped("planning checkpoint invocation stopped")
                 current = probe()
                 if task.done():
@@ -586,35 +635,39 @@ class NativeClarification(SideCalls):
                     previous = current
                     next_boundary = min(ceiling, boundary + slice_seconds)
                     if next_boundary <= boundary:
-                        task.cancel()
-                        try:
-                            await task
-                        except asyncio.CancelledError:
-                            pass
-                        except BaseException as exc:
-                            raise exc
+                        caller_cancelled = await self._cancel_and_join(task)
+                        if not task.cancelled():
+                            return task.result()
+                        if caller_cancelled:
+                            raise asyncio.CancelledError()
                         raise PlanningWindowElapsed(window.owner)
                     boundary = next_boundary
                     continue
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except BaseException as exc:
-                    # A real sibling/capacity/integrity failure at the boundary
-                    # outranks the local no-progress deadline.
-                    raise exc
+                caller_cancelled = await self._cancel_and_join(task)
+                if not task.cancelled():
+                    # The child finished while cancellation was being requested;
+                    # its actual result or real failure still wins.
+                    return task.result()
+                if caller_cancelled:
+                    raise asyncio.CancelledError()
                 raise PlanningWindowElapsed(window.owner)
+        except BaseException as exc:
+            outcome = exc
+            raise
         finally:
             if not task.done():
-                task.cancel()
-                try:
-                    await asyncio.gather(task, return_exceptions=True)
-                except asyncio.CancelledError:
-                    # Preserve the caller's cancellation; the child was already
-                    # asked to stop.
-                    pass
+                caller_cancelled = await self._cancel_and_join(task)
+                if not task.cancelled():
+                    error = task.exception()
+                    if (
+                        error is not None
+                        and isinstance(error, self._integrity_errors())
+                        and not isinstance(outcome, self._integrity_errors())
+                    ):
+                        raise error
+                if caller_cancelled and not isinstance(outcome, asyncio.CancelledError):
+                    if not isinstance(outcome, self._integrity_errors()):
+                        raise asyncio.CancelledError()
 
     async def _bounded_public_verification(
         self, runner: Any, context: ClarificationContext, cap: PublicRepairCap, revision: Any, result: Any, pair: Any
@@ -658,19 +711,23 @@ class NativeClarification(SideCalls):
             and float(window.ceiling) > float(window.soft_deadline)
             and float(window.soft_deadline) - clock() > PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
         )
+        review_cap: PublicRepairCap | None = None
+        if watchdog:
+            widen = getattr(cap, "with_deadline", None)
+            review_cap = widen(float(window.ceiling)) if callable(widen) else None
+            if not isinstance(review_cap, PublicRepairCap):
+                # Without a compatible deadline view the original admission and
+                # its soft bound remain authoritative.
+                review_cap = None
+                watchdog = False
         admitted_deadline = float(window.ceiling) if watchdog else context.deadline
         remaining = None
         if admitted_deadline is not None:
             remaining = float(admitted_deadline) - clock() - PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
-        if watchdog:
+        if watchdog and review_cap is not None:
             # Only the strict-review stage gets a nested admission sized to the
             # ceiling. The watchdog enforces the original soft boundary on the
             # same in-flight task, and pre-public callers keep the soft bound.
-            widen = getattr(cap, "with_deadline", None)
-            review_admission = widen(float(window.ceiling)) if callable(widen) else context.admission
-            review_cap = PublicRepairCap(
-                review_admission, self.artifacts.exhausted, attempts=PUBLIC_VERIFICATION_ATTEMPTS
-            )
             review_context = replace(
                 context,
                 deadline=float(window.ceiling),

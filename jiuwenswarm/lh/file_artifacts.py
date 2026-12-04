@@ -7,8 +7,7 @@ import os
 import shutil
 import stat
 from contextlib import contextmanager
-from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -79,18 +78,51 @@ class Ticket:
     timeout_seconds: float
 
 
+@dataclass
+class _AdmissionLedger:
+    """Accounting shared by an admission and its deadline-bound views."""
+
+    admitted: list[str] = field(default_factory=list)
+    refused: str | None = None
+
+
 class Admission:
-    def __init__(self, budget: Any, *, deadline: float, workdir: Path, adapter_id: str, stop_requested: Any) -> None:
+    def __init__(
+        self,
+        budget: Any,
+        *,
+        deadline: float,
+        workdir: Path,
+        adapter_id: str,
+        stop_requested: Any,
+        _ledger: _AdmissionLedger | None = None,
+    ) -> None:
         self.budget, self.deadline, self.workdir = budget, deadline, workdir
         self.adapter_id, self.stop_requested = adapter_id, stop_requested
-        self.admitted: list[str] = []
-        self.refused: str | None = None
+        self._ledger = _AdmissionLedger() if _ledger is None else _ledger
+
+    @property
+    def admitted(self) -> list[str]:
+        return self._ledger.admitted
+
+    @property
+    def refused(self) -> str | None:
+        return self._ledger.refused
+
+    @refused.setter
+    def refused(self, value: str | None) -> None:
+        self._ledger.refused = value
 
     def with_deadline(self, deadline: float) -> "Admission":
-        """Share this admission's ledger while widening only the review bound."""
-        clone = copy(self)
-        clone.deadline = float(deadline)
-        return clone
+        """Return a view that shares this admission's accounting."""
+        return Admission(
+            self.budget,
+            deadline=float(deadline),
+            workdir=self.workdir,
+            adapter_id=self.adapter_id,
+            stop_requested=self.stop_requested,
+            _ledger=self._ledger,
+        )
 
     def admit(self, stage: str) -> Ticket:
         if self.stop_requested():

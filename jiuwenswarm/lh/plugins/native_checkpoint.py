@@ -410,6 +410,7 @@ class NativeStageRunner:
         self.public_review_completed: set[str] = set()
         self._public_lane_runners: list[Any] = []
         self._public_review_depth = 0
+        self.public_review_progress_validated = False
         self.review_window = None
         self.review_ceiling: float | None = None
         self.public_calls = None
@@ -451,7 +452,9 @@ class NativeStageRunner:
         admission = self.context.admission
         widen = getattr(admission, "with_deadline", None)
         if callable(widen):
-            admission = widen(float(window.ceiling))
+            view = widen(float(window.ceiling))
+            if view is not None:
+                admission = view
         return replace(
             self.context,
             deadline=float(window.ceiling),
@@ -554,6 +557,22 @@ class NativeStageRunner:
         if self._public_review_depth and self.review_ceiling is not None:
             return self.review_ceiling
         return self.context.deadline
+
+    @property
+    def transport_retry_deadline(self) -> float | None:
+        """The bound for scheduling the one public transport retry.
+
+        Before the watchdog has validated a completed public checkpoint, the
+        original soft admission remains authoritative. The wider review ceiling
+        is only usable after progress is actually proven.
+        """
+        active = self.active_deadline
+        if active is None or self.public_review_progress_validated:
+            return active
+        original = self.context.deadline
+        if original is None:
+            return active
+        return min(float(active), float(original))
 
     def guard(self) -> None:
         # A concurrent budget stop/cancel must never hide a frozen-view mutation.
@@ -745,7 +764,10 @@ class NativeStageRunner:
             active_deadline = self.active_deadline
             if active_deadline is None:
                 raise self.exhausted("planning checkpoint has no remaining admitted time")
-            review_deadline = active_deadline - PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
+            retry_deadline = self.transport_retry_deadline
+            if retry_deadline is None:
+                raise self.exhausted("planning checkpoint has no remaining admitted time")
+            review_deadline = retry_deadline - PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
             if review_deadline - self.clock() <= 5:
                 failure.public_transport_stop = PublicTransportStop(
                     "public_transport_retry_no_time", criterion.id, proof
@@ -795,7 +817,7 @@ class NativeStageRunner:
             started = False
             try:
                 self.guard()
-                await asyncio.sleep(min(5.0, max(0.0, active_deadline - self.clock())))
+                await asyncio.sleep(min(5.0, max(0.0, retry_deadline - self.clock())))
                 self.guard()
                 started = True
                 value, usage = await runner.generate_public_verification(prompt, acceptance_criteria=(criterion,))
@@ -1091,6 +1113,8 @@ class NativeStageRunner:
                 present = False
             if present:
                 completed.append(criterion.id)
+        if validated and completed:
+            self.public_review_progress_validated = True
         return tuple(completed)
 
     def _public_group_failure(

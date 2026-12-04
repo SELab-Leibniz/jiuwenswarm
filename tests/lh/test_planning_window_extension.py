@@ -288,6 +288,13 @@ def test_window_opt_out_paths(tmp_path: Path) -> None:
         )
         is None
     )
+    corrupt = SimpleNamespace(deadline="not-a-clock", execution_deadline=2000.0)
+    assert (
+        controller._public_review_window(
+            _state(), _budget(now=1100.0), corrupt, soft_deadline=1300.0, owner=OWNER
+        )
+        is None
+    )
 
 
 class _Watchdog:
@@ -427,6 +434,24 @@ async def test_watchdog_stop_wins_over_the_no_progress_boundary(
             clock=time.time,
         )
     await stopper
+
+
+@pytest.mark.asyncio
+async def test_watchdog_reports_a_corrupt_window_as_typed_unknown() -> None:
+    corrupt_windows = (
+        None,
+        SimpleNamespace(soft_deadline="not-a-clock", ceiling=1.0, slice_seconds=1.0),
+    )
+    for corrupt in corrupt_windows:
+        with pytest.raises(PlanningWindowElapsed) as raised:
+            await _watchdog_plugin()._watch_public_review(
+                _Watchdog(),
+                "prompt",
+                (),
+                window=corrupt,
+                clock=time.time,
+            )
+        assert raised.value.public_review_timer_owner == "unknown"
 
 
 @pytest.mark.asyncio

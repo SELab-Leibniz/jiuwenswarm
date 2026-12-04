@@ -18,8 +18,7 @@ import shutil
 import tempfile
 import unicodedata
 from collections.abc import Callable
-from copy import copy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
@@ -272,6 +271,14 @@ def read_clarification_bundle(turn_root: Path, *, original_task: str) -> Clarifi
     )
 
 
+@dataclass
+class _BenchAdmissionLedger:
+    """Accounting shared by an admission and its deadline-bound views."""
+
+    admitted: list[str] = field(default_factory=list)
+    refused: str | None = None
+
+
 class BenchSideCallAdmission:
     """Admit every clarification ``agent.run`` into the trial's original BenchBudget.
 
@@ -289,20 +296,37 @@ class BenchSideCallAdmission:
         workdir: Path,
         adapter_id: str,
         stop_requested: Callable[[], bool],
+        _ledger: _BenchAdmissionLedger | None = None,
     ) -> None:
         self._budget = budget
         self._deadline = deadline
         self._workdir = workdir
         self._adapter_id = adapter_id
         self._stop_requested = stop_requested
-        self.admitted: list[str] = []
-        self.refused: str | None = None
+        self._ledger = _BenchAdmissionLedger() if _ledger is None else _ledger
+
+    @property
+    def admitted(self) -> list[str]:
+        return self._ledger.admitted
+
+    @property
+    def refused(self) -> str | None:
+        return self._ledger.refused
+
+    @refused.setter
+    def refused(self, value: str | None) -> None:
+        self._ledger.refused = value
 
     def with_deadline(self, deadline: float) -> "BenchSideCallAdmission":
-        """Share this admission's ledger while widening only the review bound."""
-        clone = copy(self)
-        clone._deadline = float(deadline)
-        return clone
+        """Return a view that shares this admission's accounting."""
+        return BenchSideCallAdmission(
+            self._budget,
+            deadline=float(deadline),
+            workdir=self._workdir,
+            adapter_id=self._adapter_id,
+            stop_requested=self._stop_requested,
+            _ledger=self._ledger,
+        )
 
     @property
     def role_call_limit_known(self) -> bool:
