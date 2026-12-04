@@ -14,21 +14,32 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
+from jiuwenswarm.pact_core._runtime_serialization import encode
 from jiuwenswarm.pact_core.kernel import default_worktree_root, read_work_candidate
 from jiuwenswarm.pact_core.runtime import RuntimeContractError, WorkRuntime, control_plane
+from jiuwenswarm.pact_core.runtime.boundary import read_operation
+from jiuwenswarm.pact_core.runtime.store import CampaignReader
 from jiuwenswarm.pact_core.runtime.types import WorkSnapshot
 
 from ..acceptance_timing import AcceptanceTimings
 from ..check_prerequisites import observed_command
 from ..checkpoint_guard import (
+    SAVE_ADMISSION_SCHEMA,
     CandidateTooLarge,
     ControllerMemoryPressure,
     check_controller_memory,
     prepare_checkpoint,
+    save_admission_open,
+    wait_for_save_admission,
 )
 from ..snapshot_resources import SnapshotResources
 from .global_sequence import GlobalSequence
 from .safe_failure import package_source_files, safe_failure, write_metadata
+
+
+_REFUSAL_RECORD = "controller-memory-checkpoint.json"
+# A refusal that a bounded wait outlasted. It is evidence, not a save's outcome.
+_CLEARED_REFUSAL_RECORD = "controller-memory-checkpoint.cleared.json"
 
 
 def default_archive_root(output: Path) -> Path:
@@ -254,6 +265,12 @@ class EvidenceWorkRuntime(WorkRuntime):
         self.candidate_archive = archive
         self.acceptance_timings: AcceptanceTimings | None = None
         self.on_verification: Callable[[WorkSnapshot], None] | None = None
+        # Seconds an unstarted save may still spend waiting for memory
+        # headroom. Unset keeps the single-sample refusal.
+        self.save_admission_allowance: Callable[[], float] | None = None
+        # The operation whose save a wait last held open. Only its refusal
+        # has to ask whose marker it is about to reset.
+        self._waited_save: str | None = None
 
     def accept_candidate(self, work_id, *, expected_revision, reviewer, timeout_seconds=3600.0, deadline=None):
         if self.acceptance_timings is not None:
@@ -325,7 +342,8 @@ class EvidenceWorkRuntime(WorkRuntime):
         for name in (
             "checkpoint-exclusions.json",
             "candidate-too-large.json",
-            "controller-memory-checkpoint.json",
+            _REFUSAL_RECORD,
+            _CLEARED_REFUSAL_RECORD,
         ):
             source = self.candidate_archive.root / name
             if not source.is_file():
@@ -343,21 +361,31 @@ class EvidenceWorkRuntime(WorkRuntime):
             self._mirror_guard_evidence()
         except OSError:
             pass
+        # A wait held this handle open for longer than one sample, so the
+        # marker may be another owner's by now. Read it before the handle's
+        # locks are released. A refusal that never waited is handled as before.
+        foreign = self._waited_save == handle.operation_id and self._names_another_operation(handle)
         try:
             handle.close()
         except Exception:
             pass
         reset = "not_attempted"
-        try:
-            self.reset_operation(
-                handle.work_id,
-                expected_revision=handle.expected_revision,
-                reason=reason,
-                executor_stopped=True,
-            )
-            reset = "reset"
-        except Exception as reset_error:
-            reset = f"failed:{type(reset_error).__name__}"
+        if foreign:
+            # Core's reset goes by Work and revision. It would archive the
+            # other owner's operation and declare an executor stopped that
+            # this handle knows nothing about.
+            reset = "skipped:operation_not_owned"
+        else:
+            try:
+                self.reset_operation(
+                    handle.work_id,
+                    expected_revision=handle.expected_revision,
+                    reason=reason,
+                    executor_stopped=True,
+                )
+                reset = "reset"
+            except Exception as reset_error:
+                reset = f"failed:{type(reset_error).__name__}"
         self.candidate_archive.record(
             reason,
             work_id=handle.work_id,
@@ -367,16 +395,142 @@ class EvidenceWorkRuntime(WorkRuntime):
             detail=str(error)[:1000],
         )
 
+    def _owns_unstarted_operation(self, handle) -> bool:
+        """True while this handle is still the Work's open save without a result."""
+        try:
+            if handle._owner is not self or handle._closed or not handle.workdir.is_dir():
+                return False
+            operation = read_operation(CampaignReader(self.workspace, handle.work_id))
+            return (
+                operation.get("id") == handle.operation_id
+                and operation.get("action") == "save_candidate"
+                and operation.get("expected_revision") == handle.expected_revision
+                and operation.get("execution_handle") == encode(handle.kernel_handle)
+                and operation.get("target") is None
+                and operation.get("result") is None
+            )
+        except Exception:
+            return False
+
+    def _names_another_operation(self, handle) -> bool:
+        """True when the Work's operation marker is readable and is not this handle's."""
+        try:
+            operation = read_operation(CampaignReader(self.workspace, handle.work_id))
+        except Exception:
+            # No marker, or one that cannot be read, names nobody else:
+            # Core's reset decides about it as it always has.
+            return False
+        return operation.get("id") != handle.operation_id
+
+    def _save_withheld(self, handle) -> str | None:
+        """Why a save that waited may not go on right now; None when it may.
+
+        Memory being back is not permission. The caller's allowance must
+        still be open (no stop request, no deadline reached) and the handle
+        must still be the Work's unstarted save.
+        """
+        allowance = self.save_admission_allowance
+        if allowance is None or not save_admission_open(allowance):
+            return "allowance_withdrawn"
+        if not self._owns_unstarted_operation(handle):
+            return "operation_not_owned"
+        return None
+
+    def _headroom_returned(self, handle, refusal: ControllerMemoryPressure) -> bool:
+        """Hold the still exclusive, unsaved handle while pressure may clear."""
+        allowance = self.save_admission_allowance
+        if allowance is None:
+            return False
+        try:
+            wait = wait_for_save_admission(refusal, allowance=allowance)
+        except Exception as error:
+            # The wait is optional: whatever goes wrong in it keeps the refusal.
+            wait = {
+                "schema": SAVE_ADMISSION_SCHEMA,
+                "status": "refused",
+                "reason": "wait_failed",
+                "error": type(error).__name__,
+            }
+        if wait["status"] != "not_waited":
+            self._waited_save = handle.operation_id
+        # A stop request can land inside the sample that ends the wait, so
+        # the permission is read again after it, together with the ownership.
+        withheld = self._save_withheld(handle) if wait["status"] == "cleared" else None
+        owned = wait["status"] == "cleared" and withheld is None
+        if owned:
+            # The admission runs again and decides. The record of the refusal
+            # it replaces must not be left looking like this save's outcome.
+            try:
+                record = Path(refusal.evidence)
+                os.replace(record, record.with_name(_CLEARED_REFUSAL_RECORD))
+            except (OSError, TypeError, AttributeError):
+                pass
+        self.candidate_archive.record(
+            "save_admission_wait",
+            work_id=handle.work_id,
+            operation_id=handle.operation_id,
+            wait=wait,
+            readmitted=owned,
+            withheld=withheld,
+        )
+        return owned
+
+    def _admit_candidate(self, handle, evidence_root: Path) -> None:
+        """Run the pre-save admission; a pressure refusal gets one bounded second try.
+
+        The Core save has not started when the gate refuses, and the handle
+        still holds the Work's locks. A refusal therefore does not have to end
+        the operation at once: when the same budget meets the same threshold
+        again within the wait limit, the original admission runs once more and
+        decides. The writer is never run again and nothing is saved twice.
+
+        That second run is the same admission, not a second permission to
+        write: a stop request or deadline observed by the time it returns, or
+        a marker that changed hands, leaves the first refusal standing. This
+        is the last look before Core's save. Nothing is shared with whoever
+        asks for the stop, so a request that arrives later meets a save
+        already in progress, as it does for a save that never waited.
+        """
+        try:
+            prepare_checkpoint(
+                handle.workdir,
+                evidence_root,
+                base_commit=handle.input_checkpoint,
+                stage="save_candidate",
+            )
+            return
+        except ControllerMemoryPressure as error:
+            refusal = error
+        if not self._headroom_returned(handle, refusal):
+            raise refusal
+        prepare_checkpoint(
+            handle.workdir,
+            evidence_root,
+            base_commit=handle.input_checkpoint,
+            stage="save_candidate",
+        )
+        withheld = self._save_withheld(handle)
+        if withheld is None:
+            return
+        # The refusal stands after all: its record is this save's outcome again.
+        try:
+            record = Path(refusal.evidence)
+            os.replace(record.with_name(_CLEARED_REFUSAL_RECORD), record)
+        except (OSError, TypeError, AttributeError):
+            pass
+        self.candidate_archive.record(
+            "save_admission_withdrawn",
+            work_id=handle.work_id,
+            operation_id=handle.operation_id,
+            withheld=withheld,
+        )
+        raise refusal
+
     def save_candidate(self, handle, *, summary: str, advisory: dict[str, object] | None = None):
         evidence_root = self.candidate_archive.root
         if handle.workdir.is_dir():
             try:
-                prepare_checkpoint(
-                    handle.workdir,
-                    evidence_root,
-                    base_commit=handle.input_checkpoint,
-                    stage="save_candidate",
-                )
+                self._admit_candidate(handle, evidence_root)
             except (CandidateTooLarge, ControllerMemoryPressure) as error:
                 self._reject_candidate(handle, error)
                 raise

@@ -649,6 +649,7 @@ class LongHorizonBenchmark:
         self._abort = threading.Event()
         self._adapters: tuple[RoleAdapter, ...] = ()
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._execution_thread: int | None = None
         self._invocation = _Invocation(f"{plugin.spec.id}-lh-{uuid.uuid4().hex}")
         self._cli_frozen: dict[str, object] | None = None
         self._started = False
@@ -744,6 +745,7 @@ class LongHorizonBenchmark:
             sequence_root=output,
         )
         runtime.on_verification = args.on_external_verification
+        runtime.save_admission_allowance = self._save_admission_allowance
         diagnosis_limit, acceptance_limit = args.review_limits()
         self._review_admissions = ReviewAdmissions(
             runtime.workspace / ".pact" / "bench" / "trials" / args.trial_id / "review-admissions.json",
@@ -1147,6 +1149,7 @@ class LongHorizonBenchmark:
     # -- execution (Core thread) --------------------------------------
 
     def _execute(self, runtime: WorkRuntime, output: Path) -> dict[str, object]:
+        self._execution_thread = threading.get_ident()
         args = self._args
         if args.reviewer_launch_policy is None:
             args = replace(args, reviewer_launch_policy=ReviewerLaunchPolicy.from_args(args))
@@ -5590,6 +5593,35 @@ class LongHorizonBenchmark:
 
     def _model_stop_requested(self) -> bool:
         return self._model_window_closed()
+
+    def _save_admission_allowance(self) -> float:
+        """Seconds an unstarted candidate save may still wait for memory headroom.
+
+        The wait may only use what is left of the admitted model window, and
+        it ends no later than the normal finish reserve of the original budget
+        before the hard deadline. A caller-chosen finish reserve can end the
+        model window closer to the hard deadline than that; the time this
+        opens up is not the wait's to spend, because a refusal the wait ends
+        with still has to be torn down and reported before the hard deadline.
+        Zero keeps the immediate refusal: the invocation is stopping, no
+        window is admitted, the window is spent, the normal finish reserve
+        has begun, or the save is not running on the Core writer thread. A
+        save on any other thread can be abandoned by its caller at a deadline
+        (the early audit does that) and must not keep the Work's handle open
+        any longer than it already does.
+        """
+        window, budget = self._window, self._budget
+        if self._abort.is_set() or window is None or budget is None:
+            return 0.0
+        if threading.get_ident() != self._execution_thread:
+            return 0.0
+        now = float(budget.clock())
+        remaining = float(window.deadline) - now
+        hard_deadline = self._original_deadline
+        if hard_deadline is not None:
+            finish_reserve = finish_reserve_seconds(self._args.budget_seconds)
+            remaining = min(remaining, float(hard_deadline) - finish_reserve - now)
+        return remaining if math.isfinite(remaining) and remaining > 0 else 0.0
 
     def _record_finish_observation(self, seconds: float, *, check_seconds: float | None = None) -> None:
         if (

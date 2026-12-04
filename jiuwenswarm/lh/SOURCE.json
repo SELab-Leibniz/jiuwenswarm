@@ -150,7 +150,7 @@
       "source_sha256": "d58ac2f833315cf8a613584862f440c6c2b5a1c3a4d4bfc1a70cbaa31e9d641a"
     },
     "jiuwenswarm/lh/checkpoint_guard.py": {
-      "sha256": "d233be92e31034cf47d49dd67b39654d1440f4918b3d71127332ef71e12c92de",
+      "sha256": "f44a4c732e82c8d2961d613d5782ea6ca554e22d4528653b49d94e9e68639d5e",
       "source": "src/long_horizon/checkpoint_guard.py",
       "source_sha256": "44677172410af83a0abf12805fd5792d931d18273bbabe2421648481a74211a6"
     },
@@ -170,7 +170,7 @@
       "source_sha256": "a2ada25efb4c34b53ce977cf30500ae8671e5bd2d6a07e20ea10a2bc94a74484"
     },
     "jiuwenswarm/lh/controller.py": {
-      "sha256": "24caadf063d4f802206038c84b999cc2cf0ba2e92d2551361ecd4f699bd82269",
+      "sha256": "9ca8dee196e268667f837688a80b2beb7a29526f8435d7efc7286f68d820641b",
       "source": "src/long_horizon/controller.py",
       "source_sha256": "a2a623bbcc31fb6a9b36bf245bc7bee34d4ea6a2033c15a96786ef62082a3471"
     },
@@ -203,7 +203,7 @@
       "source_sha256": "c9f9002d40793107e8832eda152eb70f9e7ace418a3c0cc5518a9972a47bf652"
     },
     "jiuwenswarm/lh/harbor_unified/candidate_artifacts.py": {
-      "sha256": "4c3ae299b7f89ba7106c44486a09dac6b6083d491c49d6cdcbff9158b12ca509",
+      "sha256": "f5c3e806fb4446897d4bff4e07d2b066a7301e789205bb4d01c0cfadca80d028",
       "source": "src/long_horizon/harbor_unified/candidate_artifacts.py",
       "source_sha256": "c14a7c00ee8b6d53a5bee725ee27c948f69690d28cccc465221bfdeef3e7222b"
     },

@@ -142,6 +142,28 @@ omitted when no criterion and phase are uniquely selected, even if aggregate
 diagnostics disclose only fixed labels, with no raw errors, exception text,
 model text, addresses or paths.
 
+Before a candidate is saved, the controller admits the save against the memory
+headroom of the task container's cgroup. When that admission is refused for
+memory pressure, nothing has been captured for the save yet and the controller
+still holds the role worktree exclusively. It waits for at most 10 seconds, and
+never beyond the remaining model window, reading only the cgroup files and
+starting no process. The wait also ends where the normal finish reserve of the
+original budget (the default of `--finish-reserve-seconds`) begins before the
+hard deadline, even when a smaller reserve was chosen: a refusal still has to
+be torn down and reported before the hard deadline. Once the same budget is
+below the same threshold again, the original admission runs one more time.
+Memory being back is not permission to save. After the sample that ends the
+wait, and again after the admission has run once more, the controller re-reads
+the stop request, the deadlines and the ownership of the operation, and hands
+the candidate to Core only if all of them still allow it. That last check is
+the boundary: a stop request that arrives after it meets a save already in
+progress, as it does for a save that never waited. Cancellation, a closed
+model window, a sample that cannot be assessed, a changed limit, or pressure
+that lasts to the limit still end the run with `memory_pressure`, as before.
+The role is not called again and the candidate is never saved twice. If the
+Work's operation marker passed to another owner while the save waited, the
+refusal releases its own handle and leaves that marker untouched.
+
 The default `suite` workflow freezes S0, runs P0, investigates the original
 requirements on S0, constructs a Goal Contract and Initial Plan, runs P1, and
 enters PACT's review, repair, acceptance and delivery loop. The `benchmark`

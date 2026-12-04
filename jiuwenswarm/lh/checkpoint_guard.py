@@ -19,19 +19,20 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import os
 import stat
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from jiuwenswarm.pact_core.artifacts import write_json_atomic
 
-from .memory_guard import CHECKPOINT_SCHEMA, SCHEMA
+from .memory_guard import CHECKPOINT_SCHEMA, DEFAULT_PRESSURE_POLL_SECONDS, SCHEMA
 
 EXCLUSIONS_SCHEMA = "long-horizon/checkpoint-exclusions/v1"
 CANDIDATE_TOO_LARGE_SCHEMA = "long-horizon/candidate-too-large/v1"
@@ -49,6 +50,14 @@ CONTROLLER_MEMORY_STAGES = frozenset(
         "checkpoint_before",
     }
 )
+SAVE_ADMISSION_SCHEMA = "long-horizon/save-admission-wait/v1"
+# The stage of the one gate that runs before a save has written anything.
+SAVE_ADMISSION_STAGE = "save_candidate_before"
+# A refused, unstarted save may wait at most this long for the same budget
+# to meet the same threshold again. It bounds how far an unchanged refusal
+# can be delayed; it is not a measured reclaim time.
+SAVE_ADMISSION_WAIT_SECONDS = 10.0
+SAVE_ADMISSION_POLL_SECONDS = DEFAULT_PRESSURE_POLL_SECONDS
 _MEMORY_PRESSURE_USAGE_BASES = frozenset({"memory.stat", "memory.current"})
 _MEMORY_PRESSURE_NUMERIC_KEYS = (
     "limit_bytes",
@@ -649,6 +658,16 @@ def _pressure_state(observed: Any, snapshot: dict[str, Any]) -> dict[str, Any]:
     return {"assessable": True, "at_pressure": effective >= threshold, "reason": None}
 
 
+def _controller_memory_budget() -> Any:
+    """The budget every controller gate observes: the exported one, else the cgroup."""
+    from .memory_guard import memory_budget, memory_budget_from_environment
+
+    budget = memory_budget_from_environment()
+    if budget.limit_bytes is None:
+        budget = memory_budget()
+    return budget
+
+
 def check_controller_memory(
     evidence_root: Path,
     *,
@@ -656,17 +675,10 @@ def check_controller_memory(
     budget: Any | None = None,
 ) -> dict[str, Any] | None:
     """Refuse a checkpoint only when pressure is observable and actually reached."""
-    from .memory_guard import (
-        MemoryBudget,
-        memory_budget,
-        memory_budget_from_environment,
-        write_memory_checkpoint,
-    )
+    from .memory_guard import MemoryBudget, write_memory_checkpoint
 
     if budget is None:
-        budget = memory_budget_from_environment()
-        if budget.limit_bytes is None:
-            budget = memory_budget()
+        budget = _controller_memory_budget()
     observed = budget.observe()
     # A real budget keeps the decision and its persisted receipt on the same
     # observed sample. Duck-typed injectors retain their previous snapshot()
@@ -712,6 +724,134 @@ def check_controller_memory(
     path = evidence_root / "controller-memory-checkpoint.json"
     record = write_memory_checkpoint(path, payload)
     raise ControllerMemoryPressure(path, record)
+
+
+def _allowed_seconds(allowance: Callable[[], float]) -> float:
+    """Read a caller's remaining allowance; anything unusable grants no time."""
+    try:
+        value = allowance()
+    except Exception:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or math.isnan(value):
+        return 0.0
+    return max(0.0, float(value))
+
+
+def save_admission_open(allowance: Callable[[], float]) -> bool:
+    """Whether the caller's allowance still grants an unstarted save any time.
+
+    A wait that ended ``cleared`` only says the memory is back. The caller
+    reads this again before it lets the save go on, because a stop request or
+    a deadline can arrive while the last sample is being taken.
+    """
+    return _allowed_seconds(allowance) > 0
+
+
+def _text_or_none(value: Any) -> str | None:
+    return None if value is None else str(value)
+
+
+def wait_for_save_admission(
+    refusal: ControllerMemoryPressure,
+    *,
+    allowance: Callable[[], float],
+    budget: Any | None = None,
+    wait_seconds: float | None = None,
+    poll_seconds: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Wait, within a fixed monotonic limit, for the budget that refused an unstarted save.
+
+    Only the ``save_candidate_before`` refusal qualifies: nothing has been
+    captured yet, so holding the handle a little longer has no side effect.
+    The wait starts no process and writes nothing; it re-reads the cgroup
+    files. It ends ``cleared`` on the first sample that can be assessed,
+    describes the limit, reserve, threshold and cgroup of the refusal, and is
+    below that same threshold. Every other ending keeps the refusal: the
+    limit or the caller's allowance ran out, a sample could not be assessed,
+    or the standard changed. The caller decides what ``cleared`` permits.
+
+    Args:
+        refusal: The typed refusal raised by the pre-save gate.
+        allowance: Returns the seconds the caller can still spare, re-read
+            before every poll. A value that is not positive ends the wait.
+        budget: The budget to observe. Defaults to the gate's own budget.
+        wait_seconds: Upper limit. Defaults to ``SAVE_ADMISSION_WAIT_SECONDS``.
+        poll_seconds: Poll interval. Defaults to ``SAVE_ADMISSION_POLL_SECONDS``.
+        sleep: Sleep function, injectable for tests.
+        monotonic: Monotonic clock, injectable for tests.
+
+    Returns:
+        A small record with ``status`` (``cleared``, ``refused`` or
+        ``not_waited``), the ``reason`` for the last two, the limit, the time
+        waited and the number of samples.
+    """
+    from .memory_guard import MemoryBudget
+
+    standard = controller_memory_diagnostic(refusal)
+    record: dict[str, Any] = {
+        "schema": SAVE_ADMISSION_SCHEMA,
+        "status": "not_waited",
+        "reason": "not_an_unstarted_save_refusal",
+        "limit_seconds": 0.0,
+        "waited_seconds": 0.0,
+        "samples": 0,
+        "threshold_bytes": None,
+        "refused_effective_bytes": None,
+        "last_effective_bytes": None,
+    }
+    if standard is None or standard["stage"] != SAVE_ADMISSION_STAGE:
+        return record
+    record.update(
+        threshold_bytes=standard["threshold_bytes"],
+        refused_effective_bytes=standard["effective_bytes"],
+    )
+    cap = SAVE_ADMISSION_WAIT_SECONDS if wait_seconds is None else wait_seconds
+    poll = SAVE_ADMISSION_POLL_SECONDS if poll_seconds is None else poll_seconds
+    limit = min(max(0.0, float(cap)), _allowed_seconds(allowance))
+    if limit <= 0:
+        record["reason"] = "no_allowance"
+        return record
+    try:
+        memory = refusal.snapshot["memory"]
+        cgroup, usage_cgroup = memory.get("cgroup"), memory.get("usage_cgroup")
+        if budget is None:
+            budget = _controller_memory_budget()
+    except Exception:
+        return record
+    record.update(status="refused", limit_seconds=limit)
+    started = monotonic()
+    while True:
+        elapsed = max(0.0, monotonic() - started)
+        allowed = _allowed_seconds(allowance)
+        if allowed <= 0:
+            record["reason"] = "allowance_withdrawn"
+            break
+        if elapsed >= limit:
+            record["reason"] = "time_limit"
+            break
+        sleep(min(max(0.001, float(poll)), limit - elapsed, allowed))
+        observed = budget.observe()
+        record["samples"] += 1
+        if type(observed) is not MemoryBudget or not observed.pressure_state()["assessable"]:
+            record["reason"] = "unassessable"
+            break
+        record["last_effective_bytes"] = observed.effective_bytes
+        if (
+            observed.limit_bytes != standard["limit_bytes"]
+            or observed.reserve_bytes != standard["reserve_bytes"]
+            or observed.threshold_bytes != standard["threshold_bytes"]
+            or _text_or_none(observed.cgroup) != cgroup
+            or _text_or_none(observed.usage_cgroup) != usage_cgroup
+        ):
+            record["reason"] = "standard_changed"
+            break
+        if observed.effective_bytes < standard["threshold_bytes"]:
+            record.update(status="cleared", reason=None)
+            break
+    record["waited_seconds"] = max(0.0, monotonic() - started)
+    return record
 
 
 def prepare_checkpoint(
@@ -848,6 +988,10 @@ __all__ = [
     "CONTROLLER_MEMORY_SCOPE",
     "CONTROLLER_MEMORY_STAGES",
     "MEMORY_DEGRADED_SCHEMA",
+    "SAVE_ADMISSION_POLL_SECONDS",
+    "SAVE_ADMISSION_SCHEMA",
+    "SAVE_ADMISSION_STAGE",
+    "SAVE_ADMISSION_WAIT_SECONDS",
     "CandidateTooLarge",
     "ControllerMemoryPressure",
     "DEFAULT_MAX_CANDIDATE_BYTES",
@@ -865,6 +1009,8 @@ __all__ = [
     "max_untracked_file_bytes",
     "prepare_checkpoint",
     "sanitize_controller_memory_diagnostic",
+    "save_admission_open",
     "sha256_file",
     "suspend_managed_exclusions",
+    "wait_for_save_admission",
 ]
