@@ -3916,17 +3916,20 @@ class LongHorizonBenchmark:
         stopped or malformed draft keep the existing behavior.
 
         The returned ceiling never widens any pre-existing bound. It is the
-        minimum of the original window limits, the controller's original soft
-        deadline (which already carries the explicit or default finish
-        reserve), every durable hard/finish/cutoff bound and the original
-        start + half-budget anchor. The caller only passes it to the nested
-        review admission; controller stage deadlines are never reassigned.
+        minimum of the original window limits, the budget's clarification
+        purpose bound, the controller's original soft deadline (which already
+        carries the explicit or default finish reserve), every durable
+        hard/finish/cutoff bound and the original start + half-budget anchor.
+        The caller only passes it to the nested review admission; controller
+        stage deadlines are never reassigned.
         """
         args = self._args
         if owner != "clarification_ratio_default" or args.clarification_budget_ratio_explicit:
             return None
         if not args.hosted_run_json or args.workflow != "suite" or args.control_profile != "legacy":
             return None
+        # Only the bounded profile owns a phase policy, and it is excluded
+        # above; this legacy path has no distinct phase-policy hard limit.
         if args.external_live_workdir is not None or args.verify_command is not None:
             return None
         if not bool(getattr(self._plugin, "requires_complete_public_review", False)):
@@ -3947,7 +3950,12 @@ class LongHorizonBenchmark:
         tree, checkpoint = candidate.tree, candidate.checkpoint
         if not isinstance(tree, str) or not tree or not isinstance(checkpoint, str) or not checkpoint:
             return None
-        if s0_record.get("candidate_tree") == tree:
+        s0_tree = s0_record.get("candidate_tree")
+        if not isinstance(s0_tree, str) or not s0_tree:
+            # A missing marker never proves the draft changed; only a real,
+            # nonempty S0 tree can establish that P0 moved away from it.
+            return None
+        if s0_tree == tree:
             # An unchanged draft has no implementation progress to qualify.
             return None
         if p0_record.get("candidate_tree") != tree or p0_record.get("candidate_checkpoint") != checkpoint:
@@ -3968,14 +3976,30 @@ class LongHorizonBenchmark:
             or total_value <= 0
         ):
             return None
-        now = budget.clock()
-        slice_seconds = float(soft_deadline) - now
+        try:
+            now_value = float(budget.clock())
+            soft_value = float(soft_deadline)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(now_value) or not math.isfinite(soft_value):
+            return None
+        slice_seconds = soft_value - now_value
         if slice_seconds <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
             return None
         # Leave at least the second half of the original trial for worker,
         # checks and publication, then honour every tighter pre-existing bound.
         try:
             ceiling = started_value + total_value / 2.0
+            # An alternate budget may carry a tighter independent purpose
+            # bound than the window itself; never extend past it. A malformed
+            # or non-finite value fails closed by withholding the extension.
+            purpose_bound = budget.purpose_deadline(window, "clarification")
+            if isinstance(purpose_bound, bool):
+                return None
+            purpose_value = float(purpose_bound)
+            if not math.isfinite(purpose_value):
+                return None
+            ceiling = min(ceiling, purpose_value)
             for boundary in (
                 window.execution_deadline,
                 window.deadline,
@@ -3997,11 +4021,11 @@ class LongHorizonBenchmark:
                 ceiling = min(ceiling, cutoff)
         except (AttributeError, TypeError, ValueError):
             return None
-        if ceiling - soft_deadline <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
+        if ceiling - soft_value <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
             return None
         return PlanningWindow(
             owner=owner,
-            soft_deadline=float(soft_deadline),
+            soft_deadline=soft_value,
             ceiling=ceiling,
             slice_seconds=slice_seconds,
         )

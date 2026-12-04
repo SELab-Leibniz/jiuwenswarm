@@ -79,11 +79,22 @@ def _state(tree: str = "candidate") -> SimpleNamespace:
     )
 
 
-def _budget(now: float, started: float = 1000.0, deadline: float | None = None) -> SimpleNamespace:
+def _budget(
+    now: float,
+    started: float = 1000.0,
+    deadline: float | None = None,
+    purpose: float | str | None = None,
+) -> SimpleNamespace:
     snapshot = {"started_at": started}
     if deadline is not None:
         snapshot["deadline"] = deadline
-    return SimpleNamespace(snapshot=lambda: snapshot, clock=lambda: now)
+    return SimpleNamespace(
+        snapshot=lambda: snapshot,
+        clock=lambda: now,
+        purpose_deadline=lambda window, _purpose: (
+            float(window.execution_deadline) if purpose is None else purpose
+        ),
+    )
 
 
 def _window(deadline: float = 2000.0, execution_deadline: float | None = None) -> SimpleNamespace:
@@ -153,9 +164,45 @@ def test_deadline_owner_uses_the_stricter_tied_source(tmp_path: Path) -> None:
 def test_window_ceiling_never_exceeds_any_original_bound(tmp_path: Path) -> None:
     controller = _controller(tmp_path)
     state = _state()
-    budget = _budget(now=1100.0)
     window = _window(deadline=2000.0)
 
+    # The purpose bound equals the soft slice, so the later half-budget anchor
+    # (1500) must not be used to extend the review past that purpose bound.
+    assert (
+        controller._public_review_window(
+            state,
+            _budget(now=1100.0, purpose=1300.0),
+            window,
+            soft_deadline=1300.0,
+            owner=OWNER,
+        )
+        is None
+    )
+
+    # A tighter purpose above the slice but below the half-budget anchor caps
+    # the extension instead of letting the anchor win.
+    purpose_capped = controller._public_review_window(
+        state,
+        _budget(now=1100.0, purpose=1400.0),
+        window,
+        soft_deadline=1300.0,
+        owner=OWNER,
+    )
+    assert purpose_capped is not None and purpose_capped.ceiling == 1400.0
+
+    # The ratio may set the soft slice earlier than the purpose bound; the
+    # later purpose bound still caps the extension before the half-budget
+    # anchor, so the review cannot run to 1500.
+    later_purpose = controller._public_review_window(
+        state,
+        _budget(now=1050.0, purpose=1300.0),
+        window,
+        soft_deadline=1100.0,
+        owner=OWNER,
+    )
+    assert later_purpose is not None and later_purpose.ceiling == 1300.0
+
+    budget = _budget(now=1100.0, purpose=1600.0)
     planning = controller._public_review_window(
         state, budget, window, soft_deadline=1300.0, owner=OWNER
     )
@@ -166,7 +213,7 @@ def test_window_ceiling_never_exceeds_any_original_bound(tmp_path: Path) -> None
 
     # The half-budget anchor is anchored on the original start, never on "now".
     later = controller._public_review_window(
-        state, _budget(now=1200.0), window, soft_deadline=1300.0, owner=OWNER
+        state, _budget(now=1200.0, purpose=1600.0), window, soft_deadline=1300.0, owner=OWNER
     )
     assert later is not None and later.ceiling == 1500.0
 
@@ -205,6 +252,38 @@ def test_window_ceiling_never_exceeds_any_original_bound(tmp_path: Path) -> None
     )
 
 
+@pytest.mark.parametrize("purpose", [float("nan"), float("inf"), "not-a-clock"])
+def test_window_withholds_extension_for_a_nonfinite_purpose(
+    tmp_path: Path, purpose: float | str
+) -> None:
+    controller = _controller(tmp_path)
+    assert (
+        controller._public_review_window(
+            _state(),
+            _budget(now=1100.0, purpose=purpose),
+            _window(deadline=2000.0),
+            soft_deadline=1300.0,
+            owner=OWNER,
+        )
+        is None
+    )
+
+
+def test_window_requires_a_finite_slice(tmp_path: Path) -> None:
+    controller = _controller(tmp_path)
+    for budget, soft in (
+        (_budget(now=1100.0), float("nan")),
+        (_budget(now=float("nan")), 1300.0),
+        (_budget(now=1100.0), "not-a-clock"),
+    ):
+        assert (
+            controller._public_review_window(
+                _state(), budget, _window(deadline=2000.0), soft_deadline=soft, owner=OWNER
+            )
+            is None
+        )
+
+
 def test_window_ceiling_preserves_an_explicit_finish_reserve(tmp_path: Path) -> None:
     # An explicit 90-second reserve larger than half of this short trial is the
     # tightest pre-existing bound; the old draft left only the 80-second
@@ -221,6 +300,22 @@ def test_window_ceiling_preserves_an_explicit_finish_reserve(tmp_path: Path) -> 
     assert planning is not None
     assert planning.ceiling == 1070.0
     assert window.deadline - planning.ceiling == controller._args.finish_reserve_seconds == 90.0
+
+
+def test_window_requires_a_nonempty_s0_candidate_tree(tmp_path: Path) -> None:
+    controller = _controller(tmp_path)
+    budget = _budget(now=1100.0)
+    for s0 in ({}, {"candidate_tree": None}, {"candidate_tree": ""}):
+        controller._stages = lambda state, s0=s0: {
+            "s0": s0,
+            "p0": {"candidate_tree": "candidate", "candidate_checkpoint": "candidate-cp"},
+        }
+        assert (
+            controller._public_review_window(
+                _state(), budget, _window(), soft_deadline=1300.0, owner=OWNER
+            )
+            is None
+        )
 
 
 @pytest.mark.parametrize(
@@ -482,15 +577,17 @@ async def test_watchdog_outer_cancellation_is_not_a_planning_timeout(
         await task
 
 
-def test_stage_runner_uses_the_review_ceiling_only_inside_the_review() -> None:
+def test_stage_runner_scopes_and_restores_the_review_ceiling(tmp_path: Path) -> None:
     window = _planning_window(soft=1300.0, ceiling=1500.0, slice_seconds=200.0)
+    original_factory = object()
+    review_factory = object()
     runner = object.__new__(NativeStageRunner)
     runner.checkpoint = SimpleNamespace(binding="binding")
     runner.context = ClarificationContext(
         profile=None,
         snapshot=SimpleNamespace(),
         session_id="s",
-        session_dir=Path("/tmp/session"),
+        session_dir=tmp_path / "session",
         admission=None,
         deadline=1300.0,
         planning_window=window,
@@ -499,15 +596,28 @@ def test_stage_runner_uses_the_review_ceiling_only_inside_the_review() -> None:
     runner.review_window = None
     runner.review_ceiling = None
     runner.public_calls = None
+    runner.public_runner_factory = original_factory
     runner.register_calls = None
     runner._public_review_depth = 0
 
     assert runner.active_deadline == 1300.0
-    runner.configure_review(window)
-    assert runner.review_context().deadline == 1500.0
+    restore = runner.configure_review(window, runner_factory=review_factory)
+    assert runner.public_runner_factory is review_factory
+    assert runner.public_calls is not None
     assert runner.active_deadline == 1300.0
     runner._public_review_depth = 1
     assert runner.active_deadline == 1500.0
+
+    restore()
+    assert runner.review_window is None and runner.review_ceiling is None
+    assert runner.public_calls is None and runner.public_runner_factory is original_factory
+    assert runner.active_deadline == 1300.0
+
+    # A repeated invocation gets a fresh scope and restores it again.
+    again = runner.configure_review(window, runner_factory=review_factory)
+    assert runner.public_calls is not None and runner.public_runner_factory is review_factory
+    again()
+    assert runner.review_ceiling is None and runner.public_calls is None
 
 
 class _Artifacts:
@@ -654,6 +764,25 @@ def test_progress_watchdog_rejects_a_corrupt_checkpoint(tmp_path: Path) -> None:
     assert runner.public_review_progress(prompt, (criterion,)) == ("c1",)
     with pytest.raises(PlanningCheckpointError):
         runner.public_review_progress(prompt, (criterion,), validated=True)
+
+
+def test_progress_nonvalidated_accepts_live_completion_before_durable_hint(
+    tmp_path: Path,
+) -> None:
+    checkpoint = PlanningCheckpoint(tmp_path / "session", {"synthetic": "binding"})
+    criterion = _Criterion("c1")
+    prompt = "synthetic public prompt"
+    runner = object.__new__(NativeStageRunner)
+    runner.checkpoint = checkpoint
+    runner.public_review_completed = {"c1"}
+    runner.public_review_progress_validated = False
+
+    # The cheap diagnostic sees the in-memory completion even though no
+    # durable record exists yet.
+    assert runner.public_review_progress(prompt, (criterion,)) == ("c1",)
+    # Strict progress still requires the durable, fully verified checkpoint.
+    assert runner.public_review_progress(prompt, (criterion,), validated=True) == ()
+    assert runner.public_review_progress_validated is False
 
 
 def test_receipt_carries_only_a_typed_timer_owner() -> None:

@@ -15,7 +15,7 @@ import stat
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from jiuwenswarm.pact_core.artifacts import write_json_atomic
@@ -411,9 +411,11 @@ class NativeStageRunner:
         self._public_lane_runners: list[Any] = []
         self._public_review_depth = 0
         self.public_review_progress_validated = False
+        self.public_review_baseline: set[str] | None = None
         self.review_window = None
         self.review_ceiling: float | None = None
         self.public_calls = None
+        self._review_restore = None
         self.register_calls = register_calls
         self.goal = None
         from ..planning_calls import PlanningCalls
@@ -423,43 +425,76 @@ class NativeStageRunner:
         # authorised manager below.
         self.calls = PlanningCalls(context.session_dir, checkpoint.binding, context.deadline)
 
-    def configure_review(self, window: Any, *, runner_factory: Any = None) -> None:
+    def configure_review(self, window: Any, *, runner_factory: Any = None) -> Callable[[], None] | None:
         """Select the one strict-review window and its widened nested manager.
 
         Called only after the controller proves the narrow hosted eligibility.
         The same in-flight review task owns this window; no second timer source
-        is installed.
+        is installed. The returned restore callable puts back the pre-review
+        factory, bound and manager after that invocation has been joined.
         """
+        # This invocation measures progress from its own entry; a validated
+        # criterion from an earlier review can never widen this retry bound.
+        self.public_review_progress_validated = False
+        self.public_review_baseline = None
         if window is None or float(window.ceiling) <= float(window.soft_deadline):
-            return
-        self.review_window = window
-        self.review_ceiling = float(window.ceiling)
+            return None
         from ..planning_calls import PlanningCalls
 
-        self.public_calls = PlanningCalls(
-            self.context.session_dir, self.checkpoint.binding, self.review_ceiling
+        manager = PlanningCalls(self.context.session_dir, self.checkpoint.binding, float(window.ceiling))
+        previous = (
+            self.review_window,
+            self.review_ceiling,
+            self.public_calls,
+            self.public_runner_factory,
         )
+        cleanup = None
+        self.review_window = window
+        self.review_ceiling = float(window.ceiling)
+        self.public_calls = manager
         if runner_factory is not None and self.public_runner_factory is not None:
             self.public_runner_factory = runner_factory
-        if callable(self.register_calls):
-            self.register_calls(self.context.session_dir, self.checkpoint.binding, self.public_calls)
 
-    def review_context(self):
-        """Return the parent context widened only to the strict-review ceiling."""
-        window = self.review_window
-        if window is None:
-            return self.context
-        admission = self.context.admission
-        widen = getattr(admission, "with_deadline", None)
-        if callable(widen):
-            view = widen(float(window.ceiling))
-            if view is not None:
-                admission = view
-        return replace(
-            self.context,
-            deadline=float(window.ceiling),
-            admission=admission,
-        )
+        def restore() -> None:
+            # A later configure owns the runner; only the current scope may
+            # rewrite it. This keeps direct/repeated invocation from restoring
+            # an older manager over the live one.
+            if getattr(self, "_review_restore", None) is not restore:
+                return
+            self._review_restore = None
+            # Progress belongs to this invocation only; a later retry must not
+            # inherit its baseline or ceiling unlock.
+            self.public_review_progress_validated = False
+            self.public_review_baseline = None
+            (
+                self.review_window,
+                self.review_ceiling,
+                self.public_calls,
+                self.public_runner_factory,
+            ) = previous
+            if callable(cleanup):
+                cleanup()
+
+        self._review_restore = restore
+        if callable(self.register_calls):
+            cleanup = self.register_calls(
+                self.context.session_dir,
+                self.checkpoint.binding,
+                manager,
+                f"public-review:{manager.deadline}",
+            )
+        return restore
+
+    def restore_review(self) -> None:
+        """Restore the pre-review scope once, after the invocation is joined."""
+        restore = getattr(self, "_review_restore", None)
+        if callable(restore):
+            restore()
+        else:
+            # A direct invocation has no configured manager, but its progress
+            # scope still ends here.
+            self.public_review_progress_validated = False
+            self.public_review_baseline = None
 
     @property
     def public_supplement_metrics(self) -> dict[str, int]:
@@ -562,9 +597,9 @@ class NativeStageRunner:
     def transport_retry_deadline(self) -> float | None:
         """The bound for scheduling the one public transport retry.
 
-        Before the watchdog has validated a completed public checkpoint, the
-        original soft admission remains authoritative. The wider review ceiling
-        is only usable after progress is actually proven.
+        The original soft admission remains authoritative until the watchdog
+        validates a criterion that is strictly new to this invocation. Reading
+        criteria already durable on entry does not authorize the review ceiling.
         """
         active = self.active_deadline
         if active is None or self.public_review_progress_validated:
@@ -1094,7 +1129,9 @@ class NativeStageRunner:
 
         ``validated`` is used by the progress watchdog: it proves the persisted
         checkpoint value and every public origin reference before counting it as
-        strict progress. Ordinary diagnostics keep the cheap presence hint; the
+        strict progress. The first validated probe is this invocation's
+        baseline; only a criterion that becomes durable after it may widen the
+        transport retry. Ordinary diagnostics keep the cheap presence hint; the
         normal reader still fails closed when a record is actually consumed.
         """
         full = [criterion.model_dump(mode="json") for criterion in acceptance_criteria]
@@ -1105,17 +1142,39 @@ class NativeStageRunner:
                     completed.append(criterion.id)
                 continue
             key = self._public_key(self._public_inputs(prompt, full, criterion.model_dump(mode="json")))
-            try:
-                present = self.checkpoint.has(key)
-            except PlanningCheckpointError:
-                # Presence is only a classification hint. The normal reader
-                # still fails closed if this record is actually consumed.
-                present = False
+            # A live completion can exist in memory before (or without) the
+            # durable ``has`` hint becoming visible. This cheap path is only a
+            # diagnostic/entered-stage signal; the normal reader still validates
+            # the persisted record before consuming it.
+            present = criterion.id in self.public_review_completed
+            if not present:
+                try:
+                    present = self.checkpoint.has(key)
+                except PlanningCheckpointError:
+                    # Presence is only a classification hint. The normal reader
+                    # still fails closed if this record is actually consumed.
+                    present = False
             if present:
                 completed.append(criterion.id)
-        if validated and completed:
-            self.public_review_progress_validated = True
+        if validated:
+            self._note_validated_progress(completed)
         return tuple(completed)
+
+    def _note_validated_progress(self, completed: list[str]) -> None:
+        """Unlock the review ceiling only for a criterion new to this scope.
+
+        The first validated probe records what was already durable on entry.
+        Reading those cached criteria is not progress; a later criterion must
+        strictly extend the baseline.
+        """
+        baseline = getattr(self, "public_review_baseline", None)
+        if baseline is None:
+            self.public_review_baseline = set(completed)
+            # A new baseline cannot inherit an earlier invocation's unlock.
+            self.public_review_progress_validated = False
+            return
+        if not set(completed).issubset(baseline):
+            self.public_review_progress_validated = True
 
     def _public_group_failure(
         self, exc: BaseException, failures: dict[int, BaseException], *, cancelling: bool
@@ -1139,6 +1198,11 @@ class NativeStageRunner:
             return await self._generate_public_verification(prompt, acceptance_criteria=acceptance_criteria)
         finally:
             self._public_review_depth -= 1
+            # The scoped factory/deadline/manager end with the outermost
+            # invocation. Completion evidence stays on the runner so a later
+            # diagnostic still sees the real, persisted progress.
+            if self._public_review_depth == 0:
+                self.restore_review()
 
     async def _generate_public_verification(self, prompt: str, *, acceptance_criteria: tuple):
         criteria = tuple(acceptance_criteria)

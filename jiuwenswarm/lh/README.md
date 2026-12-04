@@ -19,6 +19,10 @@ suite 支持以下流程：
   新证据只把增量块追加到既有综合会话并受独立上限保护；消费标志在调用前写入稳定的 Work 会话命名空间，
   UUID 变化不会重放同一不可变 criterion 阶段，绑定错误或不安全存储会 fail closed。普通
   JSON/schema/coverage 修复不会触发补证，未知异常不重试。
+- 宿主 run-json 的 legacy suite 使用隐式默认澄清比例时，原生强制公开复审可在已运行任务上跨过澄清软截止：
+  仅当同一绑定下出现新的、已校验且绑定公开来源的 criterion 检查点并构成严格超集时，才再推进一个切片，
+  每个有进展的窗口至多一次；绝对上限仍取原 purpose/window、原 cutoff、完成预留、下游检查与发布时间和
+  原预算半程锚点的最早值，控制器阶段截止不变。显式 `--clarification-budget-ratio` 退出该延续并保持原软截止。
 - 强制公开复审未能完成并关闭时，`lh.finished` 的 `public_review` 块只携带原始 1-based criterion 序号、
   generation/review/aggregate/unknown 阶段、封闭的停止子类、已完成/必需数量和补证指标；不输出
   `criterion_id`，也不包含模型理由、路径、命令、文件内容、凭据或逐步推理。

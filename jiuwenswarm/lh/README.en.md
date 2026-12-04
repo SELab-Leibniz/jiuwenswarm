@@ -157,6 +157,17 @@ UUID cannot replay the same immutable criterion phase. A wrong binding or unsafe
 store fails closed. Ordinary JSON/schema/coverage repairs do not trigger it, and
 unknown exceptions are not retried.
 
+On a hosted run-JSON legacy suite using the implicit default clarification ratio,
+native mandatory public review may continue past the clarification soft deadline
+on the same in-flight task only when a new validated, public-source-bound
+criterion checkpoint makes the completed set a strict superset under the same
+frozen binding. Each productive window grants at most one further slice. The
+absolute ceiling remains the earliest of the original clarification
+purpose/window bound, the original cutoff, the finish reserve, downstream check
+and publication time, and the original half-budget anchor; controller stage
+deadlines never move. An explicit `--clarification-budget-ratio` opts out and
+keeps the original soft bound.
+
 Chrys/ACP backends, external SDK drivers, benchmark launchers, C7 and public-CA
 overlays remain in the controller repository. The embedded package includes the
 archive, check-receipt and delivery helpers used by the shared controller.

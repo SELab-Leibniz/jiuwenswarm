@@ -305,11 +305,28 @@ class NativeClarification(SideCalls):
         key = (str(Path(session_dir).absolute()), binding)
         return key if lane is None else (*key, lane)
 
-    def _register_planning_calls(self, session_dir: Path, binding: str, manager: Any) -> None:
-        review = manager is getattr(self, "public_calls", None)
-        lane = f"public-review:{manager.deadline}" if review else None
+    def _register_planning_calls(
+        self, session_dir: Path, binding: str, manager: Any, lane: str | None = None
+    ) -> Callable[[], None] | None:
+        """Register one manager under its explicit ownership lane.
+
+        Ordinary planning managers keep the historical first-writer semantics so
+        a resumed invocation reuses the same logical manager. A public-review
+        manager is scoped to one invocation and replaces any previous lane
+        binding; the returned cleanup removes only that same live mapping.
+        """
+        if lane is None:
+            key = self._planning_call_key(session_dir, binding)
+            self._planning_call_managers.setdefault(key, manager)
+            return None
         key = self._planning_call_key(session_dir, binding, lane)
-        self._planning_call_managers.setdefault(key, manager)
+        self._planning_call_managers[key] = manager
+
+        def unregister() -> None:
+            if self._planning_call_managers.get(key) is manager:
+                self._planning_call_managers.pop(key, None)
+
+        return unregister
 
     async def control_planning_call(self, command):
         matches = [
@@ -561,7 +578,14 @@ class NativeClarification(SideCalls):
 
         The child's own cancellation must not be mistaken for the caller's.
         Waiting for the child's cleanup also must not swallow the caller's
-        cancellation request; the child is always joined before returning.
+        cancellation request; each later caller cancellation is forwarded to a
+        child that absorbed the first one, so the join never orphans it. The
+        child is always joined before returning.
+
+        A native child that never observes cancellation is a process-level
+        liveness problem for its backend. This helper deliberately does not
+        replace the executor or install a second clock; cooperative children
+        must finish their cleanup after a forwarded cancellation.
         """
         task.cancel()
         current = asyncio.current_task()
@@ -571,7 +595,36 @@ class NativeClarification(SideCalls):
                 await asyncio.wait({task})
             except asyncio.CancelledError:
                 caller_cancelled = True
+                if not task.done():
+                    # The first cancellation may have been absorbed while the
+                    # child was cleaning up. The later caller cancellation must
+                    # still reach it instead of leaving it running unobserved.
+                    task.cancel()
         return caller_cancelled
+
+    def _join_boundary_outcome(
+        self,
+        task: asyncio.Task,
+        caller_cancelled: bool,
+        *,
+        unchanged: BaseException,
+    ) -> Any:
+        """Resolve one timer boundary after its still-running child is joined.
+
+        A task that had already finished before the boundary returns through
+        the earlier terminal checks and never reaches this helper. If a caller
+        cancellation arrived during the join, it wins over a normal return or
+        an ordinary child failure; a genuine integrity failure is preserved.
+        """
+        if caller_cancelled:
+            if not task.cancelled():
+                error = task.exception()
+                if error is not None and isinstance(error, self._integrity_errors()):
+                    raise error
+            raise asyncio.CancelledError()
+        if not task.cancelled():
+            return task.result()
+        raise unchanged
 
     async def _watch_public_review(
         self,
@@ -588,7 +641,10 @@ class NativeClarification(SideCalls):
         public-source-bound criterion checkpoints must be a strict superset of
         the previous boundary's set; otherwise the original no-progress timeout
         wins. The already-running task is allowed to cross boundaries only up to
-        the one absolute ceiling. A completed task result or failure always wins.
+        the one absolute ceiling. A completed task result or failure wins unless
+        the caller cancels while the boundary join is still running; that caller
+        cancellation wins over ordinary child outcomes, while a genuine
+        integrity failure is never hidden.
         """
         try:
             margin = float(PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS)
@@ -636,21 +692,19 @@ class NativeClarification(SideCalls):
                     next_boundary = min(ceiling, boundary + slice_seconds)
                     if next_boundary <= boundary:
                         caller_cancelled = await self._cancel_and_join(task)
-                        if not task.cancelled():
-                            return task.result()
-                        if caller_cancelled:
-                            raise asyncio.CancelledError()
-                        raise PlanningWindowElapsed(window.owner)
+                        return self._join_boundary_outcome(
+                            task,
+                            caller_cancelled,
+                            unchanged=PlanningWindowElapsed(window.owner),
+                        )
                     boundary = next_boundary
                     continue
                 caller_cancelled = await self._cancel_and_join(task)
-                if not task.cancelled():
-                    # The child finished while cancellation was being requested;
-                    # its actual result or real failure still wins.
-                    return task.result()
-                if caller_cancelled:
-                    raise asyncio.CancelledError()
-                raise PlanningWindowElapsed(window.owner)
+                return self._join_boundary_outcome(
+                    task,
+                    caller_cancelled,
+                    unchanged=PlanningWindowElapsed(window.owner),
+                )
         except BaseException as exc:
             outcome = exc
             raise
@@ -670,6 +724,23 @@ class NativeClarification(SideCalls):
                         raise asyncio.CancelledError()
 
     async def _bounded_public_verification(
+        self, runner: Any, context: ClarificationContext, cap: PublicRepairCap, revision: Any, result: Any, pair: Any
+    ) -> dict[str, Any]:
+        """Run one review, then drop its scoped factory/deadline/manager.
+
+        The inner path configures that scope before the first invocation. This
+        wrapper owns the final restore even when setup or the invocation
+        returns, raises or is cancelled, so a later ordinary planning call can
+        never inherit the strict-review ceiling.
+        """
+        try:
+            return await self._bounded_public_verification_inner(runner, context, cap, revision, result, pair)
+        finally:
+            restore = getattr(runner, "restore_review", None)
+            if callable(restore):
+                restore()
+
+    async def _bounded_public_verification_inner(
         self, runner: Any, context: ClarificationContext, cap: PublicRepairCap, revision: Any, result: Any, pair: Any
     ) -> dict[str, Any]:
         """Generate public checks, or record why they are unavailable; never invent one."""

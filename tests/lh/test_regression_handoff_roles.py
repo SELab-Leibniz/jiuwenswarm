@@ -93,15 +93,13 @@ async def test_native_public_check_generation_sees_record_with_original_criterio
         actual.append((prompt, acceptance_criteria))
         return SimpleNamespace(validate_coverage=lambda ids: None, model_dump=lambda **kw: {"status": "ready"}), {}
 
-    subject = SimpleNamespace(
-        _side_args=SimpleNamespace(external_regression_context=RECORD), requires_complete_public_review=False
-    )
+    subject = object.__new__(NativeClarification)
+    subject._side_args = SimpleNamespace(external_regression_context=RECORD)
     pair = SimpleNamespace(
         goal_contract=SimpleNamespace(acceptance_criteria=criteria, model_dump_json=lambda **kw: "{}"),
         initial_plan=SimpleNamespace(model_dump_json=lambda **kw: "{}"),
     )
-    result = await NativeClarification._bounded_public_verification(
-        subject,
+    result = await subject._bounded_public_verification(
         SimpleNamespace(generate_public_verification=generate),
         SimpleNamespace(deadline=None),
         SimpleNamespace(),
