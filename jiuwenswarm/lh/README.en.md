@@ -23,6 +23,10 @@ the `lh.finished` payload as `verified_workspace_tree`. A caller already at that
 tree needs no second patch. Partial exports retain a null verified tree.
 A submodule checkout is compared as the files the private copy recorded for it;
 the gitlink in the caller's index is not itself a difference.
+A file that Git converts on checkout, such as one that `.gitattributes` checks
+out with `eol=crlf`, is also accepted when its bytes are exactly what Git checks
+the blob out as. Any other change to it, including one of line endings alone,
+remains a difference.
 
 ### Host deadline and run-JSON budget
 

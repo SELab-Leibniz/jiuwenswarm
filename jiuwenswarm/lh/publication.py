@@ -89,6 +89,45 @@ def _open_blob(path: str, flags: int) -> int:
     return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
 
 
+def _checked_out_as(
+    live: Path,
+    core: Path,
+    name: bytes,
+    oid: bytes,
+    working: str,
+    remaining: Callable[[], float | None],
+) -> bool:
+    """Tell whether a working file holds the bytes Git checks this blob out as.
+
+    Git converts some files between the object store and the working tree, for
+    example one that ``.gitattributes`` checks out with CRLF, so an unedited
+    checkout of such a file never has the bytes of its blob. Git converts the
+    blob here; the caller's file is not handed to Git or to a filter program.
+
+    Args:
+        live: The caller workspace, whose attributes decide the conversion.
+        core: The private repository that holds the blob.
+        name: Path of the file below the workspace.
+        oid: Id of the blob the tree records for that path.
+        working: Blob id of the working bytes as they are.
+        remaining: Returns the timeout for the next step.
+
+    Returns:
+        True when the working bytes are exactly the checkout of the blob.
+    """
+    data = _git(
+        core,
+        live,
+        "cat-file",
+        "--filters",
+        f"--path={os.fsdecode(name)}",
+        oid.decode("ascii"),
+        remaining=remaining,
+    )
+    digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", f"blob {len(data)}\0".encode() + data)
+    return digest.hexdigest() == working
+
+
 def _matches(live: Path, core: Path, tree: str, remaining: Callable[[], float | None]) -> bool:
     expected = {}
     for entry in _git(core, core, "ls-tree", "-rz", tree, remaining=remaining).split(b"\0")[:-1]:
@@ -155,9 +194,15 @@ def _matches(live: Path, core: Path, tree: str, remaining: Callable[[], float | 
             not os.path.samestat(info, current)
             or info.st_ctime_ns != current.st_ctime_ns
             or info.st_mode != current.st_mode
-            or digest.hexdigest().encode() != oid
         ):
             return False
+        if digest.hexdigest().encode() != oid:
+            # The tree holds what `git add` stored. A file Git converts on the
+            # way out is accepted in exactly one more form: its checkout.
+            if not stat.S_ISREG(info.st_mode) or not _checked_out_as(
+                live, core, name, oid, digest.hexdigest(), remaining
+            ):
+                return False
     remaining()
     return True
 

@@ -328,7 +328,7 @@
       "source_sha256": "175c9b7e3943fe08c8d447b3911efa67d77bee95575d13bcab6ffbc4bcd77fab"
     },
     "jiuwenswarm/lh/publication.py": {
-      "sha256": "3cd5494ecde4f2e9b572e2cddfa0df7496c59ec55346f6a5e259be00bcbce816",
+      "sha256": "7493ec3803c050e548174145a1391d205c10734ffd23e715d67617d72d9537b5",
       "source": "src/long_horizon/external_suite.py",
       "source_sha256": "de3f678288e4d3672fdef87b3518696fb6298a66453a94f578772d5750f7a9d3"
     },
