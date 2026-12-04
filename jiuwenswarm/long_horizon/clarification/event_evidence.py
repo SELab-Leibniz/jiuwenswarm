@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -629,18 +630,103 @@ def _grep_search_base(arguments: dict, root: Path) -> tuple[Path, str | None] | 
         return None
 
 
+# The native stream rail publishes a structured tool result as
+# ``str(result)[:60000]``, which for a successful call reads
+# ``success=True data={...} error=None ...``.
+_NATIVE_RESULT_PREFIX = "success=True data={"
+_NATIVE_RESULT_CLIP = 60000
+
+
+def _python_literal_end(text: str, start: int) -> int | None:
+    """Return the offset just past the Python literal that begins at ``start``.
+
+    Only quotes, backslash escapes and brackets are interpreted; the caller
+    validates the returned slice with ``ast.literal_eval``. ``None`` means the
+    text ends inside the literal.
+    """
+    depth = 0
+    index = start
+    size = len(text)
+    while index < size:
+        char = text[index]
+        if char in "'\"":
+            index += 1
+            while index < size and text[index] != char:
+                index += 2 if text[index] == "\\" else 1
+            if index >= size:
+                return None
+            index += 1
+            if depth == 0:
+                return index
+            continue
+        if char in "{[(":
+            depth += 1
+        elif char in "}])":
+            if depth == 0:
+                return index
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        elif depth == 0 and char in ",: ":
+            return index
+        index += 1
+    return None
+
+
+def _native_result_data(text: str) -> dict | None:
+    """Decode ``data`` from the native string form of a successful tool result.
+
+    Entries are decoded in order as Python literals, never evaluated. A record
+    of exactly the rail's clip length may end inside a later entry; its
+    complete leading entries are kept. Any other shape is not this form.
+    """
+    if not text.startswith(_NATIVE_RESULT_PREFIX):
+        return None
+    clipped = len(text) == _NATIVE_RESULT_CLIP
+    data: dict = {}
+    index = len(_NATIVE_RESULT_PREFIX)
+    while not text.startswith("}", index):
+        # Only the rail's clip, at the very end, may leave an entry unfinished.
+        key_end = _python_literal_end(text, index)
+        if key_end is None or not text.startswith(": ", key_end):
+            ended = key_end is None or ": ".startswith(text[key_end:])
+            return data if clipped and ended else None
+        value_end = _python_literal_end(text, key_end + 2)
+        closing = value_end is not None and text.startswith("}", value_end)
+        if value_end is None or not (closing or text.startswith(", ", value_end)):
+            ended = value_end is None or ", ".startswith(text[value_end:])
+            return data if clipped and ended else None
+        try:
+            key = ast.literal_eval(text[index:key_end])
+            value = ast.literal_eval(text[key_end + 2:value_end])
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+            return None
+        if type(key) is not str or key in data:
+            return None
+        data[key] = value
+        index = value_end if closing else value_end + 2
+    tail = text[index + 1:]
+    return data if not tail or tail.startswith(" ") else None
+
+
 def _grep_result_text(event: dict) -> str | None:
     """Use typed raw stdout/content; rendered text is only a legacy fallback.
 
     A supplied rendered string is accepted only when it is the captured raw
     text or an exact native rendering of it, including the native appliedLimit
     footer and the stream rail's 60000-character clip. Any disagreement rejects
-    the whole result rather than contributing either side's filenames.
+    the whole result rather than contributing either side's filenames. The
+    native string form of a structured result is decoded to the same typed
+    fields first, so its rendering is held to the same rule.
     """
     raw = event.get("result")
     rendered = event.get("rendered_result")
     if raw is None:
         return rendered if isinstance(rendered, str) else None
+    if isinstance(raw, str):
+        native_data = _native_result_data(raw)
+        if native_data is not None:
+            raw = {"data": native_data}
     if isinstance(raw, str):
         captured = raw
         applied_limit = None

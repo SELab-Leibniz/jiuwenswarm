@@ -463,7 +463,7 @@
       "source_sha256": "2f33477bccb79deac95e592069fc765dfc6d1e5c24035e4e666f95f3d8c1a765"
     },
     "jiuwenswarm/long_horizon/clarification/event_evidence.py": {
-      "sha256": "4536c36bf6ea57a3a0f5f4fad0c7922665c6b4a156a2a8f8e7eba97ca518489e",
+      "sha256": "efaec7a0f6d1b0987549e5b3912972021321ef6707edf36fa764343ecd83774c",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/event_evidence.py",
       "source_sha256": "f691274336b4acd9cd987f2c799b631f01c5a16cff6c7ce83643f811077c187c"
     },
