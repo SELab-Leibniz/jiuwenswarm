@@ -421,27 +421,36 @@ class MemoryBudget:
         return self.observe()._pressure()
 
     def snapshot(self) -> dict[str, Any]:
-        observed = self.observe()
-        effective = observed.effective_bytes if observed.effective_bytes is not None else observed.current_bytes
-        usage_basis = observed.usage_basis or (
-            "memory.current" if observed.current_bytes is not None else "unavailable"
+        """Observe the cgroup afresh and serialize that new sample.
+
+        Callers that already hold one observation and need the decision and
+        its persisted record to describe the same reading use
+        :meth:`snapshot_observed` instead.
+        """
+        return self.observe().snapshot_observed()
+
+    def snapshot_observed(self) -> dict[str, Any]:
+        """Serialize this budget without refreshing the cgroup files."""
+        effective = self.effective_bytes if self.effective_bytes is not None else self.current_bytes
+        usage_basis = self.usage_basis or (
+            "memory.current" if self.current_bytes is not None else "unavailable"
         )
-        oom_group_kills_parent = observed.oom_group == 1 or observed.limit_cgroup_oom_group == 1
-        pressure = observed.pressure_state()
+        oom_group_kills_parent = self.oom_group == 1 or self.limit_cgroup_oom_group == 1
+        pressure = self.pressure_state()
         return {
             "schema": SCHEMA,
-            "cgroup": str(observed.cgroup) if observed.cgroup is not None else None,
-            "usage_cgroup": str(observed.usage_cgroup) if observed.usage_cgroup is not None else None,
-            "limit_bytes": observed.limit_bytes,
-            "current_bytes": observed.current_bytes,
+            "cgroup": str(self.cgroup) if self.cgroup is not None else None,
+            "usage_cgroup": str(self.usage_cgroup) if self.usage_cgroup is not None else None,
+            "limit_bytes": self.limit_bytes,
+            "current_bytes": self.current_bytes,
             "effective_bytes": effective,
             "usage_basis": usage_basis,
-            "reserve_bytes": observed.reserve_bytes,
-            "threshold_bytes": observed.threshold_bytes,
-            "limit_cgroup": str(observed.limit_cgroup) if observed.limit_cgroup is not None else None,
-            "oom_group": observed.oom_group,
-            "limit_cgroup_oom_group": observed.limit_cgroup_oom_group,
-            "oom_group_records": list(observed.oom_group_records),
+            "reserve_bytes": self.reserve_bytes,
+            "threshold_bytes": self.threshold_bytes,
+            "limit_cgroup": str(self.limit_cgroup) if self.limit_cgroup is not None else None,
+            "oom_group": self.oom_group,
+            "limit_cgroup_oom_group": self.limit_cgroup_oom_group,
+            "oom_group_records": list(self.oom_group_records),
             "oom_group_kills_parent": oom_group_kills_parent,
             "oom_score_adj_protects_parent": not oom_group_kills_parent,
             "oom_group_detail": (
@@ -450,16 +459,16 @@ class MemoryBudget:
                 if oom_group_kills_parent
                 else None
             ),
-            "degraded": observed.degraded,
-            "degraded_reason": observed.degraded_reason,
-            "protected": not observed.degraded,
-            "unprotected": observed.degraded,
-            "protection": "unprotected" if observed.degraded else "protected",
-            "ancestry": list(observed.ancestry),
+            "degraded": self.degraded,
+            "degraded_reason": self.degraded_reason,
+            "protected": not self.degraded,
+            "unprotected": self.degraded,
+            "protection": "unprotected" if self.degraded else "protected",
+            "ancestry": list(self.ancestry),
             "at_pressure": pressure["at_pressure"],
             "pressure_assessable": pressure["assessable"],
             "pressure_unavailable_reason": pressure["reason"],
-            "observed_at_unix": observed.observed_at_unix or time.time(),
+            "observed_at_unix": self.observed_at_unix or time.time(),
         }
 
     def environment(self) -> dict[str, str]:

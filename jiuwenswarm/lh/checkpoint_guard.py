@@ -31,10 +31,35 @@ from typing import Any
 
 from jiuwenswarm.pact_core.artifacts import write_json_atomic
 
+from .memory_guard import CHECKPOINT_SCHEMA, SCHEMA
+
 EXCLUSIONS_SCHEMA = "long-horizon/checkpoint-exclusions/v1"
 CANDIDATE_TOO_LARGE_SCHEMA = "long-horizon/candidate-too-large/v1"
 MEMORY_PRESSURE_SCHEMA = "long-horizon/controller-memory-pressure/v1"
 MEMORY_DEGRADED_SCHEMA = "long-horizon/controller-memory-degraded/v1"
+CONTROLLER_MEMORY_SCOPE = "controller_checkpoint"
+# The four actual/default guard call sites: prepare_checkpoint's
+# "checkpoint"/"save_candidate" stages, the Core checkpoint hook and the
+# post-save candidate probe.
+CONTROLLER_MEMORY_STAGES = frozenset(
+    {
+        "save_candidate_before",
+        "core_checkpoint_before",
+        "save_candidate_after",
+        "checkpoint_before",
+    }
+)
+_MEMORY_PRESSURE_USAGE_BASES = frozenset({"memory.stat", "memory.current"})
+_MEMORY_PRESSURE_NUMERIC_KEYS = (
+    "limit_bytes",
+    "current_bytes",
+    "effective_bytes",
+    "reserve_bytes",
+    "threshold_bytes",
+)
+_MEMORY_PRESSURE_KEYS = frozenset(
+    {"scope", "stage", "usage_basis", *_MEMORY_PRESSURE_NUMERIC_KEYS}
+)
 ENV_MAX_UNTRACKED_FILE_BYTES = "LH_MAX_UNTRACKED_FILE_BYTES"
 ENV_MAX_CANDIDATE_BYTES = "LH_MAX_CANDIDATE_BYTES"
 DEFAULT_MAX_UNTRACKED_FILE_BYTES = 50 * 1024 * 1024
@@ -84,6 +109,92 @@ class ControllerMemoryPressure(RuntimeError):
             "memory_pressure: controller effective usage "
             f"{memory.get('effective_bytes')} reached threshold {memory.get('threshold_bytes')}"
         )
+
+
+def _exact(value: Any, expected: Any) -> bool:
+    """True only for a plain builtin value with the expected type and value."""
+    return type(value) is type(expected) and value == expected
+
+
+def _memory_pressure_record(fields: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate and copy exactly the eight public fields, or omit the record."""
+    scope = fields.get("scope")
+    stage = fields.get("stage")
+    usage_basis = fields.get("usage_basis")
+    numbers = tuple(fields.get(key) for key in _MEMORY_PRESSURE_NUMERIC_KEYS)
+    if not _exact(scope, CONTROLLER_MEMORY_SCOPE):
+        return None
+    if type(stage) is not str or stage not in CONTROLLER_MEMORY_STAGES:
+        return None
+    if type(usage_basis) is not str or usage_basis not in _MEMORY_PRESSURE_USAGE_BASES:
+        return None
+    if any(type(value) is not int or value < 0 for value in numbers):
+        return None
+    limit, current, effective, reserve, threshold = numbers
+    if limit <= 0 or threshold != max(0, limit - reserve) or effective < threshold:
+        return None
+    return {
+        "scope": scope,
+        "stage": stage,
+        "usage_basis": usage_basis,
+        "limit_bytes": limit,
+        "current_bytes": current,
+        "effective_bytes": effective,
+        "reserve_bytes": reserve,
+        "threshold_bytes": threshold,
+    }
+
+
+def controller_memory_diagnostic(exc: Exception) -> dict[str, Any] | None:
+    """Project one typed refusal's private checkpoint into the public record.
+
+    Only the exception's already-observed checkpoint record is read. The
+    producer record also carries paths, time, a pid, a digest, native cgroup
+    rows and its schema/kind; those are checked here but never copied. The
+    outer and nested schemas plus the refusal corroboration bits are checked
+    only at extraction. Any missing, malformed or inconsistent member omits
+    the whole record, and hostile attribute access stays inside the catch.
+    """
+    try:
+        record = exc.snapshot
+        if type(record) is not dict:
+            return None
+        memory = record.get("memory")
+        if type(memory) is not dict:
+            return None
+        if not (
+            _exact(record.get("schema"), CHECKPOINT_SCHEMA)
+            and _exact(record.get("kind"), MEMORY_PRESSURE_SCHEMA)
+            and _exact(memory.get("schema"), SCHEMA)
+            and _exact(memory.get("at_pressure"), True)
+            and _exact(memory.get("pressure_assessable"), True)
+            and _exact(memory.get("degraded"), False)
+        ):
+            return None
+        return _memory_pressure_record(
+            {
+                "scope": CONTROLLER_MEMORY_SCOPE,
+                "stage": record.get("stage"),
+                "usage_basis": memory.get("usage_basis"),
+                "limit_bytes": memory.get("limit_bytes"),
+                "current_bytes": memory.get("current_bytes"),
+                "effective_bytes": memory.get("effective_bytes"),
+                "reserve_bytes": memory.get("reserve_bytes"),
+                "threshold_bytes": memory.get("threshold_bytes"),
+            }
+        )
+    except Exception:
+        return None
+
+
+def sanitize_controller_memory_diagnostic(value: Any) -> dict[str, Any] | None:
+    """Revalidate exactly the eight public fields before JSONL output."""
+    if type(value) is not dict or len(value) != len(_MEMORY_PRESSURE_KEYS):
+        return None
+    for key in value:
+        if type(key) is not str or key not in _MEMORY_PRESSURE_KEYS:
+            return None
+    return _memory_pressure_record(value)
 
 
 @dataclass(frozen=True)
@@ -545,14 +656,25 @@ def check_controller_memory(
     budget: Any | None = None,
 ) -> dict[str, Any] | None:
     """Refuse a checkpoint only when pressure is observable and actually reached."""
-    from .memory_guard import memory_budget, memory_budget_from_environment, write_memory_checkpoint
+    from .memory_guard import (
+        MemoryBudget,
+        memory_budget,
+        memory_budget_from_environment,
+        write_memory_checkpoint,
+    )
 
     if budget is None:
         budget = memory_budget_from_environment()
         if budget.limit_bytes is None:
             budget = memory_budget()
     observed = budget.observe()
-    snapshot = observed.snapshot()
+    # A real budget keeps the decision and its persisted receipt on the same
+    # observed sample. Duck-typed injectors retain their previous snapshot()
+    # contract.
+    if type(budget) is MemoryBudget and type(observed) is MemoryBudget:
+        snapshot = observed.snapshot_observed()
+    else:
+        snapshot = observed.snapshot()
     state = _pressure_state(observed, snapshot)
     if not state["assessable"]:
         # An unavailable limit or usage is not pressure. Keep the run alive,
@@ -723,6 +845,8 @@ def install_checkpoint_guard() -> None:
 
 __all__ = [
     "CANDIDATE_TOO_LARGE_SCHEMA",
+    "CONTROLLER_MEMORY_SCOPE",
+    "CONTROLLER_MEMORY_STAGES",
     "MEMORY_DEGRADED_SCHEMA",
     "CandidateTooLarge",
     "ControllerMemoryPressure",
@@ -733,12 +857,14 @@ __all__ = [
     "EXCLUSIONS_SCHEMA",
     "apply_workspace_exclusions",
     "check_controller_memory",
+    "controller_memory_diagnostic",
     "estimate_candidate",
     "install_bounded_digest",
     "install_checkpoint_guard",
     "max_candidate_bytes",
     "max_untracked_file_bytes",
     "prepare_checkpoint",
+    "sanitize_controller_memory_diagnostic",
     "sha256_file",
     "suspend_managed_exclusions",
 ]

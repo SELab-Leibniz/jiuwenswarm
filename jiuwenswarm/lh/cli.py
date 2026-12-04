@@ -252,12 +252,20 @@ def load_plugin(options: argparse.Namespace) -> Any:
 
 async def run_command(options: argparse.Namespace) -> int:
     outcome = await run_controller(options)
-    # Hide the raw category before asdict deep-copies again: the direct --lh
-    # stdout keeps its pre-change shape. The bounded public review and
-    # runtime-error metadata are --run-json lh.finished projections.
-    payload = asdict(replace(outcome, runtime_error_category=None))
+    # Hide the raw diagnostics before asdict deep-copies again: the direct --lh
+    # stdout keeps its pre-change shape. The bounded public review,
+    # runtime-error and controller-memory metadata are --run-json lh.finished
+    # projections.
+    payload = asdict(
+        replace(
+            outcome,
+            runtime_error_category=None,
+            controller_memory_diagnostic=None,
+        )
+    )
     payload.pop("public_review_diagnostics", None)
     payload.pop("runtime_error_category", None)
+    payload.pop("controller_memory_diagnostic", None)
     sys.stdout.write(json.dumps(payload, default=str) + "\n")
     return outcome_exit_code(outcome)
 

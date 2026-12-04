@@ -39,6 +39,7 @@ from jiuwenswarm.channels.process_cli.protocol import (
     RuntimeErrorInfo,
 )
 
+from .checkpoint_guard import sanitize_controller_memory_diagnostic
 from .dependency_environment import (
     CAPTURE_SCHEMA,
     DependencyIntegrityError,
@@ -578,15 +579,25 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
                 detail = exc.stderr.decode(errors="replace") if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.stderr, bytes) else str(exc)
                 apply_error = f"{type(exc).__name__}: {detail}"[:2000]
         usage = collect_usage(options.output)
-        # Sanitize the raw value before asdict: asdict deep-copies field values,
-        # so a malformed category could otherwise transform into a permitted
-        # builtin string or raise before the projection gets to reject it.
+        # Sanitize the raw values before asdict: asdict deep-copies field
+        # values, so a malformed value could otherwise transform into a
+        # permitted builtin or raise before the projection gets to reject it.
         runtime_error_category = sanitize_runtime_error_category(outcome.runtime_error_category)
-        outcome_payload = asdict(replace(outcome, runtime_error_category=None))
+        memory_pressure = sanitize_controller_memory_diagnostic(
+            outcome.controller_memory_diagnostic
+        )
+        outcome_payload = asdict(
+            replace(
+                outcome,
+                runtime_error_category=None,
+                controller_memory_diagnostic=None,
+            )
+        )
         public_review = sanitize_review_diagnostics(
             outcome_payload.pop("public_review_diagnostics", None)
         )
         outcome_payload.pop("runtime_error_category", None)
+        outcome_payload.pop("controller_memory_diagnostic", None)
         finished_payload = {
             "long_horizon": True,
             "outcome": outcome_payload | {"selection": str(outcome.selection) if outcome.selection else None},
@@ -621,6 +632,13 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
             and outcome.stop_reason == "runtime_error"
         ):
             finished_payload["runtime_error_category"] = runtime_error_category
+        if (
+            memory_pressure is not None
+            and budget.host_ceiling
+            and outcome.internal_failure is True
+            and outcome.stop_reason == "memory_pressure"
+        ):
+            finished_payload["memory_pressure"] = memory_pressure
         _event(writer, LH_EVENT_FINISHED, finished_payload)
     code = outcome_exit_code(outcome)
     if code == 0 and apply_error is not None:

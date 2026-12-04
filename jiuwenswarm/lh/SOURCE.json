@@ -150,12 +150,12 @@
       "source_sha256": "d58ac2f833315cf8a613584862f440c6c2b5a1c3a4d4bfc1a70cbaa31e9d641a"
     },
     "jiuwenswarm/lh/checkpoint_guard.py": {
-      "sha256": "fc20df74e62110d620c19a0e6c3a39218553fef527716769d6b6314f505c53b6",
+      "sha256": "d233be92e31034cf47d49dd67b39654d1440f4918b3d71127332ef71e12c92de",
       "source": "src/long_horizon/checkpoint_guard.py",
       "source_sha256": "44677172410af83a0abf12805fd5792d931d18273bbabe2421648481a74211a6"
     },
     "jiuwenswarm/lh/cli.py": {
-      "sha256": "d39f5b181035bc1b5815602def671bea6077445de5b98288e3325f69267924f0",
+      "sha256": "3f2ba86279b5355d9d463410274e4ed095379eff29d4bac4b632d7f7aa40d1bb",
       "source": "src/long_horizon/cli.py",
       "source_sha256": "0b14fa97f39c9537f6a0194be3c6e553f0812fbb98c5b011a1e85e9239d9300d"
     },
@@ -170,7 +170,7 @@
       "source_sha256": "a2ada25efb4c34b53ce977cf30500ae8671e5bd2d6a07e20ea10a2bc94a74484"
     },
     "jiuwenswarm/lh/controller.py": {
-      "sha256": "0c5da735b170df93f6fb28f58f7291294b22763e4eeefae27f0f41734fa764f9",
+      "sha256": "98dc72c46134bfeb19df2407f4f512ab958d3f10a95fa7d61c5d7d46e1df4284",
       "source": "src/long_horizon/controller.py",
       "source_sha256": "a2a623bbcc31fb6a9b36bf245bc7bee34d4ea6a2033c15a96786ef62082a3471"
     },
@@ -238,7 +238,7 @@
       "source_sha256": "7a2f014a8f9d3f319d6fbd31891775edc388b37b5fdd4edd066114a3db622ca9"
     },
     "jiuwenswarm/lh/memory_guard.py": {
-      "sha256": "d941f61d678dca18494d96de72c326b60105def3a13488939cf4822e79dd3709",
+      "sha256": "11ef3308b6f1f3be60d0ed4726a155b01dea5c1ebef7d1c832af5752f702e6db",
       "source": "src/long_horizon/memory_guard.py",
       "source_sha256": "d941f61d678dca18494d96de72c326b60105def3a13488939cf4822e79dd3709"
     },
@@ -376,7 +376,7 @@
       "sha256": "67351d15dfb32d029b453692770ca1e764d6c4bd1faf241cbbf36135280968a5"
     },
     "jiuwenswarm/lh/run_json.py": {
-      "sha256": "f1291f620224a09633b376c1463f3478e7bbb2c9671c2b7013face71e74bedf1"
+      "sha256": "9bc80f0581d7af58fa50f9d166b44b99e2c39d5c97bb0b966ba2892cceb2a7b2"
     },
     "jiuwenswarm/lh/runtime_error_diagnostics.py": {
       "sha256": "e89811e4d3cc46356d775f6fc550e794779d8f833a1890a597c6b31c58943d79"

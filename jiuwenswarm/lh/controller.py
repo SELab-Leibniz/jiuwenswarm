@@ -77,7 +77,12 @@ from .capacity import (
     scaled,
 )
 from .check_outputs import read_check_outputs
-from .checkpoint_guard import CandidateTooLarge, ControllerMemoryPressure, sha256_file
+from .checkpoint_guard import (
+    CandidateTooLarge,
+    ControllerMemoryPressure,
+    controller_memory_diagnostic,
+    sha256_file,
+)
 from .dependency_environment import DependencyIntegrityError, dependency_scope_for
 from .control_policy import PhasePolicy, TurnWindowSpent, official_residual
 from .early_acceptance_audit import (
@@ -564,6 +569,7 @@ class _Invocation:
     driver_result: BenchResult | None = None
     fixed_window_wait_revision: int | None = None
     runtime_error: tuple[dict[str, object], str] | None = None
+    controller_memory: tuple[dict[str, object], dict[str, object]] | None = None
 
 
 class _AuditDeadlineExceeded(RuntimeError):
@@ -613,6 +619,7 @@ class BenchmarkOutcome:
     public_review_basis_sha256: str | None = None
     public_review_diagnostics: dict[str, object] | None = None
     runtime_error_category: str | None = None
+    controller_memory_diagnostic: dict[str, object] | None = None
 
 
 async def _ignore_update(_update: object) -> None:
@@ -784,6 +791,13 @@ class LongHorizonBenchmark:
             }
             self._invocation.stop_reason = "memory_pressure"
             frozen = self._cli_frozen
+            # The diagnostic is additive evidence only. Extract it after the
+            # failure/stop/frozen facts are final; a hostile or malformed
+            # record simply omits the projection.
+            diagnostic = controller_memory_diagnostic(exc)
+            self._invocation.controller_memory = (
+                (self._invocation.failure, diagnostic) if diagnostic is not None else None
+            )
         except Exception as exc:
             detail = (str(exc) or type(exc).__name__)[:2000]
             if isinstance(exc, NonDegradableIntegrityError):
@@ -822,6 +836,7 @@ class LongHorizonBenchmark:
                 False,
                 public_review_diagnostics=self._public_review_diagnostics(),
                 runtime_error_category=self._runtime_error_category(),
+                controller_memory_diagnostic=self._controller_memory_diagnostic(),
             )
         if args.external_live_workdir is not None:
             state = self._invocation.state
@@ -835,6 +850,7 @@ class LongHorizonBenchmark:
                 self._invocation.public_review_basis_sha256,
                 self._public_review_diagnostics(),
                 runtime_error_category=self._runtime_error_category(),
+                controller_memory_diagnostic=self._controller_memory_diagnostic(),
             )
         publish = asyncio.create_task(asyncio.to_thread(self._publish, runtime, output, frozen))
         try:
@@ -856,6 +872,7 @@ class LongHorizonBenchmark:
             self._candidate_available,
             public_review_diagnostics=self._public_review_diagnostics(),
             runtime_error_category=self._runtime_error_category(),
+            controller_memory_diagnostic=self._controller_memory_diagnostic(),
         )
 
     async def _execute_with_finish_boundary(self, runtime: WorkRuntime, output: Path) -> dict[str, object] | None:
@@ -3817,6 +3834,20 @@ class LongHorizonBenchmark:
         if invocation.stop_reason != "runtime_error":
             return None
         return owner[1] if invocation.failure.get("reason") == "runtime_error" else None
+
+    def _controller_memory_diagnostic(self) -> dict[str, object] | None:
+        """Return the typed refusal record only while its failure is still final."""
+        invocation = self._invocation
+        owner = invocation.controller_memory
+        if owner is None or invocation.failure is not owner[0]:
+            return None
+        failure = invocation.failure
+        if type(failure) is not dict or invocation.stop_reason != "memory_pressure":
+            return None
+        diagnostic = owner[1]
+        if type(diagnostic) is not dict or failure.get("reason") != "memory_pressure":
+            return None
+        return diagnostic
 
     def _public_review_diagnostics(self) -> dict[str, object] | None:
         """Bounded, free-text-free attribution for the mandatory review."""
