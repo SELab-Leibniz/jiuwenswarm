@@ -107,19 +107,6 @@ JIUWENSWARM_HOST_DEADLINE_UNIX=1767225600 \
 turn timeout 同步为收紧后的模型预算；不匹配会在创建 arena 前返回 `INVALID_ARGUMENTS`，未显式给出
 turn timeout 时仍按原规则推导。
 
-### Hosted pnpm 依赖物化
-
-仅批准的 native hosted suite（`--run-json` 且存在真实宿主上限、`--workflow suite`）会在 P0/P1 中保留
-离线 pnpm 工具，同时避免被忽略的依赖树进入 Core。Core 启动前，控制器在不跟随符号链接的前提下扫描一次性
-arena 中所有外层 `node_modules`。只有每个 root 都具备被跟踪的 package manifest、是根
-`pnpm-lock.yaml` 中声明的 importer、与已安装的 pnpm lock/metadata 一致，并且被仓库忽略规则覆盖时，整组
-才会被接受；否则整组拒绝，任何 writer 都不会获得工具。接受的 root 会移入控制器私有存储，仅在对应 P0/P1
-调用期间私有复制到该 writer checkout，并在 Core 捕获候选前删除。调用方原始 checkout 不会被修改。
-
-包管理器与环境配置（例如 `.npmrc`、`.env`）按名称排除，绝不读取、哈希或复制。全程不使用网络、不安装包、
-不执行 lifecycle 脚本、不读取私有凭据。`--no-dependency-materialization` 会为 hosted suite 关闭整个特性，
-包括捕获与阶段报告；`benchmark`、unhosted run-json 和普通直接 `--lh` 行为不变。
-
 非法、非有限、无法表示为 UTC 时间或已过期的时间值会在准备 arena 前返回 `INVALID_ARGUMENTS` structured
 result。显式存在但为空的 `JIUWENSWARM_HOST_DEADLINE_UNIX` 按非法处理（fail closed），而不是当作未设置；
 非法或超出标准 Unix epoch 可表示范围的值也不会回退到其它预算来源。毫秒级 epoch 会因超出可表示范围而被
@@ -176,9 +163,23 @@ P1 → 审查与修复循环 → 验收与交付，由 PACT Core 管理公开检
 `--clarification-max-rounds` 限制无人值守下连续未解的问题轮次。待解决问题减少或修复通过检查会清零该计数，澄清时间仍受 `--clarification-budget-ratio` 约束。
 `--early-audit-max-rounds` 限制早期验收后连续无效的覆盖修复轮次。新的进展会恢复审查和修复额度，替换已验收候选仍需通过公开检查和新一轮验收。
 无人值守时默认按 suite 策略处理未决问题，`--allow-user-interaction` 保留人工答复等待。
-`--no-dependency-materialization` 为 hosted native suite 关闭上文所述的离线 pnpm 捕获与逐角色物化；
+`--no-dependency-materialization` 为 hosted native suite 关闭下文所述的离线 pnpm 捕获与逐角色物化；
 benchmark、unhosted 和直接 `--lh` 不受影响。
 Linux root 环境下可通过 `--reviewer-uid` / `--reviewer-gid` 配置专用 Reviewer 身份。
+
+### Hosted pnpm 依赖物化
+
+仅批准的 native hosted suite（`--run-json` 且存在真实宿主上限、`--workflow suite`）会在 P0/P1 中保留
+离线 pnpm 工具，同时避免被忽略的依赖树进入 Core。Core 启动前，控制器在不跟随符号链接的前提下扫描一次性
+arena 中所有外层 `node_modules`。只有每个 root 都具备被跟踪的 package manifest、是根
+`pnpm-lock.yaml` 中声明的 importer、与已安装的 pnpm lock/metadata 一致，并且被仓库忽略规则覆盖时，整组
+才会被接受；否则整组拒绝，任何 writer 都不会获得工具。接受的 root 会移入控制器私有存储，仅在对应 P0/P1
+调用期间私有复制到该 writer checkout，并在 Core 捕获候选前删除。捕获被跳过时会保留调用方受跟踪文件；
+仅角色本地的依赖副本是可选的，调用方原始 checkout 不会被修改。
+
+包管理器与环境配置（例如 `.npmrc`、`.env`）按名称排除，绝不读取、哈希或复制。全程不使用网络、不安装包、
+不执行 lifecycle 脚本、不读取私有凭据。`--no-dependency-materialization` 会为 hosted suite 关闭整个特性，
+包括捕获与阶段报告；`benchmark`、unhosted run-json 和普通直接 `--lh` 行为不变。
 
 ## MemGraph（默认关闭）
 

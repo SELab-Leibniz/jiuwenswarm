@@ -24,7 +24,7 @@ from jiuwenswarm.pact_core.schemas import AdapterProbe, TurnResult
 
 from jiuwenswarm.lh import BenchmarkArguments, Capabilities, ExecutionBinding, LongHorizonBenchmark
 from jiuwenswarm.lh.cli import arguments_from_namespace, build_parser
-from jiuwenswarm.lh.dependency_environment import capture_dependency_input
+from jiuwenswarm.lh.dependency_environment import capture_dependency_input, descriptor_cleanup_available
 from jiuwenswarm.lh.plugins.generic import GenericPlugin
 from jiuwenswarm.lh.run_json import prepare_arena
 from jiuwenswarm.lh.suite import _suite_shell_command, register_suite_checks
@@ -298,6 +298,10 @@ async def test_shared_suite_restores_p1_planning_recall_and_localization_before_
     )
 
 
+@pytest.mark.skipif(
+    not descriptor_cleanup_available(),
+    reason="descriptor-anchored dependency cleanup is unavailable on this platform",
+)
 @pytest.mark.asyncio
 async def test_hosted_suite_dependency_parity_survives_candidate_removed_ignore(tmp_path, git_repo_factory):
     workspace = git_repo_factory(tmp_path / "pnpm-workspace")

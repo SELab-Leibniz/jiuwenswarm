@@ -81,27 +81,6 @@ source. A millisecond epoch is rejected as outside the standard representable
 range. Expiry is checked again after arena/resource setup and before the
 controller starts.
 
-### Hosted pnpm dependency materialization
-
-The approved native hosted suite (`--run-json` with a real host ceiling and
-`--workflow suite`) keeps offline pnpm tools available to P0 and P1 without
-letting ignored dependency trees enter Core. Before Core starts, the disposable
-arena is scanned for every outer `node_modules` directory without following
-symlinks. The set is accepted only when each root has a tracked package
-manifest, is a declared importer in the tracked root `pnpm-lock.yaml`, matches
-the installed pnpm lock and metadata, and is ignored by the repository rules;
-otherwise the whole set is rejected and no writer receives tools. The accepted
-roots are moved into controller-private storage, then copied privately into one
-writer checkout for the duration of that P0/P1 call and removed before Core
-captures the candidate. The original caller checkout is never changed.
-
-Package-manager and environment configuration (for example `.npmrc` and `.env`
-files) is excluded by name and is never read, hashed or copied. No network
-access, package installation, lifecycle script or private credential is used.
-`--no-dependency-materialization` disables the whole feature for the hosted
-suite, including capture and the per-stage report. `benchmark`, unhosted
-run-json and ordinary direct `--lh` runs are unchanged.
-
 Only an explicit host ceiling adds clock fields. `lh.enabled` and
 `lh.finished` then report the concrete effective controller `budget_seconds`,
 `budget_source`, the model cutoff `deadline_unix`, the earliest
@@ -204,6 +183,29 @@ executor stopped and rotated the native session. It verifies the sealed P0 and
 the interrupted P1 operation before retrying under the original deadline and persisted stall count.
 Only the upstream external driver owns persistent session rotation. Ordinary
 native resumption reports an interrupted, unsealed P1 for inspection.
+
+### Hosted pnpm dependency materialization
+
+The approved native hosted suite (`--run-json` with a real host ceiling and
+`--workflow suite`) keeps offline pnpm tools available to P0 and P1 without
+letting ignored dependency trees enter Core. Before Core starts, the disposable
+arena is scanned for every outer `node_modules` directory without following
+symlinks. The set is accepted only when each root has a tracked package
+manifest, is a declared importer in the tracked root `pnpm-lock.yaml`, matches
+the installed pnpm lock and metadata, and is ignored by the repository rules;
+otherwise the whole set is rejected and no writer receives tools. The accepted
+roots are moved into controller-private storage, then copied privately into one
+writer checkout for the duration of that P0/P1 call and removed before Core
+captures the candidate. Skipped capture preserves the caller's tracked files;
+only the role-local dependency copies are optional, and the caller's original
+checkout is never changed.
+
+Package-manager and environment configuration (for example `.npmrc` and `.env`
+files) is excluded by name and is never read, hashed or copied. No network
+access, package installation, lifecycle script or private credential is used.
+`--no-dependency-materialization` disables the whole feature for the hosted
+suite, including capture and the per-stage report. `benchmark`, unhosted
+run-json and ordinary direct `--lh` runs are unchanged.
 
 ## Configuration
 

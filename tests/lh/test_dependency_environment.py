@@ -23,9 +23,15 @@ from jiuwenswarm.lh.dependency_environment import (
     DependencyScope,
     capture_dependency_input,
     dependency_scope_for,
+    descriptor_cleanup_available,
 )
 from jiuwenswarm.lh.run_json import parse_lh_arguments
 from jiuwenswarm.pact_core.checkpoint import CheckpointStore
+
+_REQUIRES_DESCRIPTOR_CLEANUP = pytest.mark.skipif(
+    not descriptor_cleanup_available(),
+    reason="descriptor-anchored dependency cleanup is unavailable on this platform",
+)
 
 LOCK = """lockfileVersion: '9.0'
 
@@ -165,6 +171,7 @@ def capture(arena: Path, tmp_path: Path, **overrides) -> dict[str, object]:
     )
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_capture_detaches_every_root_and_keeps_the_original_caller_unchanged(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -184,6 +191,7 @@ def test_capture_detaches_every_root_and_keeps_the_original_caller_unchanged(tmp
     assert (Path(result["input_dir"]) / "roots/node_modules/offline-ui").is_symlink()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_role_gets_private_copy_and_workspace_link_uses_candidate_source(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -215,6 +223,7 @@ def test_role_gets_private_copy_and_workspace_link_uses_candidate_source(tmp_pat
     assert not (checkout / "packages/app/node_modules").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_unclaimed_outer_workspace_rejects_the_whole_group(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -237,6 +246,7 @@ def test_unclaimed_outer_workspace_rejects_the_whole_group(tmp_path):
         assert not (checkout / "node_modules").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_unclaimed_missing_manifest_and_unusable_root_reject_the_group(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -252,6 +262,7 @@ def test_unclaimed_missing_manifest_and_unusable_root_reject_the_group(tmp_path)
 
 
 @pytest.mark.parametrize("mutation", ["marker", "install-lock", "stale-lock", "root-manifest", "not-pnpm"])
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_unqualified_root_metadata_skips_the_group(tmp_path, mutation):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -282,6 +293,7 @@ def test_unqualified_root_metadata_skips_the_group(tmp_path, mutation):
 
 
 @pytest.mark.parametrize("relative", ["node_modules", "packages/app/node_modules"])
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_tracked_source_inside_dependency_root_is_preserved_on_rejection(tmp_path, relative):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -303,6 +315,7 @@ def test_tracked_source_inside_dependency_root_is_preserved_on_rejection(tmp_pat
     assert (checkout / sentinel).read_text() == "original-sentinel\n"
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_mid_capture_error_restores_arena_and_tracked_fallback(tmp_path, monkeypatch):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -326,6 +339,7 @@ def test_mid_capture_error_restores_arena_and_tracked_fallback(tmp_path, monkeyp
     assert (checkout / "packages/app/value.js").read_bytes() == tracked_before
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_unrestorable_capture_rollback_raises_integrity_error(tmp_path, monkeypatch):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -368,6 +382,7 @@ def test_run_json_capture_propagates_integrity_failure(tmp_path, monkeypatch):
         run_json_module._capture_hosted_dependencies(options, tmp_path / "scratch", budget)
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_nested_only_installation_is_rejected_without_a_top_level_root(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -386,6 +401,7 @@ def test_nested_only_installation_is_rejected_without_a_top_level_root(tmp_path)
         assert not (checkout / "packages/app/node_modules").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_qualified_normal_installation_keeps_the_top_level_root(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -398,6 +414,7 @@ def test_qualified_normal_installation_keeps_the_top_level_root(tmp_path):
     assert (Path(result["input_dir"]) / "roots/node_modules/.modules.yaml").is_file()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_candidate_manifest_drift_skips_both_roots_without_using_p1_identity(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -418,6 +435,7 @@ def test_candidate_manifest_drift_skips_both_roots_without_using_p1_identity(tmp
         assert not (checkout / "packages/app/node_modules").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_added_and_deleted_manifest_identity_is_detected(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -433,6 +451,7 @@ def test_added_and_deleted_manifest_identity_is_detected(tmp_path):
         assert not (checkout / "node_modules").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_partial_install_rolls_back_every_created_root(tmp_path, monkeypatch):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -454,6 +473,7 @@ def test_partial_install_rolls_back_every_created_root(tmp_path, monkeypatch):
         assert not (checkout / "packages/app/node_modules").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_writer_error_still_removes_every_root(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -470,6 +490,7 @@ def test_writer_error_still_removes_every_root(tmp_path):
     assert not (checkout / "packages/app/node_modules").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_worker_removed_roots_are_clean_and_replaced_ancestor_is_fatal(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -497,6 +518,7 @@ def test_worker_removed_roots_are_clean_and_replaced_ancestor_is_fatal(tmp_path)
     assert not (external / "app").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_genuinely_removed_ancestor_counts_as_clean(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -512,6 +534,7 @@ def test_genuinely_removed_ancestor_counts_as_clean(tmp_path):
     assert not (checkout / "packages").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_renamed_root_aborts_and_preserves_the_developer_tree(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -533,6 +556,7 @@ def test_renamed_root_aborts_and_preserves_the_developer_tree(tmp_path):
     assert not (checkout / "node_modules").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_renamed_ancestor_aborts_and_preserves_the_developer_tree(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -553,6 +577,7 @@ def test_renamed_ancestor_aborts_and_preserves_the_developer_tree(tmp_path):
     assert (checkout / "node_modules").is_dir()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_aborted_work_with_a_renamed_root_closes_owned_descriptors(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -571,6 +596,7 @@ def test_aborted_work_with_a_renamed_root_closes_owned_descriptors(tmp_path):
     assert (moved / "dep/index.js").is_file()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_replaced_root_directory_is_not_deleted(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -589,6 +615,7 @@ def test_replaced_root_directory_is_not_deleted(tmp_path):
     assert (checkout / "node_modules/developer.txt").read_text() == "preserve me\n"
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_replaced_root_symlink_is_not_followed(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -613,6 +640,7 @@ def test_replaced_root_symlink_is_not_followed(tmp_path):
 
 
 @pytest.mark.parametrize("role", ["P0", "P1"])
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_dirty_p0_p1_cleanup_keeps_the_prior_checkpoint_and_publishes_nothing(tmp_path, role):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -642,6 +670,7 @@ def test_dirty_p0_p1_cleanup_keeps_the_prior_checkpoint_and_publishes_nothing(tm
     assert (checkout / "node_modules-renamed").is_dir()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_byte_cap_and_deadline_never_materialize(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -712,6 +741,7 @@ def test_opt_out_is_accepted_by_the_run_json_lh_parser_and_disables_the_scope(tm
         assert enabled.report()["status"] == "skipped"
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_disabled_scope_is_a_noop_and_writes_no_report(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -723,6 +753,7 @@ def test_disabled_scope_is_a_noop_and_writes_no_report(tmp_path):
         assert not (checkout / "node_modules").exists()
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_promotion_after_candidate_removes_gitignore_stays_clean(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)
@@ -747,6 +778,7 @@ def test_promotion_after_candidate_removes_gitignore_stays_clean(tmp_path):
     assert store.workspace_identity().workspace_tree == checkpoint.tree
 
 
+@_REQUIRES_DESCRIPTOR_CLEANUP
 def test_p1_copy_sees_the_committed_p0_candidate_edit(tmp_path):
     repo = make_repo(tmp_path)
     install_modules(repo)

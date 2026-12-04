@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -17,8 +18,11 @@ from jiuwenswarm.lh.dependency_environment import (
 )
 
 _DIR_FD_FUNCTIONS = (os.open, os.stat, os.unlink, os.rmdir)
+# Probe-derived baseline for capability-missing fallback tests only.  The hard
+# native anchor below skips on platform alone, never on this probe.
 _BASELINE = descriptor_cleanup_available()
 _SKIP_REASON = "descriptor-anchored dependency cleanup is unavailable on this platform"
+_SUPPORTED_NATIVE_PLATFORM = sys.platform.startswith(("linux", "darwin"))
 
 
 def _make_arena(tmp_path: Path) -> Path:
@@ -121,12 +125,45 @@ def test_missing_platform_flags_skip_before_arena_mutation(tmp_path, monkeypatch
     _assert_skipped_without_mutation(tmp_path, _make_arena(tmp_path))
 
 
-@pytest.mark.skipif(
-    not sys.platform.startswith(("linux", "darwin")),
-    reason="ordinary Linux and Darwin are the supported native/hosted platforms",
-)
-def test_supported_linux_and_darwin_keep_real_function_capabilities():
+def test_unavailable_descriptor_cleanup_always_falls_back_without_mutation(tmp_path, monkeypatch):
+    # This fallback must hold on every platform, including Windows and partial POSIX.
+    monkeypatch.setattr(dependency_environment, "descriptor_cleanup_available", lambda: False)
+    _assert_skipped_without_mutation(tmp_path, _make_arena(tmp_path))
+
+
+def _assert_native_os_capabilities() -> None:
+    # Ordinary native Linux and Darwin expose the full descriptor contract.
     assert all(function in os.supports_dir_fd for function in _DIR_FD_FUNCTIONS)
     assert os.listdir in os.supports_fd
     assert os.stat in os.supports_follow_symlinks
-    assert descriptor_cleanup_available() is True
+    assert getattr(os, "O_DIRECTORY", 0)
+    assert getattr(os, "O_NOFOLLOW", 0)
+
+
+def _assert_native_descriptor_contract(probe: Callable[[], bool]) -> None:
+    _assert_native_os_capabilities()
+    assert probe() is True, "descriptor cleanup probe returned False on a supported native platform"
+
+
+@pytest.mark.skipif(
+    not _SUPPORTED_NATIVE_PLATFORM,
+    reason="ordinary Linux and Darwin are the supported native platforms",
+)
+def test_supported_linux_and_darwin_keep_real_function_capabilities():
+    # The skip condition deliberately ignores the production probe: a probe
+    # regression must fail this anchor instead of skipping it (and every
+    # positive hydration fixture that depends on the probe) on supported CI.
+    _assert_native_descriptor_contract(dependency_environment.descriptor_cleanup_available)
+
+
+@pytest.mark.skipif(
+    not _SUPPORTED_NATIVE_PLATFORM,
+    reason="ordinary Linux and Darwin are the supported native platforms",
+)
+def test_supported_native_anchor_fails_when_production_probe_is_permanently_false(monkeypatch):
+    # Concrete negative control: the ordinary OS capabilities are present, so a
+    # permanently False production probe must fail the same anchor.
+    _assert_native_os_capabilities()
+    monkeypatch.setattr(dependency_environment, "descriptor_cleanup_available", lambda: False)
+    with pytest.raises(AssertionError, match="descriptor cleanup probe returned False"):
+        test_supported_linux_and_darwin_keep_real_function_capabilities()
