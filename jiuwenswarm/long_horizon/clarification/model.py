@@ -49,7 +49,8 @@ from .validation import (
 )
 from .verification import (
     PUBLIC_VERIFICATION_INSTRUCTIONS, PUBLIC_VERIFICATION_REVIEW_INSTRUCTIONS,
-    PublicVerification, json_digest, referenced_public_tests, validate_public_workspace_dependencies,
+    PublicVerification, json_digest, referenced_public_test_paths, referenced_public_tests,
+    validate_public_workspace_dependencies,
 )
 
 ResponseT = TypeVar("ResponseT", bound=BaseModel)
@@ -326,6 +327,25 @@ def _public_target_digest(root: Path, value: str, *, reference: bool = False) ->
         return hashlib.sha256(target[1].read_bytes()).hexdigest()
     except OSError:
         return None
+
+
+def _referenced_public_test_files(root: Path, command: str) -> tuple[str, ...]:
+    """Name the public file that each test reference of ``command`` denotes.
+
+    A reference that spells out the path of a public file of the frozen view
+    denotes that file, which keeps a nested test apart from a namesake
+    elsewhere. Any other reference keeps its ``tests/`` tail.
+    """
+    denoted: dict[str, None] = {}
+    for written in referenced_public_test_paths(command):
+        name = written[-1]
+        for candidate in written[:-1]:
+            target = _public_target(root, candidate, reference=True)
+            if target is not None:
+                name = target[0]
+                break
+        denoted[name] = None
+    return tuple(denoted)
 
 
 def _public_candidates(
@@ -1999,10 +2019,11 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                             validate(value)
                         value.validate_generated_commands()
                         unread_tests: list[str] = []
+                        public_root = snapshot_workspace(self.snapshot)
                         for check in value.checks:
                             validate_public_workspace_dependencies(check.command)
                             unread_tests.extend(
-                                path for path in referenced_public_tests(check.command)
+                                path for path in _referenced_public_test_files(public_root, check.command)
                                 if path not in paths
                             )
                         if unread_tests:

@@ -474,13 +474,26 @@ _EXECUTION_ATTRIBUTES = frozenset(
 )
 
 
-def referenced_public_tests(command: str) -> set[str]:
+# The characters of one directory or file name in a test reference.
+_TEST_SEGMENT_CHARACTERS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
+)
+# Leading directories are restored within this many characters, the longest
+# POSIX file path; a longer written path keeps only its nearest directories.
+_TEST_PATH_LIMIT = 4096
+
+
+def referenced_public_test_paths(command: str) -> list[tuple[str, ...]]:
     """Keep test dispatch references, without treating inline data fixtures as test invocations.
 
     This is an evidence guard, not a shell/Python security analyzer. Unknown heredoc
     shapes, parse failures and scripts using dispatch/reflection retain the previous
     conservative whole-script check. A simple artifact parser may legitimately use
     nonexistent test filenames in synthetic diff fixtures without executing them.
+
+    Each reference lists the paths it may name, longest first: the path as written,
+    then that path without its leading directories one at a time, down to the
+    ``tests/`` tail. The caller decides which of them is a public file.
     """
 
     def exclude_data_program(match: re.Match[str]) -> str:
@@ -510,7 +523,28 @@ def referenced_public_tests(command: str) -> set[str]:
         return match["header"] + match["tag"]
 
     inspected_command = _PYTHON_HEREDOC.sub(exclude_data_program, command)
-    return set(re.findall(r"\btests?/[A-Za-z0-9_./-]+\.py\b", inspected_command))
+    references: dict[tuple[str, ...], None] = {}
+    for match in re.finditer(r"\btests?/[A-Za-z0-9_./-]+\.py\b", inspected_command):
+        floor = max(0, match.end() - _TEST_PATH_LIMIT)
+        start = match.start()
+        while start > floor and (
+            inspected_command[start - 1] == "/"
+            or inspected_command[start - 1] in _TEST_SEGMENT_CHARACTERS
+        ):
+            start -= 1
+        # A longer written path begins where a directory name begins.
+        written = [
+            inspected_command[index:match.end()]
+            for index in range(start, match.start())
+            if index == 0 or inspected_command[index - 1] not in _TEST_SEGMENT_CHARACTERS
+        ]
+        references[(*written, match[0])] = None
+    return list(references)
+
+
+def referenced_public_tests(command: str) -> set[str]:
+    """Return the ``tests/`` tail of each test dispatch reference."""
+    return {paths[-1] for paths in referenced_public_test_paths(command)}
 
 
 _SHELL_SCRIPT = re.compile(r"""(?:/bin/)?(?:bash|sh)\s+<<\s*(['"])(\w+)\1""")
