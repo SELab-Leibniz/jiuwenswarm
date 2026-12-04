@@ -86,6 +86,14 @@ def build_parser(prog: str = "jiuwenswarm --lh") -> argparse.ArgumentParser:
         help="Allow one evidence-bound fresh Jiuwen Worker call within the original trial budget; default off",
     )
     parser.add_argument("--snapshot-max-total-bytes", type=int, default=DEFAULT_SNAPSHOT_MAX_TOTAL_BYTES)
+    parser.add_argument(
+        "--no-dependency-materialization",
+        action="store_true",
+        help=(
+            "Hosted suite only: never materialize the prepared arena's ignored pnpm "
+            "dependency roots into writer checkouts"
+        ),
+    )
     parser.add_argument("--max-role-calls", type=int, help="Explicit hard spending cap for role calls (default: no cap)")
     turns = parser.add_mutually_exclusive_group()
     turns.add_argument("--max-stalled-turns", "--max-turns", dest="max_turns", type=int,
@@ -198,6 +206,10 @@ def arguments_from_namespace(options: argparse.Namespace) -> Any:
         clarification_budget_ratio_explicit=bool(
             getattr(options, "clarification_budget_ratio_explicit", False)
         ),
+        dependency_materialization=not bool(
+            getattr(options, "no_dependency_materialization", False)
+        ),
+        dependency_capture=getattr(options, "dependency_capture", None),
         retry_unchanged_draft=options.retry_unchanged_draft,
         max_role_calls=options.max_role_calls,
         max_turns=options.max_turns,

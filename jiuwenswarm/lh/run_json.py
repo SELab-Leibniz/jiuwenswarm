@@ -39,6 +39,12 @@ from jiuwenswarm.channels.process_cli.protocol import (
     RuntimeErrorInfo,
 )
 
+from .dependency_environment import (
+    CAPTURE_SCHEMA,
+    DependencyIntegrityError,
+    capture_dependency_input,
+    descriptor_cleanup_available,
+)
 from .publication import apply_candidate, caller_tracked, git_env
 from .public_review import sanitize_review_diagnostics
 from .runtime_error_diagnostics import sanitize_runtime_error_category
@@ -437,6 +443,45 @@ def _clock_payload(budget: DeadlineBudget) -> dict[str, Any]:
     }
 
 
+def _capture_hosted_dependencies(
+    options: argparse.Namespace, scratch_path: Path, budget: DeadlineBudget
+) -> dict[str, object] | None:
+    """Detach ignored pnpm roots from the disposable arena before Core starts.
+
+    Only the approved hosted native suite opts in.  Benchmark, ordinary direct
+    ``--lh``, unhosted run-json and the explicit opt-out keep their original
+    behavior and produce no dependency report.
+    """
+    if (
+        bool(getattr(options, "no_dependency_materialization", False))
+        or getattr(options, "workflow", "") != "suite"
+        or not bool(getattr(options, "hosted_run_json", False))
+        or not descriptor_cleanup_available()
+    ):
+        return None
+    try:
+        capture = capture_dependency_input(
+            options.workdir,
+            scratch_path / "dependency-input",
+            max_total_bytes=options.snapshot_max_total_bytes,
+            deadline=budget.deadline_unix,
+        )
+    except DependencyIntegrityError:
+        # The arena could not be restored after a partial move.  Starting Core
+        # from that partial tree would silently lose source, so fail the run.
+        raise
+    except Exception as exc:  # The feature is optional; never fail the run here.
+        return {
+            "schema": CAPTURE_SCHEMA,
+            "status": "skipped",
+            "reason": f"dependency capture failed: {exc}"[:500],
+            "input_dir": None,
+            "roots": [],
+            "identity": {},
+        }
+    return None if capture.get("status") == "empty" else capture
+
+
 async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter) -> OneShotRunResult:
     from .cli import _complete_options, arguments_from_namespace, outcome_exit_code, run_controller
 
@@ -479,6 +524,7 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
         scratch_path = Path(scratch)
         options.workdir = prepare_arena(target, scratch_path)
         baseline = _git(options.workdir, "rev-parse", "HEAD^{tree}").stdout.strip()
+        options.dependency_capture = _capture_hosted_dependencies(options, scratch_path, budget)
         options.prompt = run_input.input
         if options.output is None:
             options.output = Path(tempfile.gettempdir()) / "jiuwenswarm-lh" / f"{options.task_id}-{options.trial_id}"

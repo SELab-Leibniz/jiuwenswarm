@@ -28,6 +28,7 @@ from .budget_boundary import BudgetedAdapter
 from .budget_origin import validate_cutoff
 from .capacity import model_content_limit
 from .confirmed_behavior import CONFIRMED_BEHAVIOR_CHECK
+from .dependency_environment import DependencyIntegrityError, dependency_scope_for
 from .evidence import contained, sha256_bytes
 from .localization import localize_suite
 from .planning_checkpoint import PlanningCheckpointError
@@ -718,15 +719,24 @@ def _run_repair_bounded(
         artifact_dir = handle.artifact_dir
         before = len(wrapped.results)
         try:
-            result = wrapped.run_turn(
-                TurnRequest(
-                    role="worker",
-                    prompt=attempt_prompt,
-                    workdir=handle.workdir,
-                    timeout_seconds=controller._args.turn_timeout_seconds,
-                    artifact_dir=artifact_dir,
-                )
+            dependency = dependency_scope_for(
+                controller, runtime, handle, role="P1", deadline=deadline, clock=budget.clock
             )
+            try:
+                with dependency:
+                    result = wrapped.run_turn(
+                        TurnRequest(
+                            role="worker",
+                            prompt=attempt_prompt,
+                            workdir=handle.workdir,
+                            timeout_seconds=controller._args.turn_timeout_seconds,
+                            artifact_dir=artifact_dir,
+                        )
+                    )
+            except DependencyIntegrityError as exc:
+                controller._reset_dependency_failure(runtime, state, handle, role="P1", exc=exc)
+                raise
+            dependency_report = dependency.report()
             if controller._adapters[0].budget_failure == "TurnBudgetExhausted":
                 controller._raise_native_turn_refusal(window, budget)
             if len(wrapped.results) == before:
@@ -878,8 +888,13 @@ def _run_repair_bounded(
         turn_root=turn_root,
         stage="p1",
         receipt=receipt,
-        metadata={"work_id": state.work_id, "source": "separate P1 repair after S0 clarification"},
+        metadata={
+            "work_id": state.work_id,
+            "source": "separate P1 repair after S0 clarification",
+        },
     )
+    if dependency_report is not None:
+        record["dependency_environment"] = dependency_report
     controller._pending_seal_seconds = max(0.0, budget.clock() - seal_started)
     state = register_suite_checks(runtime, state)
     # Registering methods invalidates Core's previous verification. Check the
@@ -1381,15 +1396,24 @@ def _run_repair_legacy(
     handle = runtime.begin_execution(state.work_id, expected_revision=state.revision, context=prompt, draft=True)
     wrapped = BudgetedAdapter(controller._adapters[0], budget, purpose="implementation", deadline=deadline)
     try:
-        result = wrapped.run_turn(
-            TurnRequest(
-                role="worker",
-                prompt=prompt,
-                workdir=handle.workdir,
-                timeout_seconds=controller._args.turn_timeout_seconds,
-                artifact_dir=handle.artifact_dir,
-            )
+        dependency = dependency_scope_for(
+            controller, runtime, handle, role="P1", deadline=deadline, clock=budget.clock
         )
+        try:
+            with dependency:
+                result = wrapped.run_turn(
+                    TurnRequest(
+                        role="worker",
+                        prompt=prompt,
+                        workdir=handle.workdir,
+                        timeout_seconds=controller._args.turn_timeout_seconds,
+                        artifact_dir=handle.artifact_dir,
+                    )
+                )
+        except DependencyIntegrityError as exc:
+            controller._reset_dependency_failure(runtime, state, handle, role="P1", exc=exc)
+            raise
+        dependency_report = dependency.report()
         if controller._adapters[0].budget_failure == "TurnBudgetExhausted":
             controller._raise_native_turn_refusal(window, budget)
         graph_consumption = []
@@ -1444,8 +1468,13 @@ def _run_repair_legacy(
         turn_root=turn_root,
         stage="p1",
         receipt=receipt,
-        metadata={"work_id": state.work_id, "source": "separate P1 repair after S0 clarification"},
+        metadata={
+            "work_id": state.work_id,
+            "source": "separate P1 repair after S0 clarification",
+        },
     )
+    if dependency_report is not None:
+        record["dependency_environment"] = dependency_report
     controller._pending_seal_seconds = max(0.0, budget.clock() - seal_started)
     state = register_suite_checks(runtime, state)
     handoff = controller._artifacts.evidence_checkpoint(

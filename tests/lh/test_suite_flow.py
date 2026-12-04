@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -23,7 +24,9 @@ from jiuwenswarm.pact_core.schemas import AdapterProbe, TurnResult
 
 from jiuwenswarm.lh import BenchmarkArguments, Capabilities, ExecutionBinding, LongHorizonBenchmark
 from jiuwenswarm.lh.cli import arguments_from_namespace, build_parser
+from jiuwenswarm.lh.dependency_environment import capture_dependency_input
 from jiuwenswarm.lh.plugins.generic import GenericPlugin
+from jiuwenswarm.lh.run_json import prepare_arena
 from jiuwenswarm.lh.suite import _suite_shell_command, register_suite_checks
 
 TASK = "Create greeting.txt containing hello. Preserve existing behavior.\n"
@@ -252,12 +255,12 @@ def trial(tmp_path, git_repo_factory, **changes):
     )
 
 
-def plugin(calls, **agent_options):
+def plugin(calls, *, agent_factory=SuiteAgent, **agent_options):
     value = GenericPlugin(
         name="third-agent",
         capabilities=Capabilities(True, True, True, True),
         resolve=lambda workspace, args: ExecutionBinding("fixture-suite-v1", {"runtime": "scripted-suite"}),
-        adapter_factory=lambda role, **kwargs: SuiteAgent(role, calls, **agent_options),
+        adapter_factory=lambda role, **kwargs: agent_factory(role, calls, **agent_options),
     )
 
     async def memory(context, task):
@@ -293,6 +296,62 @@ async def test_shared_suite_restores_p1_planning_recall_and_localization_before_
         report["long_horizon"]["stages"]["handoff"]["candidate_tree"]
         == report["long_horizon"]["stages"]["p1"]["candidate_tree"]
     )
+
+
+@pytest.mark.asyncio
+async def test_hosted_suite_dependency_parity_survives_candidate_removed_ignore(tmp_path, git_repo_factory):
+    workspace = git_repo_factory(tmp_path / "pnpm-workspace")
+    lock = (
+        "lockfileVersion: '9.0'\n"
+        "importers:\n"
+        "  .:\n"
+        "    dependencies: {}\n"
+        "  packages/app:\n"
+        "    dependencies: {}\n"
+    )
+    (workspace / "package.json").write_text(
+        json.dumps({"name": "root", "private": True, "packageManager": "pnpm@9.0.0"}) + "\n"
+    )
+    (workspace / "pnpm-lock.yaml").write_text(lock)
+    (workspace / "pnpm-workspace.yaml").write_text("packages:\n  - packages/*\n")
+    (workspace / "packages/app").mkdir(parents=True)
+    (workspace / "packages/app/package.json").write_text('{"name":"@acme/app"}\n')
+    (workspace / ".gitignore").write_text("node_modules/\n")
+    subprocess.run(["git", "add", "."], cwd=workspace, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "pnpm workspace"], cwd=workspace, check=True, capture_output=True)
+    modules = workspace / "node_modules"
+    (modules / ".pnpm").mkdir(parents=True)
+    (modules / ".modules.yaml").write_text("layoutVersion: 5\n")
+    (modules / ".pnpm/lock.yaml").write_text(lock)
+    (modules / "dep").mkdir()
+    (modules / "dep/index.js").write_text('module.exports = "installed";\n')
+    arena = prepare_arena(workspace, tmp_path / "arena")
+    captured = capture_dependency_input(arena, tmp_path / "dependency-input")
+
+    class RemoveIgnore(SuiteAgent):
+        def run_turn(self, request):
+            result = super().run_turn(request)
+            if self.role == "worker":
+                ignore = request.workdir / ".gitignore"
+                ignore.unlink(missing_ok=True)
+                (request.workdir / ".gitignore-deleted.txt").write_text("candidate removed ignore\n")
+            return result
+
+    args = replace(
+        trial(tmp_path, git_repo_factory),
+        workdir=arena,
+        hosted_run_json=True,
+        dependency_capture=captured,
+    )
+    calls: list[tuple[str, Path, str]] = []
+    outcome = await LongHorizonBenchmark(args, plugin=plugin(calls, agent_factory=RemoveIgnore)).run()
+    report = json.loads(outcome.selection.read_text())
+    assert not outcome.internal_failure, report["internal_failure"]
+    assert report["internal_accepted"] and report["delivered"]
+    assert not (arena / ".gitignore").exists()
+    assert (workspace / "node_modules").is_dir()
+    assert report["long_horizon"]["p0"]["dependency_environment"]["status"] == "clean"
+    assert report["long_horizon"]["stages"]["p1"]["dependency_environment"]["status"] == "clean"
 
 
 @pytest.mark.asyncio

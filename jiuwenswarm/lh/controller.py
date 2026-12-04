@@ -78,6 +78,7 @@ from .capacity import (
 )
 from .check_outputs import read_check_outputs
 from .checkpoint_guard import CandidateTooLarge, ControllerMemoryPressure, sha256_file
+from .dependency_environment import DependencyIntegrityError, dependency_scope_for
 from .control_policy import PhasePolicy, TurnWindowSpent, official_residual
 from .early_acceptance_audit import (
     SCHEMA as EARLY_AUDIT_SCHEMA,
@@ -369,6 +370,11 @@ class BenchmarkArguments:
     # cannot distinguish the built-in default from an explicit equal value.
     hosted_run_json: bool = False
     clarification_budget_ratio_explicit: bool = False
+    # Hosted-suite only.  ``dependency_capture`` is produced once from the
+    # disposable prepared arena by the run-json entry before Core starts; it is
+    # never produced from a P0/P1 candidate.
+    dependency_materialization: bool = True
+    dependency_capture: dict[str, object] | None = None
     retry_unchanged_draft: bool = False
     cutoff_at_unix: float | None = None
     external_prompt_verbatim: str | None = None
@@ -465,6 +471,10 @@ class BenchmarkArguments:
             raise RuntimeContractError("clarification ratio provenance must be boolean")
         if not isinstance(self.retry_unchanged_draft, bool):
             raise RuntimeContractError("retry_unchanged_draft must be boolean")
+        if not isinstance(self.dependency_materialization, bool):
+            raise RuntimeContractError("dependency_materialization must be boolean")
+        if self.dependency_capture is not None and not isinstance(self.dependency_capture, dict):
+            raise RuntimeContractError("dependency_capture must be a capture record or null")
         for name in ("review_diagnosis_limit", "review_acceptance_limit"):
             value = getattr(self, name)
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
@@ -3367,6 +3377,28 @@ class LongHorizonBenchmark:
             )
         return state, ran
 
+    def _reset_dependency_failure(
+        self,
+        runtime: WorkRuntime,
+        state: WorkSnapshot,
+        handle: Any,
+        *,
+        role: str,
+        exc: DependencyIntegrityError,
+    ) -> None:
+        """Close the unstarted/failed Core operation before a dirty capture."""
+        try:
+            handle.close()
+            runtime.reset_operation(
+                state.work_id,
+                expected_revision=state.revision,
+                reason=f"{role} dependency cleanup was not confirmed",
+                executor_stopped=True,
+            )
+        except Exception as reset_exc:
+            exc.add_note(f"Core operation could not be reset after {role} dependency failure: {reset_exc!r}")
+            raise DependencyIntegrityError(str(exc)) from exc
+
     def _run_p0(
         self,
         runtime: WorkRuntime,
@@ -3406,15 +3438,24 @@ class LongHorizonBenchmark:
         handle = runtime.begin_execution(state.work_id, expected_revision=state.revision, context=prompt, draft=True)
         wrapped = BudgetedAdapter(self._adapters[0], budget, purpose="implementation", deadline=deadline)
         try:
-            result = wrapped.run_turn(
-                TurnRequest(
-                    role="worker",
-                    prompt=prompt,
-                    workdir=handle.workdir,
-                    timeout_seconds=self._args.turn_timeout_seconds,
-                    artifact_dir=handle.artifact_dir,
-                )
+            dependency = dependency_scope_for(
+                self, runtime, handle, role="P0", deadline=deadline, clock=budget.clock
             )
+            try:
+                with dependency:
+                    result = wrapped.run_turn(
+                        TurnRequest(
+                            role="worker",
+                            prompt=prompt,
+                            workdir=handle.workdir,
+                            timeout_seconds=self._args.turn_timeout_seconds,
+                            artifact_dir=handle.artifact_dir,
+                        )
+                    )
+            except DependencyIntegrityError as exc:
+                self._reset_dependency_failure(runtime, state, handle, role="P0", exc=exc)
+                raise
+            dependency_report = dependency.report()
             if self._adapters[0].budget_failure == "TurnBudgetExhausted":
                 self._raise_native_turn_refusal(window, budget)
             executed = wrapped.stopped is None
@@ -3473,6 +3514,8 @@ class LongHorizonBenchmark:
                     last_worker_status=result.status,
                 )
             p0 = {"status": result.status, "executed": executed, "stopped": wrapped.stopped}
+            if dependency_report is not None:
+                p0["dependency_environment"] = dependency_report
             if self._args.retry_unchanged_draft and not unchanged_draft_retry:
                 # Native call records keep only timeout_seconds, not the full
                 # purpose deadline. Persist the absolute cutoff with the P0
