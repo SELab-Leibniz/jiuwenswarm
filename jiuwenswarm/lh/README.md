@@ -129,6 +129,10 @@ accepted 发布时钟，partial 发布不受该 JSON 时钟的 hard 约束，控
 `applied_files` 推断任务是否有改动——幂等候选可能已经存在，因而返回空的 changed 路径但仍有任务改动。
 partial 候选的 `verified_workspace_tree` 仍为 `null`，也不会被标记为已验收；核对失败、超时或取消时整键省略。
 
+控制器以内部失败结束，且能导出的唯一封存候选与 S0 完全相同时，没有可交付的改动：`outcome.candidate_available`
+为 false，不执行发布，`publication` 整键省略，退出码仍为 3，`selection.json` 的 `export_status` 为
+`exported_without_task_changes`。已封存且不同于 S0 的候选在失败停止时照常发布；非失败停止的行为不变。
+
 `lh.finished` 还可能带有三个其它可选诊断，均使用封闭取值，字段不适用时整键省略。顶层的
 `runtime_error_category` 仅在 `internal_failure` 为 true 且最先捕获的异常仍决定最终 `runtime_error`
 时出现，其六个固定标签为 `pact_state`、`pact_contract`、`timeout`、`os_error`、`subprocess` 和

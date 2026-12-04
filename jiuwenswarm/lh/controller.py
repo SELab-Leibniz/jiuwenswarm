@@ -5910,6 +5910,17 @@ class LongHorizonBenchmark:
                     )
                 except Exception as exc:
                     final_stage = {"stage": "final", "status": "capture_failed", "detail": str(exc)[:1000]}
+        if (
+            invocation.failure is not None
+            and export is not None
+            and export.receipt is not None
+            and _exports_unchanged_source(export.receipt)
+        ):
+            # A failed stop that sealed no task change has nothing to deliver.
+            # The receipt stays in the report as evidence, but the unchanged
+            # source is neither an available candidate nor handed to publication.
+            self._candidate_available = False
+            export_status = "exported_without_task_changes"
         payload = self._report(
             state=state,
             output=output,
@@ -6446,6 +6457,17 @@ def _public_passed(state: WorkSnapshot) -> bool:
         state.verification.status == "passed"
         or (state.verification.status == "unavailable" and state.policy.allow_unverified)
     )
+
+
+def _exports_unchanged_source(receipt: ExportReceipt) -> bool:
+    """Return whether a sealed export carries the Work's source tree unchanged.
+
+    This is the comparison publication makes between the selected tree and the
+    caller baseline. A receipt without a recorded source tree is never treated
+    as unchanged.
+    """
+    source_tree = receipt.source_basis.get("workspace_tree")
+    return isinstance(source_tree, str) and bool(source_tree) and receipt.candidate.tree == source_tree
 
 
 def _acceptance_blocked_only_by_questions(state: WorkSnapshot) -> bool:

@@ -111,6 +111,14 @@ The block appears only after successful verification and is never inferred from
 present. Partial candidates keep a null `verified_workspace_tree` and are not
 marked accepted; a failed, timed-out or cancelled verification omits the block.
 
+When the controller ends with an internal failure and the only sealed candidate
+it can export is the unchanged S0, there is nothing to deliver:
+`outcome.candidate_available` is false, publication is not attempted and
+`publication` is omitted, the exit code stays 3, and `export_status` in
+`selection.json` is `exported_without_task_changes`. A sealed candidate that
+differs from S0 is still published on a failed stop, and stops that are not
+failures are unchanged.
+
 When a mandatory public review is closed, the same event adds a
 `public_review` block that has fixed baseline keys (schema, phase, stop class,
 original 1-based ordinal, completed/required counts and supplement counters)
