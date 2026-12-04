@@ -93,6 +93,29 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Keep the original baseline unchanged', request['input'])
         self.assertEqual(self.metadata()['workspace'], str(self.workspace))
 
+    async def test_guidance_reaches_fake_native_subprocess_only_for_writable_roles(self):
+        """The fake executable receives the prompt built from the caller's role."""
+        guidance = _PUBLIC_REGRESSION_CHECK_GUIDANCE
+        for read_only, expected in ((True, 0), (False, 1)):
+            with self.subTest(read_only=read_only):
+                worker = self.worker(f"""
+                expected = {expected}
+                guidance = {guidance!r}
+                received = request['input'].count(guidance)
+                assert received == expected, received
+                emit(result(output=str(received)))
+                """)
+                worker.benchmark_source_root = self.root / 'original-source'
+                output_dir = self.root / f'stage-guidance-{expected}'
+                result = await worker.run(
+                    stage='test', prompt='inspect task', workspace=self.workspace,
+                    output_dir=output_dir, read_only=read_only)
+                request = json.loads((output_dir / 'request.json').read_text())
+                self.assertEqual(request['input'].count(guidance), expected)
+                self.assertEqual(result.final_text, str(expected))
+                metadata = json.loads((output_dir / 'metadata.json').read_text())
+                self.assertEqual(metadata['read_only'], read_only)
+
     async def test_guard_receipt_failure_rejects_native_success_and_preserves_candidate(self):
         """Real transport/audit with controller setup stubbed, without UID isolation."""
         tests = self.workspace / "tests"
@@ -869,6 +892,35 @@ class BenchmarkPromptGuidanceTests(unittest.TestCase):
             "Leave controller-owned namespace guard entries untouched",
         ):
             self.assertIn(clause, text)
+
+    def test_guidance_scopes_withdrawal_and_reports_both_outcomes(self):
+        guidance = " ".join(_PUBLIC_REGRESSION_CHECK_GUIDANCE.split())
+        for clause in (
+            "If that placement is not writable or is not permitted",
+            "otherwise run only the new case with the project runner where supported. In both "
+            "cases report the project suite outcome and the new case outcome separately, including "
+            "when either is unavailable or not run.",
+            "If the new check cannot build or collect only because of where it is placed or how "
+            "its own files are set up, it has not run and is not a failed check: use an accessible "
+            "interface without weakening the check, or withdraw only that check's files that you "
+            "added and that are absent from the frozen source baseline, and state why.",
+            "Treat a missing external dependency or tool as unavailable or not run, not as a "
+            "layout error.",
+            "For any other failure, including a product or compile failure or one whose cause is "
+            "unclear, keep the check and report the failure; do not copy existing tests, weaken a "
+            "check or mark it skipped.",
+        ):
+            with self.subTest(clause=clause):
+                self.assertEqual(guidance.count(clause), 1)
+        for stale in (
+            "not writable or legal",
+            "test layout or setup",
+            "withdraw only files you added",
+            "Keep and report a suspected product or compile failure",
+            "where supported, and report",
+        ):
+            with self.subTest(stale=stale):
+                self.assertNotIn(stale, guidance)
 
 
 class ToolNormalizationTests(unittest.TestCase):
