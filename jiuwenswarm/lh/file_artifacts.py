@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,12 @@ class Admission:
         self.adapter_id, self.stop_requested = adapter_id, stop_requested
         self.admitted: list[str] = []
         self.refused: str | None = None
+
+    def with_deadline(self, deadline: float) -> "Admission":
+        """Share this admission's ledger while widening only the review bound."""
+        clone = copy(self)
+        clone.deadline = float(deadline)
+        return clone
 
     def admit(self, stage: str) -> Ticket:
         if self.stop_requested():

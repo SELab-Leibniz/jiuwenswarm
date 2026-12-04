@@ -395,22 +395,68 @@ class NativeStageRunner:
         expected_worker_identity,
         public_runner_factory=None,
         public_concurrency: int = 1,
+        register_calls=None,
     ):
         self.runner, self.checkpoint, self.context = runner, checkpoint, context
         self.types, self.verification, self.store_type = types, verification, store_type
         self.integrity_error = importlib.import_module(types.__package__ + ".budget").SideCallIntegrityError
         self.validate_pair, self.stopped, self.exhausted = validate_pair, stopped, exhausted
         self.abort, self.snapshot_identity = abort, snapshot_identity
+        self.clock = getattr(context, "clock", time.time)
         self.expected_worker_identity = expected_worker_identity
         self.public_runner_factory = public_runner_factory
         self.public_concurrency = max(1, int(public_concurrency))
         self.public_review_started = False
         self.public_review_completed: set[str] = set()
         self._public_lane_runners: list[Any] = []
+        self._public_review_depth = 0
+        self.review_window = None
+        self.review_ceiling: float | None = None
+        self.public_calls = None
+        self.register_calls = register_calls
         self.goal = None
         from ..planning_calls import PlanningCalls
 
+        # Pre-public planning stages always use the original soft bound. The
+        # strict-review calls temporarily select a separate, explicitly
+        # authorised manager below.
         self.calls = PlanningCalls(context.session_dir, checkpoint.binding, context.deadline)
+
+    def configure_review(self, window: Any, *, runner_factory: Any = None) -> None:
+        """Select the one strict-review window and its widened nested manager.
+
+        Called only after the controller proves the narrow hosted eligibility.
+        The same in-flight review task owns this window; no second timer source
+        is installed.
+        """
+        if window is None or float(window.ceiling) <= float(window.soft_deadline):
+            return
+        self.review_window = window
+        self.review_ceiling = float(window.ceiling)
+        from ..planning_calls import PlanningCalls
+
+        self.public_calls = PlanningCalls(
+            self.context.session_dir, self.checkpoint.binding, self.review_ceiling
+        )
+        if runner_factory is not None and self.public_runner_factory is not None:
+            self.public_runner_factory = runner_factory
+        if callable(self.register_calls):
+            self.register_calls(self.context.session_dir, self.checkpoint.binding, self.public_calls)
+
+    def review_context(self):
+        """Return the parent context widened only to the strict-review ceiling."""
+        window = self.review_window
+        if window is None:
+            return self.context
+        admission = self.context.admission
+        widen = getattr(admission, "with_deadline", None)
+        if callable(widen):
+            admission = widen(float(window.ceiling))
+        return replace(
+            self.context,
+            deadline=float(window.ceiling),
+            admission=admission,
+        )
 
     @property
     def public_supplement_metrics(self) -> dict[str, int]:
@@ -502,13 +548,21 @@ class NativeStageRunner:
             identity["public_check_instructions_sha256"] = instructions_digest
         return identity
 
+    @property
+    def active_deadline(self) -> float | None:
+        """The admitted maximum for the stage currently executing."""
+        if self._public_review_depth and self.review_ceiling is not None:
+            return self.review_ceiling
+        return self.context.deadline
+
     def guard(self) -> None:
         # A concurrent budget stop/cancel must never hide a frozen-view mutation.
         if view_identity(self.context.snapshot) != self.snapshot_identity:
             raise PlanningCheckpointError("planning checkpoint frozen source changed")
         if self.abort.is_set():
             raise self.stopped("planning checkpoint invocation stopped")
-        if self.context.deadline is None or time.time() >= self.context.deadline:
+        deadline = self.active_deadline
+        if deadline is None or self.clock() >= deadline:
             raise self.exhausted("planning checkpoint has no remaining admitted time")
 
     async def frozen_base_evidence(self, requirement: str) -> str:
@@ -574,7 +628,8 @@ class NativeStageRunner:
             except (ValueError, TypeError, KeyError, OSError) as exc:
                 raise PlanningCheckpointError("invalid completed native planning checkpoint") from exc
         call_stage = f"proposal-{inputs['sample']}" if stage == "proposal" else stage
-        completed_call = await self.calls.run(call_stage, key, invoke, guard=self.guard)
+        manager = self.public_calls if (self._public_review_depth and self.public_calls is not None) else self.calls
+        completed_call = await manager.run(call_stage, key, invoke, guard=self.guard)
         value, usage = completed_call.value
         self.guard()
         try:
@@ -600,7 +655,7 @@ class NativeStageRunner:
             key,
             {"value": adapter.dump_python(value, mode="json", by_alias=True), "original_usage": usage, "origin": proof},
         )
-        self.calls.mark_validated(completed_call.call_id)
+        manager.mark_validated(completed_call.call_id)
         return value, usage
 
     async def propose(self, prompt: str, *, sample_index: int):
@@ -687,8 +742,11 @@ class NativeStageRunner:
                     cause="receipt_proven_invalid_output",
                 )
                 raise
-            review_deadline = self.context.deadline - PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
-            if review_deadline - time.time() <= 5:
+            active_deadline = self.active_deadline
+            if active_deadline is None:
+                raise self.exhausted("planning checkpoint has no remaining admitted time")
+            review_deadline = active_deadline - PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
+            if review_deadline - self.clock() <= 5:
                 failure.public_transport_stop = PublicTransportStop(
                     "public_transport_retry_no_time", criterion.id, proof
                 )
@@ -715,7 +773,7 @@ class NativeStageRunner:
                 "schema": "long-horizon/public-planning-transport-retry/v1",
                 "retry_number": 1,
                 "status": "intent",
-                "original_context_deadline": self.context.deadline,
+                "original_context_deadline": active_deadline,
                 "checkpoint_binding": self.checkpoint.binding,
                 "inputs_sha256": hashlib.sha256(canonical(inputs)).hexdigest(),
                 "criterion_id": criterion.id,
@@ -737,7 +795,7 @@ class NativeStageRunner:
             started = False
             try:
                 self.guard()
-                await asyncio.sleep(min(5.0, max(0.0, self.context.deadline - time.time())))
+                await asyncio.sleep(min(5.0, max(0.0, active_deadline - self.clock())))
                 self.guard()
                 started = True
                 value, usage = await runner.generate_public_verification(prompt, acceptance_criteria=(criterion,))
@@ -827,7 +885,8 @@ class NativeStageRunner:
         check = getattr(admission, "raise_if_optional_stopped", None)
         if callable(check):
             check(_PUBLIC_PENDING_STAGE[record.phase])
-        if self.context.deadline - time.time() <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
+        active_deadline = self.active_deadline
+        if active_deadline is None or active_deadline - self.clock() <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
             return False
         deadline = getattr(record.child, "_deadline", None)
         if (
@@ -957,15 +1016,73 @@ class NativeStageRunner:
     def _public_key(cls, inputs: dict) -> str:
         return "public-criterion:" + hashlib.sha256(canonical(inputs)).hexdigest()
 
-    def public_review_progress(self, prompt: str, acceptance_criteria: tuple) -> tuple[str, ...]:
-        """Durable completed-criterion ids, independent of a previous task run."""
+    def _validated_public_checkpoint(self, prompt: str, full: list[dict], criterion: Any) -> bool:
+        """Prove one persisted criterion checkpoint and every origin reference.
+
+        This is the exact public-source-binding check used by the progress
+        watchdog. A checkpoint envelope or an in-memory completion set is never
+        sufficient: the typed value, its native receipt, all referenced artifacts
+        and the recomputed public identity must still match.
+        """
+        key = self._public_key(self._public_inputs(prompt, full, criterion.model_dump(mode="json")))
+        row = self.checkpoint.read(key)
+        if row is None:
+            return False
+        try:
+            if not isinstance(row, dict) or "value" not in row or "origin" not in row:
+                raise PlanningCheckpointError("invalid completed native public checkpoint")
+            adapter = TypeAdapter(self.verification)
+            value = adapter.validate_json(canonical(row["value"]), strict=True)
+            value.validate_coverage({criterion.id})
+            value.validate_generated_commands()
+            proof = row["origin"]
+            if not isinstance(proof, dict):
+                raise PlanningCheckpointError("invalid completed native public origin")
+            native_root = proof.get("native_root")
+            references = proof.get("references")
+            if not isinstance(native_root, str) or not native_root or not isinstance(references, list):
+                raise PlanningCheckpointError("invalid completed native public origin")
+            root = Path(native_root)
+            if not root.is_relative_to(self.context.session_dir):
+                raise PlanningCheckpointError("native criterion origin belongs to another Work")
+            for reference in references:
+                if not isinstance(reference, dict):
+                    raise PlanningCheckpointError("invalid completed native public reference")
+                path, digest = reference.get("path"), reference.get("sha256")
+                if not isinstance(path, str) or not isinstance(digest, str):
+                    raise PlanningCheckpointError("invalid completed native public reference")
+                raw = owned_file(root, Path(path))
+                if hashlib.sha256(raw).hexdigest() != digest:
+                    raise PlanningCheckpointError("reviewed native origin changed after checkpoint")
+            current = reviewed_origin(
+                root, criterion, value, self.store_type, self.public_identity(prompt, criterion)
+            )
+            if current != proof:
+                raise PlanningCheckpointError("reviewed native origin no longer matches")
+            return True
+        except PlanningCheckpointError:
+            raise
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            raise PlanningCheckpointError("invalid completed native planning checkpoint") from exc
+
+    def public_review_progress(
+        self, prompt: str, acceptance_criteria: tuple, *, validated: bool = False
+    ) -> tuple[str, ...]:
+        """Durable completed-criterion ids, independent of a previous task run.
+
+        ``validated`` is used by the progress watchdog: it proves the persisted
+        checkpoint value and every public origin reference before counting it as
+        strict progress. Ordinary diagnostics keep the cheap presence hint; the
+        normal reader still fails closed when a record is actually consumed.
+        """
         full = [criterion.model_dump(mode="json") for criterion in acceptance_criteria]
         completed = []
-        for index, criterion in enumerate(acceptance_criteria):
-            key = self._public_key(self._public_inputs(prompt, full, full[index]))
-            if criterion.id in self.public_review_completed:
-                completed.append(criterion.id)
+        for criterion in acceptance_criteria:
+            if validated:
+                if self._validated_public_checkpoint(prompt, full, criterion):
+                    completed.append(criterion.id)
                 continue
+            key = self._public_key(self._public_inputs(prompt, full, criterion.model_dump(mode="json")))
             try:
                 present = self.checkpoint.has(key)
             except PlanningCheckpointError:
@@ -992,6 +1109,14 @@ class NativeStageRunner:
         return leaves[0] if leaves else asyncio.CancelledError()
 
     async def generate_public_verification(self, prompt: str, *, acceptance_criteria: tuple):
+        """Run the review under the admitted maximum; the caller owns the soft boundary."""
+        self._public_review_depth += 1
+        try:
+            return await self._generate_public_verification(prompt, acceptance_criteria=acceptance_criteria)
+        finally:
+            self._public_review_depth -= 1
+
+    async def _generate_public_verification(self, prompt: str, *, acceptance_criteria: tuple):
         criteria = tuple(acceptance_criteria)
         if not criteria or len({c.id for c in criteria}) != len(criteria):
             raise ValueError("nonempty unique full criteria required")

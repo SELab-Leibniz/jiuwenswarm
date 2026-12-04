@@ -104,7 +104,19 @@ def parse_lh_arguments(argv: list[str]) -> argparse.Namespace:
         type=float,
         help="run-json only: finite positive wall-clock limit measured from this process entry",
     )
+    # The parser itself records presence. Scanning raw argv would miss an
+    # accepted abbreviation such as ``--clarification-budget-rat``. Only this
+    # run-json parser gets the sentinel default; the direct CLI keeps 0.20.
+    parser.set_defaults(clarification_budget_ratio=None)
     options = parser.parse_args(argv)
+    ratio = options.clarification_budget_ratio
+    options.clarification_budget_ratio_explicit = ratio is not None
+    if ratio is None:
+        options.clarification_budget_ratio = 0.20
+    # Hosted provenance is set by run_lh_document only after the deadline
+    # resolver proves a real host ceiling exists. Direct/legacy callers stay
+    # unhosted even when they pass an unrelated --host-timeout-seconds.
+    options.hosted_run_json = False
     given = [name for name in _RESERVED if getattr(options, name) is not None]
     if given:
         raise LHArgumentError(
@@ -438,6 +450,10 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
     workspace = run_input.workspace
     original_cli_budget = options.budget_seconds
     budget = resolve_deadline_budget(options, run_input, started)
+    # Only a real host ceiling opts into the hosted-suite continuation. A
+    # run-JSON timeout alone, or the historical --host-timeout-seconds path
+    # without a ceiling, keeps the original legacy behavior.
+    options.hosted_run_json = budget.host_ceiling
     if options.deadline_only_turns:
         # Compare against the original, untrimmed duration before the host
         # reserve can shorten the controller budget. Only deadline-only calls

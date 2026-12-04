@@ -194,6 +194,10 @@ def arguments_from_namespace(options: argparse.Namespace) -> Any:
         allow_user_interaction=options.allow_user_interaction,
         clarification_max_rounds=options.clarification_max_rounds,
         clarification_budget_ratio=options.clarification_budget_ratio,
+        hosted_run_json=bool(getattr(options, "hosted_run_json", False)),
+        clarification_budget_ratio_explicit=bool(
+            getattr(options, "clarification_budget_ratio_explicit", False)
+        ),
         retry_unchanged_draft=options.retry_unchanged_draft,
         max_role_calls=options.max_role_calls,
         max_turns=options.max_turns,

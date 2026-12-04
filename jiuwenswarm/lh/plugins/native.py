@@ -19,6 +19,7 @@ from ..ports import Capabilities, ClarificationContext
 from ..public_review import (
     PUBLIC_SUPPLEMENT_DECISIONS,
     PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS,
+    PlanningWindowElapsed,
     PublicModelOutputStop,
     PublicReviewProgress,
     PublicTransportStop,
@@ -273,13 +274,18 @@ class NativeClarification(SideCalls):
                 if use_cache and self.requires_complete_public_review
                 else 1
             ),
+            register_calls=self._register_planning_calls,
         )
-        key = (str(context.session_dir.absolute()), checkpoint.binding)
+        key = (str(context.session_dir.absolute()), checkpoint.binding, wrapped.calls.deadline)
         if key in self._planning_call_managers:
             wrapped.calls = self._planning_call_managers[key]
         else:
             self._planning_call_managers[key] = wrapped.calls
         return wrapped
+
+    def _register_planning_calls(self, session_dir: Path, binding: str, manager: Any) -> None:
+        key = (str(Path(session_dir).absolute()), binding, manager.deadline)
+        self._planning_call_managers.setdefault(key, manager)
 
     async def control_planning_call(self, command):
         matches = [
@@ -479,6 +485,7 @@ class NativeClarification(SideCalls):
         detail: str,
         degradation: dict[str, Any],
         failure: BaseException | None = None,
+        timer_owner: str | None = None,
     ) -> None:
         progress = self._review_progress(runner, prompt, criteria, base, entered=entered)
         phase, stop_class, index = public_failure_metadata(failure)
@@ -517,10 +524,97 @@ class NativeClarification(SideCalls):
             supplement_decision=decision,
             completed_count=degradation["completed_count"],
             required_count=degradation["required_count"],
+            timer_owner=timer_owner,
         )
         set_public_review(progress)
         self.public_verification_degradation = degradation
         raise recoverable_public_review_error(self.artifacts.exhausted, progress)
+
+    async def _watch_public_review(
+        self,
+        runner: Any,
+        prompt: str,
+        criteria: tuple,
+        *,
+        window: Any,
+        clock: Callable[[], float],
+    ) -> Any:
+        """Let one productive review task finish under successive slices.
+
+        The review is never restarted. At each boundary the set of exact
+        public-source-bound criterion checkpoints must be a strict superset of
+        the previous boundary's set; otherwise the original no-progress timeout
+        wins. The already-running task is allowed to cross boundaries only up to
+        the one absolute ceiling. A completed task result or failure always wins.
+        """
+        try:
+            margin = float(PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS)
+            boundary = float(window.soft_deadline) - margin
+            ceiling = float(window.ceiling)
+            slice_seconds = max(0.0, float(window.slice_seconds))
+        except (TypeError, ValueError):
+            raise PlanningWindowElapsed("unknown") from None
+
+        def probe() -> set[str]:
+            method = getattr(runner, "public_review_progress", None)
+            if not callable(method):
+                return set()
+            return set(method(prompt, criteria, validated=True))
+
+        previous = probe()
+        task = asyncio.create_task(
+            runner.generate_public_verification(prompt, acceptance_criteria=criteria)
+        )
+        try:
+            while True:
+                if task.done():
+                    return task.result()
+                remaining = boundary - clock()
+                if remaining > 0:
+                    done, _ = await asyncio.wait({task}, timeout=remaining)
+                    if task in done:
+                        return task.result()
+                if self._side_context["abort"].is_set():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise self.artifacts.stopped("planning checkpoint invocation stopped")
+                current = probe()
+                if task.done():
+                    # A real result/failure that completed during the probe wins.
+                    return task.result()
+                if current > previous:
+                    previous = current
+                    next_boundary = min(ceiling, boundary + slice_seconds)
+                    if next_boundary <= boundary:
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+                        except BaseException as exc:
+                            raise exc
+                        raise PlanningWindowElapsed(window.owner)
+                    boundary = next_boundary
+                    continue
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except BaseException as exc:
+                    # A real sibling/capacity/integrity failure at the boundary
+                    # outranks the local no-progress deadline.
+                    raise exc
+                raise PlanningWindowElapsed(window.owner)
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await asyncio.gather(task, return_exceptions=True)
+                except asyncio.CancelledError:
+                    # Preserve the caller's cancellation; the child was already
+                    # asked to stop.
+                    pass
 
     async def _bounded_public_verification(
         self, runner: Any, context: ClarificationContext, cap: PublicRepairCap, revision: Any, result: Any, pair: Any
@@ -548,9 +642,6 @@ class NativeClarification(SideCalls):
             + CONFIRMED_BEHAVIOR_CHECK
             + regression_review_hint(getattr(self._side_args, "external_regression_context", ""))
         )
-        remaining = None
-        if context.deadline is not None:
-            remaining = context.deadline - time.time() - PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
         # A parallel native full review is all-or-nothing. It may degrade to an
         # explicit unavailable result only for a serial/optional verifier.
         complete_review_required = (
@@ -558,9 +649,40 @@ class NativeClarification(SideCalls):
             and getattr(runner, "public_concurrency", 1) > 1
             and getattr(runner, "public_runner_factory", None) is not None
         )
+        window = getattr(context, "planning_window", None)
+        clock = getattr(context, "clock", time.time)
+        watchdog = bool(
+            complete_review_required
+            and window is not None
+            and callable(getattr(runner, "configure_review", None))
+            and float(window.ceiling) > float(window.soft_deadline)
+            and float(window.soft_deadline) - clock() > PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
+        )
+        admitted_deadline = float(window.ceiling) if watchdog else context.deadline
+        remaining = None
+        if admitted_deadline is not None:
+            remaining = float(admitted_deadline) - clock() - PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
+        if watchdog:
+            # Only the strict-review stage gets a nested admission sized to the
+            # ceiling. The watchdog enforces the original soft boundary on the
+            # same in-flight task, and pre-public callers keep the soft bound.
+            widen = getattr(cap, "with_deadline", None)
+            review_admission = widen(float(window.ceiling)) if callable(widen) else context.admission
+            review_cap = PublicRepairCap(
+                review_admission, self.artifacts.exhausted, attempts=PUBLIC_VERIFICATION_ATTEMPTS
+            )
+            review_context = replace(
+                context,
+                deadline=float(window.ceiling),
+                admission=review_cap,
+            )
+            runner.configure_review(
+                window,
+                runner_factory=lambda: self.default_runner(review_context),
+            )
         base = PublicReviewProgress(
             started=False,
-            deadline_unix=context.deadline,
+            deadline_unix=admitted_deadline,
             total_seconds=getattr(self._side_args, "budget_seconds", None),
             required_criteria=tuple(criterion.id for criterion in criteria),
         )
@@ -570,6 +692,7 @@ class NativeClarification(SideCalls):
         transport_stop = None
         model_output_stop = None
         failure: BaseException | None = None
+        timer_owner: str | None = None
         if remaining is not None and remaining <= 0:
             reason = "no_time_before_planning_deadline"
         else:
@@ -579,9 +702,18 @@ class NativeClarification(SideCalls):
                     set_public_review(replace(base, started=True))
                 timeout_scope = asyncio.timeout(remaining)
                 async with timeout_scope:
-                    verification, _usage = await runner.generate_public_verification(
-                        prompt, acceptance_criteria=criteria
-                    )
+                    if watchdog:
+                        verification, _usage = await self._watch_public_review(
+                            runner,
+                            prompt,
+                            criteria,
+                            window=window,
+                            clock=clock,
+                        )
+                    else:
+                        verification, _usage = await runner.generate_public_verification(
+                            prompt, acceptance_criteria=criteria
+                        )
                 verification.validate_coverage({criterion.id for criterion in criteria})
                 payload = verification.model_dump(mode="json", by_alias=True)
                 if complete_review_required:
@@ -602,6 +734,15 @@ class NativeClarification(SideCalls):
                     # cancellation/timeout is never attributed to one criterion.
                     set_public_review(self._review_progress(runner, prompt, criteria, base, entered=True))
                 raise
+            except PlanningWindowElapsed as exc:
+                # The implicit planning slice expired without a strictly new
+                # validated criterion. This is the only branch that may offer
+                # the narrow hosted continuation its remaining safe window.
+                failure = mark_public_failure(
+                    exc, phase="unknown", stop_class="unknown", clear_index=True,
+                )
+                reason, detail = "timeout_before_planning_deadline", str(exc)
+                timer_owner = exc.public_review_timer_owner
             except NativeArtifactInvalid as exc:
                 failure = mark_public_failure(
                     exc, phase="aggregate", stop_class="artifact_invalid",
@@ -632,6 +773,8 @@ class NativeClarification(SideCalls):
                     # sibling's repair cap; a lane's own Budget/Timeout keeps
                     # the ordinary cap outcome and ordinal below.
                     reason = "timeout_before_planning_deadline"
+                    if watchdog:
+                        timer_owner = "ceiling"
                     mark_public_failure(
                         exc, phase="unknown", stop_class="unknown", clear_index=True,
                     )
@@ -716,6 +859,7 @@ class NativeClarification(SideCalls):
                 detail=detail,
                 degradation=degradation,
                 failure=failure,
+                timer_owner=timer_owner,
             )
         self.public_verification_degradation = degradation
         # Same contract as a profile without a frozen public-check command:

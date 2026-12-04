@@ -18,6 +18,18 @@ PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS = 15.0
 # from model prose or a message string.
 PUBLIC_REVIEW_PHASES = frozenset({"generation", "review", "aggregate", "unknown"})
 PUBLIC_REVIEW_STOP_CLASSES = frozenset({"evidence_unavailable", "artifact_invalid", "unknown"})
+# Which deadline actually fired. The timer owner writes this; it is never
+# inferred from a reason string or model prose.
+PUBLIC_REVIEW_TIMER_OWNERS = frozenset(
+    {
+        "clarification_ratio_default",
+        "clarification_ratio_explicit",
+        "clarification_purpose",
+        "phase_policy",
+        "ceiling",
+        "unknown",
+    }
+)
 # A cause is strictly additive evidence about the same selected leaf. It never
 # rewrites the legacy ``(phase, stop_class, criterion_index)`` tuple; in
 # particular ``receipt_proven_invalid_output`` may accompany stop_class
@@ -420,6 +432,9 @@ def sanitize_review_diagnostics(value: Any) -> dict[str, Any] | None:
     cause = _optional_enum(value.get("cause"), PUBLIC_REVIEW_CAUSES)
     if cause is not None:
         result["cause"] = cause
+    timer_owner = _optional_enum(value.get("timer_owner"), PUBLIC_REVIEW_TIMER_OWNERS)
+    if timer_owner is not None:
+        result["timer_owner"] = timer_owner
     decision = _optional_enum(value.get("supplement_decision"), PUBLIC_SUPPLEMENT_DECISIONS)
     if "criterion_index" in result and decision is not None:
         result["supplement_decision"] = decision
@@ -475,6 +490,9 @@ def review_diagnostics(progress: PublicReviewProgress) -> dict[str, Any]:
     cause = _optional_enum(progress.cause, PUBLIC_REVIEW_CAUSES)
     if cause is not None:
         result["cause"] = cause
+    timer_owner = _optional_enum(progress.timer_owner, PUBLIC_REVIEW_TIMER_OWNERS)
+    if timer_owner is not None:
+        result["timer_owner"] = timer_owner
     decision = _optional_enum(progress.supplement_decision, PUBLIC_SUPPLEMENT_DECISIONS)
     if "criterion_index" in result and decision is not None:
         result["supplement_decision"] = decision
@@ -571,6 +589,9 @@ class PublicReviewProgress:
     supplement_new_files: int = 0
     completed_count: int | None = None
     required_count: int | None = None
+    # Set only by the timer that actually fired. Eligibility for the narrow
+    # hosted continuation reads this typed value, never the reason text.
+    timer_owner: str | None = None
 
     def message(self) -> str:
         return (
@@ -611,6 +632,9 @@ class PublicReviewProgress:
         cause = _optional_enum(self.cause, PUBLIC_REVIEW_CAUSES)
         if cause is not None:
             result["cause"] = cause
+        timer_owner = _optional_enum(self.timer_owner, PUBLIC_REVIEW_TIMER_OWNERS)
+        if timer_owner is not None:
+            result["timer_owner"] = timer_owner
         decision = _optional_enum(self.supplement_decision, PUBLIC_SUPPLEMENT_DECISIONS)
         if (
             type(self.criterion_index) is int
@@ -660,6 +684,18 @@ def storage_capacity_progress(
         deadline_unix=deadline_unix,
         total_seconds=total_seconds,
     )
+
+
+class PlanningWindowElapsed(TimeoutError):
+    """The implicit planning slice expired without a strictly new criterion.
+
+    The owner is carried as a typed attribute so a caller never has to infer it
+    from the exception message or a model-generated reason.
+    """
+
+    def __init__(self, owner: str) -> None:
+        super().__init__("implicit planning window elapsed without strict review progress")
+        self.public_review_timer_owner = _safe_enum(owner, PUBLIC_REVIEW_TIMER_OWNERS)
 
 
 def recoverable_public_review_error(exhausted: type[BaseException], progress: PublicReviewProgress):

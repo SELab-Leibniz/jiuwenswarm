@@ -104,11 +104,16 @@ from .harbor_unified.public_check_outcome import (
     receipts_for_public_check_command,
 )
 from .method_routing import method_diagnosis
-from .ports import ArtifactStore, ClarificationContext, ExecutionBinding, Plugin, RoleAdapter, RoleBoundary
+from .ports import ArtifactStore, ClarificationContext, ExecutionBinding, PlanningWindow, Plugin, RoleAdapter, RoleBoundary
 from .process_termination import terminate_check_processes
 from .progress import ReviewProgressGuard
 from .public_reference_evidence import recorded_reference_checks
-from .public_review import PublicReviewProgress, public_review_failure, review_diagnostics
+from .public_review import (
+    PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS,
+    PublicReviewProgress,
+    public_review_failure,
+    review_diagnostics,
+)
 from .review_admissions import (
     MAX_WORKER_REPAIR_ROUNDS,
     WORKER_REPAIR_SCHEMA,
@@ -360,6 +365,10 @@ class BenchmarkArguments:
     allow_user_interaction: bool = False
     clarification_max_rounds: int = 3
     clarification_budget_ratio: float = 0.20
+    # Provenance is set only by the run-json parser. The ratio value alone
+    # cannot distinguish the built-in default from an explicit equal value.
+    hosted_run_json: bool = False
+    clarification_budget_ratio_explicit: bool = False
     retry_unchanged_draft: bool = False
     cutoff_at_unix: float | None = None
     external_prompt_verbatim: str | None = None
@@ -450,6 +459,10 @@ class BenchmarkArguments:
             or not 0 < self.clarification_budget_ratio <= 1
         ):
             raise RuntimeContractError("clarification_budget_ratio must be greater than 0 and at most 1")
+        if not isinstance(self.hosted_run_json, bool) or not isinstance(
+            self.clarification_budget_ratio_explicit, bool
+        ):
+            raise RuntimeContractError("clarification ratio provenance must be boolean")
         if not isinstance(self.retry_unchanged_draft, bool):
             raise RuntimeContractError("retry_unchanged_draft must be boolean")
         for name in ("review_diagnosis_limit", "review_acceptance_limit"):
@@ -3854,6 +3867,145 @@ class LongHorizonBenchmark:
         # clarify/review again from the same frozen S0. P0 is not repeated.
         return self._advance(runtime, state, "p0_saved", clarification_attempts=[*attempts, attempt])
 
+    def _clarification_deadline(
+        self, budget: BenchBudget, window: BudgetWindow, allowance: dict[str, object]
+    ) -> tuple[float, str]:
+        """Return the earliest admitted slice and the source that actually won.
+
+        A tied value is attributed to the stricter source: an explicit subcap
+        first, then the original purpose/window, then the bounded phase policy,
+        and only last the built-in clarification ratio. The returned owner is
+        scheduling provenance; it is never inferred from a reason string.
+        """
+        priority = {
+            "clarification_ratio_explicit": 0,
+            "clarification_purpose": 1,
+            "phase_policy": 2,
+            "clarification_ratio_default": 3,
+        }
+        candidates: list[tuple[float, int, str]] = [
+            (float(budget.purpose_deadline(window, "clarification")), 1, "clarification_purpose")
+        ]
+        if self._phase_policy is not None:
+            candidates.append((float(self._phase_policy.deadline_for("planning")), 2, "phase_policy"))
+        if allowance["available"]:
+            owner = (
+                "clarification_ratio_explicit"
+                if self._args.clarification_budget_ratio_explicit
+                else "clarification_ratio_default"
+            )
+            candidates.append((float(cast(float, allowance["deadline"])), priority[owner], owner))
+        deadline, _, owner = min(candidates, key=lambda item: (item[0], item[1]))
+        return deadline, owner
+
+    def _public_review_window(
+        self,
+        state: WorkSnapshot,
+        budget: BenchBudget,
+        window: BudgetWindow,
+        *,
+        soft_deadline: float,
+        owner: str,
+    ) -> PlanningWindow | None:
+        """Authorise one in-flight strict-review task for the narrow hosted path.
+
+        This is intentionally additive: only an implicit clarification ratio on
+        an explicitly hosted run-json, legacy suite with Jiuwen's native strict
+        checkpoint capability and a changed completed P0 opts in. Explicit
+        ratios, bounded/benchmark/unhosted entries and every incomplete,
+        stopped or malformed draft keep the existing behavior.
+
+        The returned ceiling never widens any pre-existing bound. It is the
+        minimum of the original window limits, the controller's original soft
+        deadline (which already carries the explicit or default finish
+        reserve), every durable hard/finish/cutoff bound and the original
+        start + half-budget anchor. The caller only passes it to the nested
+        review admission; controller stage deadlines are never reassigned.
+        """
+        args = self._args
+        if owner != "clarification_ratio_default" or args.clarification_budget_ratio_explicit:
+            return None
+        if not args.hosted_run_json or args.workflow != "suite" or args.control_profile != "legacy":
+            return None
+        if args.external_live_workdir is not None or args.verify_command is not None:
+            return None
+        if not bool(getattr(self._plugin, "requires_complete_public_review", False)):
+            return None
+        if self._abort.is_set() or self._invocation.failure is not None or self._phase(state) != "p0_saved":
+            return None
+        progress = self._progress(state)
+        p0 = progress.get("p0")
+        if not isinstance(p0, dict) or p0.get("executed") is not True:
+            return None
+        if p0.get("status") != "completed" or p0.get("stopped") is not None:
+            return None
+        stages = self._stages(state)
+        s0_record, p0_record = stages.get("s0"), stages.get("p0")
+        candidate = state.candidate
+        if not isinstance(s0_record, dict) or not isinstance(p0_record, dict) or candidate is None:
+            return None
+        tree, checkpoint = candidate.tree, candidate.checkpoint
+        if not isinstance(tree, str) or not tree or not isinstance(checkpoint, str) or not checkpoint:
+            return None
+        if s0_record.get("candidate_tree") == tree:
+            # An unchanged draft has no implementation progress to qualify.
+            return None
+        if p0_record.get("candidate_tree") != tree or p0_record.get("candidate_checkpoint") != checkpoint:
+            return None
+        if window is None:
+            return None
+        snapshot = budget.snapshot()
+        started, total = snapshot.get("started_at"), args.budget_seconds
+        try:
+            started_value, total_value = float(started), float(total)
+        except (TypeError, ValueError):
+            return None
+        if (
+            isinstance(started, bool)
+            or not math.isfinite(started_value)
+            or isinstance(total, bool)
+            or not math.isfinite(total_value)
+            or total_value <= 0
+        ):
+            return None
+        now = budget.clock()
+        slice_seconds = float(soft_deadline) - now
+        if slice_seconds <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
+            return None
+        # Leave at least the second half of the original trial for worker,
+        # checks and publication, then honour every tighter pre-existing bound.
+        try:
+            ceiling = started_value + total_value / 2.0
+            for boundary in (
+                window.execution_deadline,
+                window.deadline,
+                self._soft_deadline,
+                snapshot.get("deadline"),
+                self._finish_deadline,
+                self._original_deadline,
+            ):
+                if boundary is None:
+                    continue
+                value = float(boundary)
+                if not math.isfinite(value):
+                    return None
+                ceiling = min(ceiling, value)
+            if args.cutoff_at_unix is not None:
+                cutoff = float(args.cutoff_at_unix)
+                if not math.isfinite(cutoff):
+                    return None
+                ceiling = min(ceiling, cutoff)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if ceiling - soft_deadline <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
+            return None
+        return PlanningWindow(
+            owner=owner,
+            soft_deadline=float(soft_deadline),
+            ceiling=ceiling,
+            slice_seconds=slice_seconds,
+        )
+
     def _clarify(
         self,
         runtime: WorkRuntime,
@@ -3872,19 +4024,26 @@ class LongHorizonBenchmark:
         s0 = cast(dict[str, object], self._stages(state)["s0"])
         snapshot = self._artifacts.load_stage_snapshot(output, s0)
         attempts = cast(list[object], self._progress(state).get("clarification_attempts", []))
-        state = self._advance(runtime, state, "clarification_started")
-        clarification_deadline = budget.purpose_deadline(window, "clarification")
-        if self._phase_policy is not None:
-            clarification_deadline = min(clarification_deadline, self._phase_policy.deadline_for("planning"))
         allowance = self._clarification_budget_status(state, budget, window)
-        if allowance["available"]:
-            # The first clarification is subject to the same count and
-            # whole-trial ratio as every later resolution round. It cannot
-            # consume the entire trial before any implementation work.
-            clarification_deadline = min(clarification_deadline, float(cast(float, allowance["deadline"])))
+        # The first clarification is subject to the same count and whole-trial
+        # ratio as every later resolution round. It cannot consume the entire
+        # trial before any implementation work.
+        clarification_deadline, deadline_owner = self._clarification_deadline(budget, window, allowance)
+        # Eligibility is a p0_saved fact; compute it before advancing the phase.
+        planning_window = self._public_review_window(
+            state,
+            budget,
+            window,
+            soft_deadline=clarification_deadline,
+            owner=deadline_owner,
+        )
+        state = self._advance(runtime, state, "clarification_started")
         self._planning_deadline = clarification_deadline
         admission = self._artifacts.make_admission(
             budget,
+            # Pre-public clarification, localization, GoalPlan and optional
+            # work always keep the original soft bound. Only the strict review
+            # stage receives a widened nested bound.
             deadline=clarification_deadline,
             workdir=Path(snapshot.roots[0].view_root),
             adapter_id=f"{self._plugin.spec.id}-clarifier-{resolved.fingerprint}",
@@ -3897,6 +4056,8 @@ class LongHorizonBenchmark:
             session_dir=turn_root.parent.parent / "clarification-session",
             admission=admission,
             deadline=clarification_deadline,
+            planning_window=planning_window,
+            clock=budget.clock,
         )
         attempt: dict[str, object] = {"invocation_id": self._invocation.invocation_id}
         if self._model_window_closed():

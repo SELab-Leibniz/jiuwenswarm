@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -240,6 +241,22 @@ class ArtifactPort(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class PlanningWindow:
+    """One explicit planning-window owner and its two absolute boundaries.
+
+    ``soft_deadline`` is the original admitted planning slice (the normal
+    cutoff). ``ceiling`` is the furthest the same in-flight strict-review task
+    may run after proving progress. ``slice_seconds`` is the original slice
+    length, used for each successive boundary. No other timer source is carried.
+    """
+
+    owner: str
+    soft_deadline: float
+    ceiling: float
+    slice_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
 class ClarificationContext:
     profile: Any
     snapshot: Snapshot
@@ -248,6 +265,10 @@ class ClarificationContext:
     admission: Admission
     deadline: float | None = None
     checkpoint: tuple[Path, str] | None = None
+    # Present only when the controller authorised the narrow hosted-suite
+    # continuation. Pre-public stages keep using ``deadline``/``admission``.
+    planning_window: PlanningWindow | None = None
+    clock: Callable[[], float] = time.time
 
 
 class Plugin(Protocol):

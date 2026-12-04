@@ -18,6 +18,7 @@ import shutil
 import tempfile
 import unicodedata
 from collections.abc import Callable
+from copy import copy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
@@ -296,6 +297,12 @@ class BenchSideCallAdmission:
         self._stop_requested = stop_requested
         self.admitted: list[str] = []
         self.refused: str | None = None
+
+    def with_deadline(self, deadline: float) -> "BenchSideCallAdmission":
+        """Share this admission's ledger while widening only the review bound."""
+        clone = copy(self)
+        clone._deadline = float(deadline)
+        return clone
 
     @property
     def role_call_limit_known(self) -> bool:
