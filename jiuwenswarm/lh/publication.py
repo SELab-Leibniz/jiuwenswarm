@@ -19,6 +19,7 @@ from jiuwenswarm.pact_core.runtime.types import AcceptanceReceipt, CandidateRef
 
 _MAX_REPORTED_PATHS = 20
 _READ_TIMEOUT = 30.0
+_GITLINK = b"160000"
 
 
 def git_env() -> dict[str, str]:
@@ -45,13 +46,13 @@ def _git(
     ).stdout
 
 
-def caller_tracked(
+def caller_index(
     live: Path,
     *,
     ignored_only: bool = False,
     remaining: Callable[[], float | None] = lambda: None,
-) -> list[bytes]:
-    """List the caller index for discovery, including force-added ignored files."""
+) -> list[tuple[bytes, bytes]]:
+    """List ``(mode, path)`` of the caller index for discovery, including force-added ignored files."""
     options = dict(cwd=live, env={**git_env(), "LC_ALL": "C"}, stdin=subprocess.DEVNULL, capture_output=True)
     probe = subprocess.run(
         ["git", "rev-parse", "--is-inside-work-tree"], **options, check=False, timeout=remaining()
@@ -62,9 +63,26 @@ def caller_tracked(
         return []
     flags = ["--ignored", "--exclude-standard"] if ignored_only else []
     result = subprocess.run(
-        ["git", "ls-files", "--cached", *flags, "-z", "--", "."], **options, check=True, timeout=remaining()
+        ["git", "ls-files", "--cached", "--stage", *flags, "-z", "--", "."],
+        **options,
+        check=True,
+        timeout=remaining(),
     )
-    return result.stdout.split(b"\0")[:-1]
+    entries = []
+    for entry in result.stdout.split(b"\0")[:-1]:
+        metadata, name = entry.split(b"\t", 1)
+        entries.append((metadata.split(b" ", 1)[0], name))
+    return entries
+
+
+def caller_tracked(
+    live: Path,
+    *,
+    ignored_only: bool = False,
+    remaining: Callable[[], float | None] = lambda: None,
+) -> list[bytes]:
+    """List the caller index for discovery, including force-added ignored files."""
+    return [name for _, name in caller_index(live, ignored_only=ignored_only, remaining=remaining)]
 
 
 def _open_blob(path: str, flags: int) -> int:
@@ -83,7 +101,10 @@ def _matches(live: Path, core: Path, tree: str, remaining: Callable[[], float | 
     # Use indexes only for discovery. Read all expected files even if
     # newly ignored. The S0 copy explicitly excludes .pact control directories.
     visible = _git(core, live, "ls-files", "--cached", "--others", "--exclude-standard", "-z", remaining=remaining)
-    names = set(visible.split(b"\0")[:-1]) | expected.keys() | set(caller_tracked(live, remaining=remaining))
+    listed = set(visible.split(b"\0")[:-1])
+    tracked = caller_index(live, remaining=remaining)
+    gitlinks = {name for mode, name in tracked if mode == _GITLINK}
+    names = listed | expected.keys() | {name for _, name in tracked}
     for name in names:
         remaining()
         relative = Path(os.fsdecode(name))
@@ -105,7 +126,14 @@ def _matches(live: Path, core: Path, tree: str, remaining: Callable[[], float | 
                 return False
             continue
         if name not in expected:
-            if stat.S_ISDIR(info.st_mode) and not os.path.lexists(path / ".git"):
+            # The S0 copy records a submodule checkout as the files in it; the
+            # caller index names the checkout with one gitlink, which is no
+            # file. Skip that name only when Git compared the files below it
+            # and did not report the directory itself.
+            if stat.S_ISDIR(info.st_mode) and (
+                not os.path.lexists(path / ".git")
+                or (name in gitlinks and name not in listed and name + b"/" not in listed)
+            ):
                 continue
             return False
         mode, oid = expected[name]

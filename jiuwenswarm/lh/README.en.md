@@ -21,6 +21,8 @@ S0 or the candidate before applying. It then checks the Git-visible file bytes,
 executable bits and symlink targets against the candidate tree and records it in
 the `lh.finished` payload as `verified_workspace_tree`. A caller already at that
 tree needs no second patch. Partial exports retain a null verified tree.
+A submodule checkout is compared as the files the private copy recorded for it;
+the gitlink in the caller's index is not itself a difference.
 
 ### Host deadline and run-JSON budget
 

@@ -61,7 +61,8 @@ jiuwenswarm-process --run-json /tmp/jiuwenswarm_run.json --lh [控制器参数..
   `session_id`/`model`/`output_schema`/`host_tools` 时，输出 `failed` 的 `result` 记录并以 2 退出。
 - 控制器在工作区的私有副本里运行，`.pact` 账本和角色 worktree 不进入原仓库；结束后只把导出的
   候选补丁写回原工作区，由调用方采集 diff。对已验收的候选，写回前核对工作区仍与 S0 或候选一致，
-  写回后逐项核对文件内容、可执行位和符号链接目标。`lh.finished` 事件的 `verified_workspace_tree` 字段记录核对通过的 Git 树。
+  写回后逐项核对文件内容、可执行位和符号链接目标。子模块检出按私有副本记录的文件逐项核对，调用方索引中的
+  gitlink 本身不算差异。`lh.finished` 事件的 `verified_workspace_tree` 字段记录核对通过的 Git 树。
   强制公开复审被关闭时，同一事件另带 `public_review` 块，包含固定基线键（schema、阶段、停止子类、
   原始序号、完成/必需数量和补证计数）并可能带有可选诊断。该块不输出 `criterion_id`。强制公开复审
   未关闭时，同一条 `lh.finished` 事件省略 `public_review`，但仍可能带有 `runtime_error_category`。
