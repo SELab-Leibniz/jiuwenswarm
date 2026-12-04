@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import tempfile
@@ -22,7 +22,8 @@ from jiuwenswarm.long_horizon import benchmark_write_guard as guard_module
 from jiuwenswarm.long_horizon.worker import (
     BASE_COMMIT, JiuwenWorker, READ_ONLY_TOOLS, WorkerBudgetExhaustedError,
     WorkerConfigurationError, WorkerExecutionError, WorkerProtocolError,
-    WorkerTimeoutError, normalize_tool_events, select_native_final_response,
+    WorkerTimeoutError, _PUBLIC_REGRESSION_CHECK_GUIDANCE,
+    normalize_tool_events, select_native_final_response,
 )
 
 
@@ -91,6 +92,29 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(str(worker.benchmark_source_root), request['input'])
         self.assertIn('Keep the original baseline unchanged', request['input'])
         self.assertEqual(self.metadata()['workspace'], str(self.workspace))
+
+    async def test_guidance_reaches_fake_native_subprocess_only_for_writable_roles(self):
+        """The fake executable receives the prompt built from the caller's role."""
+        guidance = _PUBLIC_REGRESSION_CHECK_GUIDANCE
+        for read_only, expected in ((True, 0), (False, 1)):
+            with self.subTest(read_only=read_only):
+                worker = self.worker(f"""
+                expected = {expected}
+                guidance = {guidance!r}
+                received = request['input'].count(guidance)
+                assert received == expected, received
+                emit(result(output=str(received)))
+                """)
+                worker.benchmark_source_root = self.root / 'original-source'
+                output_dir = self.root / f'stage-guidance-{expected}'
+                result = await worker.run(
+                    stage='test', prompt='inspect task', workspace=self.workspace,
+                    output_dir=output_dir, read_only=read_only)
+                request = json.loads((output_dir / 'request.json').read_text())
+                self.assertEqual(request['input'].count(guidance), expected)
+                self.assertEqual(result.final_text, str(expected))
+                metadata = json.loads((output_dir / 'metadata.json').read_text())
+                self.assertEqual(metadata['read_only'], read_only)
 
     async def test_guard_receipt_failure_rejects_native_success_and_preserves_candidate(self):
         """Real transport/audit with controller setup stubbed, without UID isolation."""
@@ -797,6 +821,106 @@ def subprocess_status(pid: int) -> str | None:
     import subprocess
     result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     return result.stdout.strip()[:1] or None
+
+
+class BenchmarkPromptGuidanceTests(unittest.TestCase):
+    """Eight-cell prompt matrix at the real benchmark prompt entry point.
+
+    PurePosixPath renders identical paths on POSIX and Windows. Frozen digests
+    anchor the unchanged cells to the reviewed baseline, not to this checkout.
+    """
+
+    REQUEST = "Implement a public feature.\nTASK-CONTENT λ {} %s " + chr(92) + "relative\n"
+    SOURCE = PurePosixPath("/example/source")
+    CANDIDATE = PurePosixPath("/example/candidate")
+    FROZEN = {
+        (False, False, False): "b3754d5f7b88d9c56dc1d0167b5117ed7e4bd400c64fc9064babf3eda584c865",
+        (False, False, True): "d8c0c29ad6eb9043656c9a62d508f79699fc90f808445a54187c643280398c21",
+        (False, True, False): "b3754d5f7b88d9c56dc1d0167b5117ed7e4bd400c64fc9064babf3eda584c865",
+        (False, True, True): "d8c0c29ad6eb9043656c9a62d508f79699fc90f808445a54187c643280398c21",
+        (True, False, True): "11c99a25984fd92284a83a5f2debac20f9f42430bee072af2fe58e283cffe01f",
+        (True, True, True): "202c8ceb3ad8862df5e9100295746be3ef997d44e16531702f8c75a97808d6cc",
+    }
+    FROZEN_WRITABLE_BASELINE = {
+        (True, False, False): "bb0ac85f8ec8a08b0b289d1fd415d7a959b022f3588d86501374fdc1f8ec75b0",
+        (True, True, False): "0ded0016bf399b06e9a383b6035ecd9b555c5c3fc74237c5c8271298c9afbbdc",
+    }
+
+    def prompt(self, benchmark: bool, guarded: bool, read_only: bool) -> str:
+        worker = object.__new__(JiuwenWorker)
+        worker.benchmark_source_root = self.SOURCE if benchmark else None
+        worker.benchmark_write_guard = guarded
+        return worker._benchmark_prompt(self.REQUEST, self.CANDIDATE, read_only)
+
+    @staticmethod
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def test_six_frozen_cells_are_unchanged_and_both_writable_cells_add_one_guidance(self):
+        for cell, expected in self.FROZEN.items():
+            with self.subTest(cell=cell):
+                text = self.prompt(*cell)
+                self.assertEqual(self.digest(text), expected)
+                self.assertNotIn(_PUBLIC_REGRESSION_CHECK_GUIDANCE, text)
+        for cell, expected in self.FROZEN_WRITABLE_BASELINE.items():
+            with self.subTest(cell=cell):
+                text = self.prompt(*cell)
+                self.assertEqual(text.count(_PUBLIC_REGRESSION_CHECK_GUIDANCE), 1)
+                stripped = text.replace(_PUBLIC_REGRESSION_CHECK_GUIDANCE, "", 1)
+                self.assertEqual(self.digest(stripped), expected)
+
+    def test_original_request_suffix_is_verbatim_in_all_eight_cells(self):
+        for benchmark in (False, True):
+            for guarded in (False, True):
+                for read_only in (False, True):
+                    cell = (benchmark, guarded, read_only)
+                    with self.subTest(cell=cell):
+                        text = self.prompt(*cell)
+                        self.assertEqual(text.count(self.REQUEST), 1)
+                        if not benchmark and not read_only:
+                            self.assertEqual(text, self.REQUEST)
+                        else:
+                            self.assertTrue(
+                                text.endswith("\nOriginal role request follows verbatim:\n" + self.REQUEST))
+
+    def test_guarded_writable_prompt_keeps_guard_restrictions(self):
+        text = self.prompt(True, True, False)
+        self.assertEqual(text.count(_PUBLIC_REGRESSION_CHECK_GUIDANCE), 1)
+        for clause in (
+            "Existing public test and fixture directories are read-only",
+            "including creation of new files or subdirectories inside them",
+            "Leave controller-owned namespace guard entries untouched",
+        ):
+            self.assertIn(clause, text)
+
+    def test_guidance_scopes_withdrawal_and_reports_both_outcomes(self):
+        guidance = " ".join(_PUBLIC_REGRESSION_CHECK_GUIDANCE.split())
+        for clause in (
+            "If that placement is not writable or is not permitted",
+            "otherwise run only the new case with the project runner where supported. In both "
+            "cases report the project suite outcome and the new case outcome separately, including "
+            "when either is unavailable or not run.",
+            "If the new check cannot build or collect only because of where it is placed or how "
+            "its own files are set up, it has not run and is not a failed check: use an accessible "
+            "interface without weakening the check, or withdraw only that check's files that you "
+            "added and that are absent from the frozen source baseline, and state why.",
+            "Treat a missing external dependency or tool as unavailable or not run, not as a "
+            "layout error.",
+            "For any other failure, including a product or compile failure or one whose cause is "
+            "unclear, keep the check and report the failure; do not copy existing tests, weaken a "
+            "check or mark it skipped.",
+        ):
+            with self.subTest(clause=clause):
+                self.assertEqual(guidance.count(clause), 1)
+        for stale in (
+            "not writable or legal",
+            "test layout or setup",
+            "withdraw only files you added",
+            "Keep and report a suspected product or compile failure",
+            "where supported, and report",
+        ):
+            with self.subTest(stale=stale):
+                self.assertNotIn(stale, guidance)
 
 
 class ToolNormalizationTests(unittest.TestCase):

@@ -50,6 +50,25 @@ _PROCESS_KILL_GUIDANCE = (
     "Stop only a process you started and whose PID you recorded, or its process group. For a background "
     "service, write its PID to a file and stop it later using that PID.\n"
 )
+_PUBLIC_REGRESSION_CHECK_GUIDANCE = (
+    "When adding a regression check, put it in a new checks/ directory in the owning package "
+    "outside every existing test tree, meaning a directory dedicated to test files or fixtures; "
+    "a source directory with colocated test files is not a test tree, but leave its existing test "
+    "files unchanged. If that placement is not writable or is not permitted, use another permitted "
+    "separate checks/ directory and run only the new case from there. Do not change discovery or "
+    "runner configuration solely to make it pass. Report a case as run only when the project runner "
+    "selected the named file or case and its outcome is shown; collection, skipping or zero "
+    "matches is not a run. If the original project command reports the case, use that; otherwise "
+    "run only the new case with the project runner where supported. In both cases report the "
+    "project suite outcome and the new case outcome separately, including when either is "
+    "unavailable or not run. If the new check cannot build or collect only because of where it is "
+    "placed or how its own files are set up, it has not run and is not a failed check: use an "
+    "accessible interface without weakening the check, or withdraw only that check's files that "
+    "you added and that are absent from the frozen source baseline, and state why. Treat a missing "
+    "external dependency or tool as unavailable or not run, not as a layout error. For any other "
+    "failure, including a product or compile failure or one whose cause is unclear, keep the check "
+    "and report the failure; do not copy existing tests, weaken a check or mark it skipped.\n"
+)
 _CREDENTIAL_KEY = re.compile(
     r"(?:^|_)(?:api_key|apikey|secret|secret_key|password|passwd|access_token|"
     r"refresh_token|auth_token|authorization|credential|credentials|private_key)(?:$|_)|"
@@ -2863,6 +2882,8 @@ class JiuwenWorker:
             "test fixtures, hidden checks or acceptance rules. A failed check is evidence, "
             "not permission to weaken it.\n"
         )
+        if not read_only:
+            instruction += _PUBLIC_REGRESSION_CHECK_GUIDANCE
         if self.benchmark_write_guard:
             instruction += (
                 "The controller enforces preservation of existing public tests and reserved namespaces "
