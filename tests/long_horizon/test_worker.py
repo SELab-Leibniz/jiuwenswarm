@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import tempfile
@@ -22,7 +22,8 @@ from jiuwenswarm.long_horizon import benchmark_write_guard as guard_module
 from jiuwenswarm.long_horizon.worker import (
     BASE_COMMIT, JiuwenWorker, READ_ONLY_TOOLS, WorkerBudgetExhaustedError,
     WorkerConfigurationError, WorkerExecutionError, WorkerProtocolError,
-    WorkerTimeoutError, normalize_tool_events, select_native_final_response,
+    WorkerTimeoutError, _PUBLIC_REGRESSION_CHECK_GUIDANCE,
+    normalize_tool_events, select_native_final_response,
 )
 
 
@@ -797,6 +798,77 @@ def subprocess_status(pid: int) -> str | None:
     import subprocess
     result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     return result.stdout.strip()[:1] or None
+
+
+class BenchmarkPromptGuidanceTests(unittest.TestCase):
+    """Eight-cell prompt matrix at the real benchmark prompt entry point.
+
+    PurePosixPath renders identical paths on POSIX and Windows. Frozen digests
+    anchor the unchanged cells to the reviewed baseline, not to this checkout.
+    """
+
+    REQUEST = "Implement a public feature.\nTASK-CONTENT λ {} %s " + chr(92) + "relative\n"
+    SOURCE = PurePosixPath("/example/source")
+    CANDIDATE = PurePosixPath("/example/candidate")
+    FROZEN = {
+        (False, False, False): "b3754d5f7b88d9c56dc1d0167b5117ed7e4bd400c64fc9064babf3eda584c865",
+        (False, False, True): "d8c0c29ad6eb9043656c9a62d508f79699fc90f808445a54187c643280398c21",
+        (False, True, False): "b3754d5f7b88d9c56dc1d0167b5117ed7e4bd400c64fc9064babf3eda584c865",
+        (False, True, True): "d8c0c29ad6eb9043656c9a62d508f79699fc90f808445a54187c643280398c21",
+        (True, False, True): "11c99a25984fd92284a83a5f2debac20f9f42430bee072af2fe58e283cffe01f",
+        (True, True, True): "202c8ceb3ad8862df5e9100295746be3ef997d44e16531702f8c75a97808d6cc",
+    }
+    FROZEN_WRITABLE_BASELINE = {
+        (True, False, False): "bb0ac85f8ec8a08b0b289d1fd415d7a959b022f3588d86501374fdc1f8ec75b0",
+        (True, True, False): "0ded0016bf399b06e9a383b6035ecd9b555c5c3fc74237c5c8271298c9afbbdc",
+    }
+
+    def prompt(self, benchmark: bool, guarded: bool, read_only: bool) -> str:
+        worker = object.__new__(JiuwenWorker)
+        worker.benchmark_source_root = self.SOURCE if benchmark else None
+        worker.benchmark_write_guard = guarded
+        return worker._benchmark_prompt(self.REQUEST, self.CANDIDATE, read_only)
+
+    @staticmethod
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def test_six_frozen_cells_are_unchanged_and_both_writable_cells_add_one_guidance(self):
+        for cell, expected in self.FROZEN.items():
+            with self.subTest(cell=cell):
+                text = self.prompt(*cell)
+                self.assertEqual(self.digest(text), expected)
+                self.assertNotIn(_PUBLIC_REGRESSION_CHECK_GUIDANCE, text)
+        for cell, expected in self.FROZEN_WRITABLE_BASELINE.items():
+            with self.subTest(cell=cell):
+                text = self.prompt(*cell)
+                self.assertEqual(text.count(_PUBLIC_REGRESSION_CHECK_GUIDANCE), 1)
+                stripped = text.replace(_PUBLIC_REGRESSION_CHECK_GUIDANCE, "", 1)
+                self.assertEqual(self.digest(stripped), expected)
+
+    def test_original_request_suffix_is_verbatim_in_all_eight_cells(self):
+        for benchmark in (False, True):
+            for guarded in (False, True):
+                for read_only in (False, True):
+                    cell = (benchmark, guarded, read_only)
+                    with self.subTest(cell=cell):
+                        text = self.prompt(*cell)
+                        self.assertEqual(text.count(self.REQUEST), 1)
+                        if not benchmark and not read_only:
+                            self.assertEqual(text, self.REQUEST)
+                        else:
+                            self.assertTrue(
+                                text.endswith("\nOriginal role request follows verbatim:\n" + self.REQUEST))
+
+    def test_guarded_writable_prompt_keeps_guard_restrictions(self):
+        text = self.prompt(True, True, False)
+        self.assertEqual(text.count(_PUBLIC_REGRESSION_CHECK_GUIDANCE), 1)
+        for clause in (
+            "Existing public test and fixture directories are read-only",
+            "including creation of new files or subdirectories inside them",
+            "Leave controller-owned namespace guard entries untouched",
+        ):
+            self.assertIn(clause, text)
 
 
 class ToolNormalizationTests(unittest.TestCase):

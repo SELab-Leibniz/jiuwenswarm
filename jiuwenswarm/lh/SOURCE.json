@@ -606,7 +606,7 @@
       "source_sha256": "75f4730b608e584d37e708f81349ea2777216b4440441494a333f518d2ec2a9e"
     },
     "jiuwenswarm/long_horizon/worker.py": {
-      "sha256": "2a15e519926442c24aac97b74f1197617dae1fb1ddf6171119fc081b87989bbe",
+      "sha256": "c9ce26cc11c7cb53ac614182b43e75a4a5800c9fe69b6efc25231ba6612a24df",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/worker.py",
       "source_sha256": "514a8a6d9404304974d281b4adb311be0d8b229b68862a1829b8f7a44ad06cf8"
     },
