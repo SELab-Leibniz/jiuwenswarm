@@ -20,6 +20,15 @@ the earlier draft is what the invocation exports. The measurements are kept in
 their own record; they are not a public pass and do not rename why the
 invocation ends.
 
+Which draft is delivered and whether another turn is worth it are two
+decisions. A rejected draft that repaired a check its turn was handed, and
+whose own runs show checks failing in every run that no turn was handed
+before, gets one more turn: from that exact draft, with that record of its
+runs, while the selected draft stays what is delivered. A turn that repairs
+nothing it was handed, the same failures again, a draft whose checks cannot be
+judged or whose remaining failures no turn can act on, and a stop, a deadline
+or a refused admission end the stage as before.
+
 Core has no operation that makes an earlier draft the current candidate again.
 A draft that was saved and not selected therefore stays Core's candidate, and
 this stage's record in the Work says which draft is delivered. A later
@@ -370,13 +379,50 @@ def decide(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     return {"selected": True, "reason": "repaired", "fixed": fixed, "lost": lost}
 
 
+def follow_up(record: dict[str, Any], scope: str, candidate: Any) -> dict[str, Any] | None:
+    """The rejected draft of a finished turn, when it has earned one more turn from there.
+
+    It has when its own repeated runs show that it repaired a check its turn
+    was handed, still fail in a way a turn can act on, and are a complete
+    observation of exactly the draft Core holds now. Whether those failures
+    were handed before, and whether there is time and a restorable kept draft,
+    is decided like for any turn.
+    """
+    observation = record.get("observation")
+    if (
+        record.get("decision") != "previous_draft_kept"
+        or record.get("reason") not in ("regressed", "not_repaired")
+        or not record.get("progress")
+        or not isinstance(observation, dict)
+        or observation.get("unavailable")
+        or observation.get("check_scope") != scope
+        or observation.get("candidate_tree") != candidate.tree
+        or observation.get("candidate_checkpoint") != candidate.checkpoint
+        # A draft whose remaining failures no turn can act on ends the stage as before.
+        or not any(counts(observation)[label] for label in REPEATED_FAILURES)
+    ):
+        return None
+    return {
+        "round": record["round"],
+        "observation": observation,
+        "progress": list(record["progress"]),
+        "lost": list(record.get("lost") or ()),
+    }
+
+
 def _tail(value: object) -> str:
     text = value if isinstance(value, str) else ""
     return text[-OUTPUT_TAIL_CHARS:]
 
 
-def feedback_prompt(state: Any, marker: dict[str, Any], observation: dict[str, Any]) -> str:
-    """The author's turn: the original task, the reviewed checks and what every run of them recorded."""
+def feedback_prompt(
+    state: Any, marker: dict[str, Any], observation: dict[str, Any], follow: dict[str, Any] | None = None,
+) -> str:
+    """The author's turn: the original task, the reviewed checks and what every run of them recorded.
+
+    ``follow`` is the rejected revision a further turn continues from: what it
+    repaired, and which checks that pass on the delivered draft do not pass on it.
+    """
     review = marker.get("review", {})
     checks = observation.get("checks", {})
     definitions = {row["name"]: row for row in state.checks}
@@ -436,6 +482,15 @@ def feedback_prompt(state: Any, marker: dict[str, Any], observation: dict[str, A
         f"Explicit constraints:\n{json.dumps(list(state.constraints), ensure_ascii=False)}",
         f"Public failures in every run:\n{json.dumps(quoted, ensure_ascii=False, indent=2)}",
     ]
+    if follow is not None:
+        lines[1:1] = [
+            "Your previous revision in this checkout was not delivered. In repeated runs on it, these checks "
+            f"that failed before passed: {json.dumps(follow.get('progress') or [])}. These checks pass in every "
+            "run on the draft that is delivered and did not pass in every run on your revision: "
+            f"{json.dumps(follow.get('lost') or [])}. The delivered draft has not changed. This checkout holds "
+            "your previous revision: keep what it repaired, and make the failures listed below pass without "
+            "breaking a check that passes.",
+        ]
     if unquoted:
         lines.append(
             "More public failures in every run (run the registered command to see the output):\n"
@@ -749,16 +804,21 @@ class _Stage:
         return None, turn_deadline
 
     def _round(
-        self, state: Any, marker: dict[str, Any], basis: str, observation: dict[str, Any], deadline: float
+        self, state: Any, marker: dict[str, Any], basis: str, observation: dict[str, Any], deadline: float,
+        *, evidence: str, follow: dict[str, Any] | None = None,
     ) -> tuple[Any, bool, str | None]:
         controller, runtime, budget = self.controller, self.runtime, self.budget
-        prompt = feedback_prompt(state, marker, observation)
+        prompt = feedback_prompt(state, marker, observation, follow)
         record: dict[str, Any] = {
             "round": len(marker["rounds"]) + 1,
             "admission_id": uuid.uuid4().hex,
             "admitted_at": budget.clock(),
             "status": "admitted",
             "basis_sha256": basis,
+            # The failures handed to this turn, whatever draft showed them.
+            "evidence_sha256": evidence,
+            # The rejected draft this turn continues from (None: the selected draft).
+            "from_round": None if follow is None else follow["round"],
             "from_tree": state.candidate.tree,
             "from_checkpoint": state.candidate.checkpoint,
             "feedback_checks": {
@@ -873,13 +933,23 @@ class _Stage:
         record.update(candidate_tree=state.candidate.tree, candidate_checkpoint=state.candidate.checkpoint)
         before = selected["observation"]
         unchanged = state.candidate.tree == selected["candidate_tree"]
-        if unchanged:
+        if unchanged or state.candidate.tree == record.get("from_tree"):
             # A new checkpoint of the same tree is no new evidence.
             decision = {"selected": False, "reason": "unchanged_draft", "fixed": [], "lost": []}
             observation = None
         else:
             state, observation = self._observe(state, confirm_passes=True)
             decision = decide(before, observation)
+        # The delivery is judged against the selected draft. Progress is a check
+        # this turn was handed, failing in every run of the draft it started
+        # from, that passes in every run now.
+        handed = record.get("feedback_checks")
+        after = observation.get("checks") if observation and decision["reason"] != "not_comparable" else None
+        progress = sorted(
+            name
+            for name in (handed if isinstance(handed, dict) else ())
+            if isinstance(after, dict) and isinstance(after.get(name), dict) and after[name].get("class") == "passed"
+        )
         record.update(
             status="finished",
             finished_at=budget.clock(),
@@ -887,6 +957,7 @@ class _Stage:
             reason=decision["reason"],
             fixed=decision["fixed"],
             lost=decision["lost"],
+            progress=progress,
             observation=observation,
         )
         if decision["selected"]:
@@ -895,7 +966,9 @@ class _Stage:
             # The current Core candidate is the selected draft again.
             controller._partial_review_receipt = None
         else:
-            marker["consecutive_stalls"] = int(marker.get("consecutive_stalls", 0)) + 1
+            # A rejected draft that still repaired what its turn was handed
+            # resumes progress; only a turn that repaired nothing is a stall.
+            marker["consecutive_stalls"] = 0 if progress else int(marker.get("consecutive_stalls", 0)) + 1
             if unchanged:
                 # Core's candidate is the kept tree under another checkpoint. It
                 # stands for the draft it repeats, with the observation that tree
@@ -946,35 +1019,37 @@ class _Stage:
                     "counts": counts(observation),
                 }
             state = self._persist(state, marker)
+        # The rejected draft a further turn continues from, when one has earned it.
+        follow: dict[str, Any] | None = None
         while True:
             selected = marker["selected"]
-            observation = selected["observation"]
+            observation = selected["observation"] if follow is None else follow["observation"]
             if observation.get("unavailable"):
                 return self._finish(state, marker, "observation_unavailable"), turns
             tally = counts(observation)
             if not any(tally[label] for label in REPEATED_FAILURES):
                 stop = "all_reviewed_checks_passed" if tally["passed"] == len(self.names) else "no_repeated_failure"
                 return self._finish(state, marker, stop), turns
-            basis = _digest(
+            failures = sorted(
+                # A failure that repeats itself is identified by what it
+                # showed; one that does not, by the check alone.
                 [
-                    state.work_id,
-                    selected["candidate_tree"],
-                    self.scope,
-                    sorted(
-                        # A failure that repeats itself is identified by what it
-                        # showed; one that does not, by the check alone.
-                        [
-                            name,
-                            row["class"],
-                            row["runs"][0].get("symptom_sha256") if row["class"] == "reproduced" else "",
-                        ]
-                        for name, row in observation["checks"].items()
-                        if row.get("class") in REPEATED_FAILURES
-                    ),
+                    name,
+                    row["class"],
+                    row["runs"][0].get("symptom_sha256") if row["class"] == "reproduced" else "",
                 ]
+                for name, row in observation["checks"].items()
+                if row.get("class") in REPEATED_FAILURES
             )
-            if any(row.get("basis_sha256") == basis and row.get("ran") is True for row in marker["rounds"]):
-                # The same failures of the same draft already had their turn.
+            tree = selected["candidate_tree"] if follow is None else observation["candidate_tree"]
+            basis = _digest([state.work_id, tree, self.scope, failures])
+            evidence = _digest([self.scope, failures])
+            if any(row.get("basis_sha256") == basis and row.get("ran") is True for row in marker["rounds"]) or (
+                follow is not None
+                and any(row.get("evidence_sha256") == evidence and row.get("ran") is True for row in marker["rounds"])
+            ):
+                # The same failures of the same draft already had their turn. A
+                # further turn needs failures that no turn was handed before.
                 return self._finish(state, marker, "same_feedback_repeated"), turns
             refusal, deadline = self._admission(observation)
             if refusal is not None:
@@ -982,12 +1057,15 @@ class _Stage:
             if not self._retain(state, selected):
                 # Without a sealed receipt of the current draft a later draft could not be undone.
                 return self._finish(state, marker, "round_not_started"), turns
-            state, ran, refusal = self._round(state, marker, basis, observation, deadline)
+            state, ran, refusal = self._round(
+                state, marker, basis, observation, deadline, evidence=evidence, follow=follow
+            )
             if not ran:
                 return self._finish(state, marker, refusal or "round_not_started"), turns
             turns += 1
             state, chosen = self._settle(state, marker)
-            if not chosen:
+            follow = None if chosen else follow_up(marker["rounds"][-1], self.scope, state.candidate)
+            if not chosen and follow is None:
                 return self._finish(state, marker, marker["rounds"][-1].get("reason", "unknown")), turns
 
     def resume(self, state: Any) -> tuple[Any, bool]:
@@ -1075,6 +1153,16 @@ def measures_only(progress: dict[str, Any]) -> bool:
     )
 
 
+def _verified(receipt: Any) -> bool:
+    try:
+        verify_export(receipt)
+    except NonDegradableIntegrityError:
+        raise
+    except (OSError, KeyError, TypeError, ValueError, RuntimeContractError, RuntimeStateError):
+        return False
+    return True
+
+
 def kept_draft(controller: Any, runtime: Any, output: Path, state: Any) -> Any | None:
     """The receipt to deliver while Core's current candidate is a draft this stage did not select.
 
@@ -1090,7 +1178,12 @@ def kept_draft(controller: Any, runtime: Any, output: Path, state: Any) -> Any |
     if not isinstance(selected, dict) or selected.get("candidate_checkpoint") == state.candidate.checkpoint:
         return None
     receipt = controller._partial_review_receipt
-    if receipt is None or receipt.candidate.checkpoint != selected.get("candidate_checkpoint"):
+    if (
+        receipt is None
+        or receipt.candidate.checkpoint != selected.get("candidate_checkpoint")
+        # A receipt taken before a later turn is delivered only while its export still verifies.
+        or not _verified(receipt)
+    ):
         if not _Stage(controller, runtime, output, output, None, None, [])._retain(state, selected):
             raise RuntimeStateError(
                 "not_auto_resumable: the draft kept by partial-review feedback can no longer be exported"
@@ -1251,6 +1344,7 @@ __all__ = [
     "REPEATED_FAILURES",
     "decide",
     "feedback_prompt",
+    "follow_up",
     "interrupted_round",
     "kept_draft",
     "measures_only",

@@ -481,8 +481,20 @@ default the controller then runs a feedback stage:
   and output, not per-assertion results). When nothing was repaired,
   something regressed, the tree did not change, the draft cannot be judged
   before the deadline or the observations are not comparable, the earlier draft
-  is delivered and the stage ends. The same failures of the same tree are
-  handed to the author once.
+  stays what is delivered. Whether another turn follows is decided on its own:
+  a rejected draft that repaired a check its turn was handed, still has a
+  check that fails in every run, and was observed completely as the exact
+  candidate Core holds, gets one more turn from that draft. The turn is handed
+  that draft's own failures, the checks it repaired and the checks that pass on
+  the delivered draft and not on it; its draft is again judged against the
+  delivered draft. A turn that repaired nothing it was handed, failures that a
+  turn was already handed, remaining failures no turn can act on (unreliable,
+  environment, not run), an unchanged tree, a draft that cannot be judged and
+  a stop, deadline or refused admission end the stage, and the delivered draft
+  must still export (it is exported again from Core's own checkpoint when its
+  sealed export no longer verifies). The same failures of the same tree are
+  handed to the author once, and the consecutive-stall count goes back to zero
+  after a turn that repaired something it was handed.
 - Core cannot make an earlier draft its current candidate again, so a later
   draft that was not selected stays Core's candidate and the stage's record in
   the Work decides what is delivered (`export_status` in `selection.json` is

@@ -49,6 +49,8 @@ REVIEW_REASON = "public_evidence_unavailable"
 ALL_PASSED = {"passed": 3, "reproduced": 0, "inconsistent": 0, "unreliable": 0, "environment": 0, "not_run": 0}
 SUFFIX_FAILS = {**ALL_PASSED, "passed": 2, "reproduced": 1}
 SUFFIX_CHECK = "suite-ac3-check1"
+# The same behavior as REGRESSED in other bytes: a turn that proposes the same fix again.
+REGRESSED_AGAIN = "# the same fix once more\n" + REGRESSED
 
 
 def check_of(ordinal: int) -> str:
@@ -147,23 +149,26 @@ async def test_first_draft_that_passes_is_not_handed_back(tmp_path):
 
 @pytest.mark.asyncio
 async def test_draft_that_breaks_a_passing_check_is_not_delivered_now_or_after_a_restart(tmp_path):
-    run = await run_hosted(tmp_path, Script(later_drafts=(REGRESSED, SUFFIX_REPAIRED)), invocations=2)
+    # The rejected draft repaired the suffix, so its regression is handed back once; the author
+    # proposes the same fix again and that turn repairs nothing.
+    run = await run_hosted(tmp_path, Script(later_drafts=(REGRESSED, REGRESSED_AGAIN)), invocations=2)
 
     first, second = run.reports
     kept = first["long_horizon"]["partial_review_feedback"]
     assert (first["stop_reason"], kept["stop"]) == (REVIEW_REASON, "regressed")
-    turn = kept["rounds"][0]
+    turn, again = kept["rounds"]
     assert (turn["decision"], turn["fixed"], turn["lost"]) == ("previous_draft_kept", [SUFFIX_CHECK], [check_of(2)])
+    assert (again["decision"], again["from_round"], again["progress"]) == ("previous_draft_kept", 1, [])
     # Core's candidate is the later draft; the export is the sealed first one.
     assert first["export_status"] == "exported_from_partial_review_feedback"
     assert first["core_candidate"]["tree"] != first["candidate"]["tree"] == kept["first_draft"]["candidate_tree"]
     assert first["public_verification"] is None
     # The restarted invocation builds nothing on the draft that was not selected: no review, no author.
     assert run.dispatches[1] == []
-    assert len(run.worker.author_prompts) == 2
+    assert len(run.worker.author_prompts) == 3
     assert (run.exit_code, run.finished["outcome"]["stop_reason"]) == (0, REVIEW_REASON)
     assert (summary(run)["stop"], summary(run)["rounds"], summary(run)["rounds_selected"]) == (
-        "previous_draft_retained", 1, 0,
+        "previous_draft_retained", 2, 0,
     )
     assert second["export_status"] == "exported_from_partial_review_feedback"
     assert second["candidate"]["tree"] == first["candidate"]["tree"]
@@ -395,13 +400,13 @@ async def test_stop_request_at_a_restart_still_delivers_the_kept_draft(tmp_path)
 
     run = await run_hosted(
         tmp_path,
-        Script(later_drafts=(REGRESSED, SUFFIX_REPAIRED)),
+        Script(later_drafts=(REGRESSED, REGRESSED_AGAIN)),
         invocations=2,
         before_invocation=stop_as_the_second_starts,
     )
 
     first, second = run.reports
-    assert run.dispatches[1] == [] and len(run.worker.author_prompts) == 2
+    assert run.dispatches[1] == [] and len(run.worker.author_prompts) == 3
     # Nothing of the stage ran in the stopped invocation; its record still decides what is delivered.
     assert second["stop_reason"] == "invocation_stopped" and "partial_review_feedback" not in run.finished
     assert second["export_status"] == "exported_from_partial_review_feedback"
@@ -782,12 +787,15 @@ async def test_npm_first_draft_that_passes_is_delivered_as_it_is(tmp_path):
 async def test_npm_regression_of_a_passing_behavior_is_not_delivered(tmp_path):
     from npm_project_support import DRAFT as NPM_DRAFT, REGRESSED as NPM_REGRESSED
 
-    run = await run_hosted(tmp_path, npm_script(later_drafts=(NPM_REGRESSED,)))
+    # The second turn is handed the regression and proposes the same fix again.
+    again = "// the same fix once more\n" + NPM_REGRESSED
+    run = await run_hosted(tmp_path, npm_script(later_drafts=(NPM_REGRESSED, again)))
 
     assert_review_still_incomplete(run)
     assert run.delivered_words() == NPM_DRAFT
-    turn = run.feedback["rounds"][0]
+    turn, repeated = run.feedback["rounds"]
     assert (summary(run)["stop"], turn["fixed"], turn["lost"]) == ("regressed", [SUFFIX_CHECK], [check_of(2)])
+    assert (repeated["from_round"], repeated["progress"], repeated["lost"]) == (1, [], [check_of(2)])
 
 
 @needs_node
