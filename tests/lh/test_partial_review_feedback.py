@@ -175,9 +175,10 @@ async def test_draft_that_breaks_a_passing_check_is_not_delivered_now_or_after_a
 
 
 @pytest.mark.asyncio
-async def test_same_assertion_after_a_turn_ends_the_stage_whatever_else_the_output_says(tmp_path):
-    # Every run of this check prints another path, time and duration. A third turn would repair
-    # the failure; it is never asked for.
+async def test_same_assertion_after_a_turn_ends_the_stage_whatever_scratch_path_and_runner_time(tmp_path):
+    # Every run of this check writes into another scratch directory named in its assertion
+    # message, and its runner reports another duration. A third turn would repair the failure;
+    # it is never asked for.
     script = Script(
         reviewed=("export", "unchanged", "empty"),
         later_drafts=(COMMENTED, COMPLETE),
@@ -566,23 +567,27 @@ def test_symptom_masks_what_belongs_to_the_run_and_nothing_else():
     first = shown(
         "rootdir: /worktrees/repo/work-verify-20261205T010203Z-aaaa1111/verification-round-01\n"
         f"E   AssertionError: kept 5 of 4 words, see {scratch}/run-a1/observed.txt\n"
-        "<Parser object at 0x10ab3c9d0> started 2026-12-05T01:02:03.456789\n"
         "=== 1 failed in 0.12s ===\n"
     )
     second = shown(
         "rootdir: /worktrees/repo/work-verify-20261205T010207Z-bbbb2222/verification-round-01\n"
         f"E   AssertionError: kept 5 of 4 words, see {scratch}/run-b2/observed.txt\n"
-        "<Parser object at 0x7f00c0ffee10> started 2026-12-05T01:02:07.000001\n"
         "=== 1 failed in 1.03s ===\n",
         run_id="work-verify-20261205T010207Z-bbbb2222",
     )
+    # The run's checkout, its scratch directories and the runner's elapsed time are the run's.
     assert first == second
     # A number that is not a duration, another message or another exit status is another failure.
     assert first != shown("E   AssertionError: kept 6 of 4 words\n=== 1 failed in 0.12s ===\n")
     assert shown("AssertionError: expected 4, got 5") != shown("AssertionError: expected 4, got 6")
     assert shown("AssertionError: length should be four") != shown("AssertionError: order should be stable")
     assert shown("AssertionError: a") != shown("AssertionError: a", code=2)
-    assert shown("took 3 ms") == shown("took 250 ms") and shown("retry 3") != shown("retry 4")
+    assert shown("retry 3") != shown("retry 4")
+    # Whatever a check prints itself cannot be told from what it asserted: an object address,
+    # a time of day or a duration outside a runner's report makes two runs two failures.
+    assert shown("<Parser object at 0x10ab3c9d0>") != shown("<Parser object at 0x7f00c0ffee10>")
+    assert shown("started 2026-12-05T01:02:03.456789") != shown("started 2026-12-05T01:02:07.000001")
+    assert shown("took 3 ms") != shown("took 250 ms")
 
 
 def observation(scope: str = "scope", unavailable: str | None = None, **classes: str) -> dict:
@@ -826,6 +831,135 @@ async def test_npm_first_draft_with_only_a_probe_script_is_shown_the_module_it_l
     assert run.collectable() == ["scripts/probe.js", "src/words.js"]
 
 
+def node_test_check(name: str, counter, body: str) -> str:
+    """A check that runs Node's own test runner on a probe; ``count`` is how often it ran before."""
+    from npm_project_support import probe as npm_probe
+
+    return npm_probe(
+        name,
+        "const test = require('node:test');\n"
+        "const fs = require('fs');\n"
+        f"const counter = {json.dumps(str(counter))};\n"
+        "const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0;\n"
+        "fs.writeFileSync(counter, String(count + 1));\n" + body,
+        runner="node --test",
+    )
+
+
+def not_conclusive(prompt: str) -> list[dict]:
+    """The checks an author's turn was told it cannot act on, as its prompt lists them."""
+    return json.JSONDecoder().raw_decode(prompt.split("Not conclusive in this environment:\n", 1)[1])[0]
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_two_runs_tell_one_failure_from_two_and_from_a_tool_that_is_missing(tmp_path):
+    from dataclasses import replace as replace_field
+
+    from npm_project_support import DRAFT as NPM_DRAFT, REPAIRED as NPM_REPAIRED
+
+    # Node's test runner reports another duration for every other run of this check.
+    timed = node_test_check(
+        "caller",
+        tmp_path / "caller.count",
+        "test('a caller suffix replaces the default', () => {\n"
+        "  const until = Date.now() + (count % 2 ? 40 : 1);\n"
+        "  while (Date.now() < until) {}\n"
+        "  assert.strictEqual(truncateWords('one two three', 1, ' [more]'), 'one [more]');\n"
+        "});\n",
+    )
+    # Every other run compares the result at another moment; the diff prints it without quotes.
+    measured = node_test_check(
+        "measured",
+        tmp_path / "measured.count",
+        "test('a caller suffix replaces the default whenever it is measured', () => {\n"
+        "  const at = [new Date('2026-12-05T22:01:30.000Z'), new Date('2026-12-05T11:45:00.000Z')][count % 2];\n"
+        "  assert.deepStrictEqual({ at, text: truncateWords('one two three', 1, ' [more]') },\n"
+        "    { at, text: 'one [more]' });\n"
+        "});\n",
+    )
+    # The project's own tool is not installed, so the third check never reaches its assertion.
+    project = replace_field(wordtools(), install=None)
+    script = npm_script(
+        project=project,
+        reviewed=("export", "caller-suffix", "suffix"),
+        checks={"caller-suffix": timed, "suffix": measured},
+        later_drafts=(NPM_REPAIRED,),
+    )
+    run = await run_hosted(tmp_path, script)
+
+    assert_review_still_incomplete(run)
+    assert summary(run)["first_draft"] == {
+        **ALL_PASSED, "passed": 0, "reproduced": 1, "inconsistent": 1, "environment": 1,
+    }
+    turn = run.feedback["rounds"][0]
+    assert turn["feedback_checks"] == {check_of(2): "reproduced", check_of(3): "inconsistent"}
+    shown = {row["name"]: row for row in public_failures(run.worker.author_prompts[1])}
+    # The runner's durations differ and the failure is one: quoted once.
+    repeated = shown[check_of(2)]
+    assert repeated["observed"] == "the same failure in each of 2 runs" and "runs" not in repeated
+    assert "duration_ms" in repeated["stdout_tail"] and "'one...'" in repeated["stdout_tail"]
+    # The compared value differs: every run is quoted, each with its own moment.
+    differing = shown[check_of(3)]
+    assert differing["observed"].startswith("a failure in each of 2 runs, but not the same one")
+    moments = [
+        {moment for moment in ("2026-12-05T22:01:30.000Z", "2026-12-05T11:45:00.000Z") if moment in run_["stdout_tail"]}
+        for run_ in differing["runs"]
+    ]
+    assert sorted(len(found) for found in moments) == [1, 1] and moments[0] != moments[1]
+    # The missing tool is the environment's, never the author's to repair.
+    (inconclusive,) = not_conclusive(run.worker.author_prompts[1])
+    assert inconclusive == {"name": check_of(1), "class": "environment", "runs": ["environment", "environment"]}
+    # Only checks that passed in every run count: the repair is delivered, the unknown stays unknown.
+    later = turn["observation"]["checks"]
+    assert {name: row["class"] for name, row in later.items()} == {
+        check_of(1): "environment", check_of(2): "passed", check_of(3): "passed",
+    }
+    assert sorted(turn["fixed"]) == [check_of(2), check_of(3)] and turn["lost"] == []
+    assert run.delivered_words() == NPM_REPAIRED != NPM_DRAFT
+    assert summary(run)["selected_draft"] == {**ALL_PASSED, "passed": 2, "environment": 1}
+
+
+@needs_node
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("moments", "expected"), [(2, "inconsistent"), (1, "reproduced")])
+async def test_a_moment_a_diff_prints_without_quotes_tells_two_runs_apart(tmp_path, moments, expected):
+    from npm_project_support import REPAIRED as NPM_REPAIRED, probe as npm_probe
+
+    # The project's own tool prints no time of its own. The compared object carries the moment
+    # it was measured at, which Node's diff prints without quotes on a line of its own.
+    measured = npm_probe(
+        "measured",
+        "const fs = require('fs');\n"
+        f"const counter = {json.dumps(str(tmp_path / 'measured.count'))};\n"
+        "const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0;\n"
+        "fs.writeFileSync(counter, String(count + 1));\n"
+        "const moments = [new Date('2026-12-05T22:01:30.000Z'), new Date('2026-12-05T11:45:00.000Z')]"
+        f".slice(0, {moments});\n"
+        "exports['a caller suffix replaces the default whenever it is measured'] = () => {\n"
+        "  const at = moments[count % moments.length];\n"
+        "  assert.deepStrictEqual({ at, text: truncateWords('one two three', 1, ' [more]') },\n"
+        "    { at, text: 'one [more]' });\n"
+        "};\n",
+    )
+    run = await run_hosted(tmp_path, npm_script(checks={"suffix": measured}, later_drafts=(NPM_REPAIRED,)))
+
+    assert_review_still_incomplete(run)
+    assert run.feedback["rounds"][0]["feedback_checks"] == {SUFFIX_CHECK: expected}
+    (shown,) = public_failures(run.worker.author_prompts[1])
+    if expected == "inconsistent":
+        # Two moments, two failures: each run is quoted with its own.
+        assert shown["observed"].startswith("a failure in each of 2 runs, but not the same one")
+        seen = [[moment for moment in ("22:01:30.000Z", "11:45:00.000Z") if moment in run_["stderr_tail"]]
+                for run_ in shown["runs"]]
+        assert sorted(map(len, seen)) == [1, 1] and seen[0] != seen[1]
+    else:
+        assert shown["observed"] == "the same failure in each of 2 runs" and "22:01:30.000Z" in shown["stderr_tail"]
+    # Either way the check failed in every run, and the draft that passes it is delivered.
+    assert run.delivered_words() == NPM_REPAIRED
+    assert summary(run)["selected_draft"] == ALL_PASSED
+
+
 @needs_node
 @pytest.mark.asyncio
 async def test_feedback_names_the_requirement_and_draft_wherever_the_contract_places_them(tmp_path):
@@ -1009,8 +1143,38 @@ def test_only_a_criterions_own_native_call_that_failed_to_run_is_local(tmp_path)
          "Expected values to be strictly equal:\n+ actual - expected\n\n+ '22:01:30'\n- '12:00:00'\n", False),
         ('expect(received).toBe(expected)\n\nExpected: "10ms"\nReceived: "12ms"\n',
          'expect(received).toBe(expected)\n\nExpected: "10ms"\nReceived: "2ms"\n', False),
-        # Timing outside the quotes of a test's name is still the runner's.
-        ("  1) 'a caller suffix' (12ms)\n  1 failing\n", "  1) 'a caller suffix' (2ms)\n  1 failing\n", True),
+        # A runner's report of a test and its time: the time is the runner's, the name is compared.
+        ("  ✔ 'a caller suffix' (12ms)\n  1 passing (14ms)\n  1 failing\n",
+         "  ✔ 'a caller suffix' (2ms)\n  1 passing (3ms)\n  1 failing\n", True),
+        ("  ✔ 'a caller suffix' (12ms)\n", "  ✔ 'another suffix' (12ms)\n", False),
+        # A numbered line with a time is no report a runner is known to print: compared as it is.
+        ("  1) 'a caller suffix' (12ms)\n  1 failing\n", "  1) 'a caller suffix' (2ms)\n  1 failing\n", False),
+        # The lines of a multi-line diff, quoted or not, are what was compared (Node, Jest).
+        ("+ actual - expected\n\n  {\n+   elapsed: '12ms',\n-   elapsed: '10ms',\n  }\n",
+         "+ actual - expected\n\n  {\n+   elapsed: '2ms',\n-   elapsed: '10ms',\n  }\n", False),
+        ('-   "elapsed": "10ms",\n+   "elapsed": "12ms",\n', '-   "elapsed": "10ms",\n+   "elapsed": "2ms",\n', False),
+        ("  +   color: 0xff2200,\n", "  +   color: 0x000011,\n", False),
+        ("  +   value: 22:01:30\n", "  +   value: 11:45:00\n", False),
+        ("+   at: 2026-12-05T22:01:30.000Z,\n-   at: 2026-12-05T12:00:00.000Z,\n",
+         "+   at: 2026-12-05T11:45:00.000Z,\n-   at: 2026-12-05T12:00:00.000Z,\n", False),
+        ("  +   elapsed: '12ms',\n", "  +   elapsed: '12ms',\n", True),
+        # The runners' own reports of elapsed time.
+        ("not ok 1 - adds\n  ---\n  duration_ms: 3.19625\n  ...\n# fail 1\n# duration_ms 65.270291\n",
+         "not ok 1 - adds\n  ---\n  duration_ms: 0.8\n  ...\n# fail 1\n# duration_ms 12.5\n", True),
+        ("✖ adds (3.19625ms)\nℹ duration_ms 65.27\n", "✖ adds (0.8ms)\nℹ duration_ms 12.5\n", True),
+        ("FAIL: test_x\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n",
+         "FAIL: test_x\nRan 1 test in 0.004s\n\nFAILED (failures=1)\n", True),
+        ("  ✕ adds (5 ms)\nTests:       1 failed, 1 total\nTime:        0.512 s, estimated 1 s\n",
+         "  ✕ adds (12 ms)\nTests:       1 failed, 1 total\nTime:        1.2 s, estimated 1 s\n", True),
+        (" ❯ src/a.test.ts (1 test | 1 failed) 5ms\n   × adds 5ms\n   Start at  22:01:30\n"
+         "   Duration  312ms (transform 25ms, setup 0ms, collect 12ms, tests 5ms)\n",
+         " ❯ src/a.test.ts (1 test | 1 failed) 9ms\n   × adds 7ms\n   Start at  22:05:31\n"
+         "   Duration  402ms (transform 21ms, setup 1ms, collect 10ms, tests 7ms)\n", True),
+        ("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+         "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s\n", True),
+        ("===== 1 failed, 2 passed in 61.23s (0:01:01) =====\n", "===== 1 failed, 2 passed in 59.91s (0:00:59) =====\n",
+         True),
+        ("===== 1 failed, 2 passed in 0.12s =====\n", "===== 2 failed, 1 passed in 0.12s =====\n", False),
     ],
 )
 def test_symptom_keeps_what_an_assertion_asserted(first, second, same):

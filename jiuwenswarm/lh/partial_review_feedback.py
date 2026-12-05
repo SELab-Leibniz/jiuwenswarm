@@ -190,25 +190,44 @@ def interrupted_round(progress: dict[str, Any]) -> bool:
 
 # Core's check runner keeps this many trailing characters of each stream.
 _RUNNER_TAIL_CHARS = 12000
-# Text that two runs of one command on one candidate print differently while
-# failing the same way: when they ran, how long they took and where objects
-# were allocated. It is masked only on a line that states no expectation,
-# comparison or error, and never inside quotes: a duration, a time of day or a
-# number in such a line, or a quoted value that a diff prints on a line of its
-# own, is what the assertion asserted, and two runs that differ there failed
-# differently. Anything else that differs makes the runs different failures.
-_RUN_SPECIFIC = (
-    (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?"), "<time>"),
-    (re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"), "<time>"),
-    (re.compile(r"\b0x[0-9a-fA-F]+\b"), "<address>"),
-    (re.compile(r"(?<![\w.])\d+(?:[.,]\d+)?\s?(?:ns|µs|us|ms|s|secs?|seconds?|mins?|minutes?)\b"), "<duration>"),
-    (re.compile(r"^\s*(?:duration_seconds|elapsed_seconds)\s*[:=]\s*\d+(?:\.\d+)?\s*$"), "<duration>"),
+# How long something took, in the units test runners print.
+_DURATION = r"\d+(?:[.,]\d+)?\s?(?:ns|\u00b5s|\u03bcs|us|ms|s|secs?|seconds?|m|mins?|minutes?)"
+# Whole lines in which a test runner reports how long a run or a test took.
+# Only the named times of such a line are masked, and nothing else is: the
+# product cannot tell other text that differs between two runs from what a
+# check asserted (a duration, a time of day or a hexadecimal value in a line
+# of a diff, quoted or not). Two runs that differ there are two different
+# failures, and the author is shown both.
+_RUNNER_TIMING = tuple(
+    re.compile(pattern)
+    for pattern in (
+        # pytest: "==== 1 failed, 2 passed in 0.12s (0:00:00) ====", also without the rules (-q)
+        rf"=* ?(?:\d+ [a-z]+(?:, )?)+ in (?P<t1>{_DURATION})(?: \((?P<t2>\d+:\d\d:\d\d)\))? ?=*",
+        # pytest --durations: "0.01s call     tests/test_a.py::test_b"
+        rf"(?P<t1>{_DURATION}) +(?:setup|call|teardown) +\S+",
+        # unittest: "Ran 3 tests in 0.002s"
+        rf"Ran \d+ tests? in (?P<t1>{_DURATION})",
+        # node:test: "# duration_ms 65.2" (TAP), "ℹ duration_ms 65.2" (spec), "duration_ms: 3.19" (one test)
+        r"(?:[#\u2139] )?duration_ms:? (?P<t1>\d+(?:\.\d+)?)",
+        # Jest: "Time:        1.234 s, estimated 2 s"
+        rf"Time: +(?P<t1>{_DURATION})(?:, estimated (?P<t2>{_DURATION}))?",
+        # Vitest: "Duration  312ms (transform 25ms, setup 0ms, ...)" and "Start at  22:01:30"
+        rf"Duration +(?P<t1>{_DURATION})(?P<t2> \((?:[a-z]+ {_DURATION}(?:, )?)+\))?",
+        r"Start at +(?P<t1>\d{1,2}:\d\d:\d\d)",
+        # A status mark, the test or file it names and how long it took: "✓ adds (3 ms)",
+        # "FAIL src/a.test.js (5.1 s)", "--- FAIL: TestX (0.00s)", "2 passing (12ms)"
+        rf"(?:[\u2713\u2714\u2715\u2716\u00d7\u221a] |(?:PASS|FAIL) |--- (?:PASS|FAIL|SKIP): "
+        rf"|\d+ (?:passing|failing|pending) ).*\((?P<t1>{_DURATION})\)",
+        # Vitest: "× adds 5ms", "❯ src/a.test.ts (1 test | 1 failed) 5ms"
+        rf"[\u2713\u00d7\u276f\u2193] .* (?P<t1>{_DURATION})",
+        # go test: "ok  \texample.com/pkg\t0.012s", "FAIL\texample.com/pkg\t0.012s"
+        rf"(?:ok|FAIL)\s+\S+\s+(?P<t1>{_DURATION})(?:\s+coverage: .*)?",
+        # cargo test: "test result: FAILED. 1 passed; 1 failed; ...; finished in 0.01s"
+        rf"test result: .*; finished in (?P<t1>{_DURATION})",
+        # TAP time directive: "ok 1 - adds # time=1.23ms"
+        rf"(?:not )?ok \d+ .*# time=(?P<t1>{_DURATION})",
+    )
 )
-_DIAGNOSTIC_LINE = re.compile(
-    r"(?i)assert|expect|actual|error|exception|mismatch|differ|should|must|\bgot\b|\bwant\b"
-    r"|[\w'\")\]]\s*(?:!==?|===?|<=|>=)\s*[\w'\"(\[-]"
-)
-_QUOTED = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|`[^`\n]*`")
 
 
 def _temporary_paths() -> re.Pattern[str]:
@@ -228,7 +247,7 @@ def _temporary_name(match: re.Match[str]) -> str:
 
 
 def _stable(text: object, run_id: str) -> str:
-    """One output stream without the text that belongs to the run instead of the failure."""
+    """One output stream without the text that is known to differ between runs of one failure."""
     value = text if isinstance(text, str) else ""
     if len(value) >= _RUNNER_TAIL_CHARS and "\n" in value:
         # A cut tail starts in the middle of a line, at a place that moves between
@@ -238,34 +257,38 @@ def _stable(text: object, run_id: str) -> str:
     if run_id:
         # Every verification has its own checkout, named after its operation.
         value = value.replace(run_id, "<run>")
+    # Directories below a temporary root are created for each run.
     value = _temporary_paths().sub(_temporary_name, value)
-    lines = []
-    for line in value.split("\n"):
-        if not _DIAGNOSTIC_LINE.search(line):
-            pieces, start = [], 0
-            for quoted in _QUOTED.finditer(line):
-                pieces.extend((_masked(line[start:quoted.start()]), quoted.group(0)))
-                start = quoted.end()
-            line = "".join(pieces) + _masked(line[start:])
-        lines.append(line)
-    return "\n".join(lines)
+    return "\n".join(_runner_time(line) for line in value.split("\n"))
 
 
-def _masked(text: str) -> str:
-    for pattern, label in _RUN_SPECIFIC:
-        text = pattern.sub(label, text)
-    return text
+def _runner_time(line: str) -> str:
+    """The line with the times masked that a test runner reports in it, or the line as it is."""
+    text = line.strip()
+    for pattern in _RUNNER_TIMING:
+        match = pattern.fullmatch(text)
+        if match is None:
+            continue
+        offset = len(line) - len(line.lstrip())
+        spans = sorted((match.span(name) for name in match.groupdict() if match.group(name)), reverse=True)
+        for start, end in spans:
+            line = line[: offset + start] + "<runner-time>" + line[offset + end:]
+        return line
+    return line
 
 
 def symptom(row: dict[str, Any], run_id: str) -> str:
     """Identify what one failed run showed, so that two runs can be told apart or not.
 
-    Raw output is no identity: the same assertion prints another elapsed time
-    and another temporary path on every run. The exit code and both streams
-    are compared after that run-specific text is masked. What a line of
-    expectation, comparison or error says is never masked, so two runs that
-    asserted different values are two symptoms; when noise and assertion
-    cannot be told apart, the runs are reported as failing differently.
+    Raw output is no identity: the same assertion runs in another checkout,
+    in other temporary directories, and its runner reports another elapsed
+    time on every run. The exit code and both streams are compared after
+    exactly that text is masked: the name of the run's checkout, directory
+    names below a temporary root, and the times in a line that, as a whole,
+    is a test runner's report of how long a run or a test took. Everything
+    else is compared as it is, quoted or not: text the product cannot
+    attribute to the runner may be what was asserted, so two runs that
+    differ there are reported as failing differently, each run shown.
     """
     return _digest(
         [row.get("exit_code"), _stable(row.get("stdout_tail"), run_id), _stable(row.get("stderr_tail"), run_id)]

@@ -158,17 +158,21 @@ def two_assertions_check(counter: Path) -> str:
     )
 
 
-# One assertion about whitespace-only text. Every run prints another scratch
-# path, time of day and duration, and the path is part of the assertion message.
-NOISY_EMPTY_CHECK = probe(
-    "import datetime, pathlib, tempfile, time\n"
-    "started = time.perf_counter()\n"
-    "scratch = pathlib.Path(tempfile.mkdtemp()) / 'observed.txt'\n"
-    "print('started at', datetime.datetime.now().isoformat())\n"
+# One assertion about whitespace-only text, run by Python's own test runner.
+# Every run writes into another scratch directory, whose path is part of the
+# assertion message, and the runner reports how long the run took: text that
+# differs between runs of one failure and is known to.
+NOISY_EMPTY_CHECK = (
+    "mkdir -p .checks && cat > .checks/test_empty_probe.py <<'VERIFY'\n"
+    "import pathlib, tempfile, unittest\n"
     "from textkit import truncate_words\n"
-    "scratch.write_text(truncate_words('   ', 0))\n"
-    "print('collected 1 item in %.6fs' % (time.perf_counter() - started))\n"
-    "assert scratch.read_text() == '', 'whitespace-only text was kept: see ' + str(scratch)\n"
+    "class WhitespaceOnly(unittest.TestCase):\n"
+    "    def test_gives_an_empty_string(self):\n"
+    "        scratch = pathlib.Path(tempfile.mkdtemp()) / 'observed.txt'\n"
+    "        scratch.write_text(truncate_words('   ', 0))\n"
+    "        self.assertEqual(scratch.read_text(), '', 'whitespace-only text was kept: see ' + str(scratch))\n"
+    "VERIFY\n"
+    "python3 -m unittest discover -s .checks -p test_empty_probe.py"
 )
 
 

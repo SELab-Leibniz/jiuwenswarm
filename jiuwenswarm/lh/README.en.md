@@ -402,19 +402,22 @@ default the controller then runs a feedback stage:
   tool, a shell option, a temporary directory, a project dependency tool the
   checkout lacks) or a command that never started is `environment`; a check
   that did not get its runs before the deadline is `not_run`. A symptom is the
-  exit code and both output streams, compared after the text that differs on
-  every run is masked: the directory name of that run's checkout and paths
-  below a temporary directory on every line; timestamps, durations and object
-  addresses only on lines that state no expectation, comparison or error (a
-  test framework's summary line, for example), and never inside quotes. A
-  number, a time or a hexadecimal value on an assertion or error line, and a
-  quoted value a diff prints on a line of its own (`+ '12ms'`), is what was
-  asserted, and a difference there is a different symptom. Output the runner
-  cut at 12,000 characters is compared from its first complete line when it has
-  one; a cut single line is compared as it is. Raw output bytes need not be
-  equal, and two different assertions that both exit with 1 are not the same
-  failure; when noise and assertion cannot be told apart, the runs are reported
-  as `inconsistent`, a command that keeps failing with differing symptoms.
+  exit code and both output streams, compared after exactly the text that is
+  known to differ between runs of one failure is masked: the directory name of
+  that run's checkout and directory names below a temporary root on every
+  line, and the times in a line that, as a whole, is a test runner's report of
+  how long a run or a test took (pytest's `=== 1 failed in 0.12s ===`,
+  unittest's `Ran 1 test in 0.001s`, Node's `duration_ms`, Jest's `Time:`,
+  Vitest's `Duration` and `Start at`, a test or file line with its status mark
+  and `(12 ms)`, the go test and cargo test summaries). Everything else is
+  compared as it is, quoted or not: a duration, a time of day or a hexadecimal
+  value anywhere else, a line of a multi-line diff included
+  (`+   color: 0xff2200,`), may be what was asserted, and the product cannot
+  tell it from text a check prints itself, so two runs that differ there are
+  `inconsistent` and the author is shown both. Output the runner cut at 12,000
+  characters is compared from its first complete line when it has one; a cut
+  single line is compared as it is. Raw output bytes need not be equal, and two
+  different assertions that both exit with 1 are not the same failure.
 - Only `reproduced` and `inconsistent` checks are handed to the original
   author, for one turn. The prompt keeps the whole original requirement and
   says that the checks cover only part of the criteria. A `reproduced` failure
