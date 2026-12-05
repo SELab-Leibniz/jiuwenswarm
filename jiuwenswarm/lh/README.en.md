@@ -203,13 +203,15 @@ input again; a changed input is dispatched again. A criterion whose own native
 call fails to execute (its evidence directory lies in that criterion's own
 native root, and it is no timeout, budget, configuration or protocol failure)
 is parked alone too, without a durable record, so a later invocation asks it
-again; a second such failure in the same review is not local and ends the whole
-group at once, as a timeout, an exhausted budget, a stop, an integrity or a
-storage failure still do. Both original failures then take part in selecting
-the terminal one, so the outcome does not depend on which of them happened
-first. While any criterion lacks a reviewed check the full contract stays
-incomplete, and once the lanes have joined the review closes with the original
-failure.
+again. A later such failure in the same review is parked as well only if
+another original criterion has completed a new reviewed check since the
+previous one; cache hits and the same failure asked again are not new progress.
+Otherwise it is not local and ends the whole group at once, as a timeout, an
+exhausted budget, a stop, an integrity or a storage failure still do. Every
+original execution failure then takes part in selecting the terminal one, so
+the outcome does not depend on which of them happened first. While any
+criterion lacks a reviewed check the full contract stays incomplete, and once
+the lanes have joined the review closes with the original failure.
 
 On a hosted run-JSON legacy suite using the implicit default clarification ratio,
 native mandatory public review may continue past the clarification soft deadline

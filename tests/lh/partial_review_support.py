@@ -402,6 +402,7 @@ class ScriptedNative:
         self._lanes: dict[Path, str] = {}
         self._session: Path | None = None
         self._generator_failed: asyncio.Event | None = None
+        self._failed_generators: set[str] = set()
 
     def _reply(self, kwargs: dict, final: str, *, read: list[str] | None = None):
         """One native reply; ``read`` names the public files its tool records searched and read."""
@@ -542,12 +543,16 @@ class ScriptedNative:
         if criterion in script.failing_generators and "-review-" not in stage:
             from jiuwenswarm.long_horizon.worker import WorkerExecutionError
 
-            self._generator_failed.set()
+            # The reviews wait until every scripted generator has failed, so no
+            # reviewed check is completed between two of these failures.
+            self._failed_generators.add(criterion)
+            if self._failed_generators == set(script.failing_generators):
+                self._generator_failed.set()
             raise WorkerExecutionError(
                 "scripted native process exited before it answered", code="NATIVE_FAILED", output_dir=output
             )
         if script.failing_generators and "-review-" in stage:
-            # Every other criterion is still in review when the generator fails.
+            # Every other criterion is still in review when the generators fail.
             await asyncio.wait_for(self._generator_failed.wait(), 60)
             await asyncio.sleep(0.2)
         first = script.checks.get(criterion, script.project.checks.get(criterion))

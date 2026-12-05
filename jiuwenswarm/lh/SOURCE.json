@@ -286,7 +286,7 @@
       "source_sha256": "6f535a746d461ff3a1a2bd62cbed6e4d91a0400e750b76501bb860229c77a459"
     },
     "jiuwenswarm/lh/plugins/native_checkpoint.py": {
-      "sha256": "ffe907a5f786f1d3bb8f08b0c603736d49adfc8287b5b74ff1abdab7d144eec4",
+      "sha256": "6a2ec0624b8abfcf8ee78dbdd8304b27efb1ccb3b5b3728d6c752179cdef4f8b",
       "source": "src/long_horizon/plugins/native_checkpoint.py",
       "source_sha256": "1c30c1f79616950e27a4e10ded46bb7a84887e869ffae65955931311322771b1"
     },

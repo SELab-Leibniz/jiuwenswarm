@@ -1552,9 +1552,13 @@ class NativeStageRunner:
         # have joined.
         unavailable: dict[int, BaseException] = {}
         parked: set[str] = set()
-        # The one criterion whose own native call failed to run, if any. A
-        # second such failure in the same review is not local to a criterion.
-        local_failures: list[int] = []
+        # Criteria whose own native call failed to run, each with the number of
+        # new reviewed checks this review had completed at that moment. A later
+        # such failure is local only when another original criterion completed
+        # a new reviewed check since the previous one: that is what shows the
+        # shared runtime still answers. Cache hits and the same failure asked
+        # again never advance that number.
+        local_failures: list[tuple[int, int]] = []
         # A restored decision describes this invocation's criteria only.
         self._public_stored_decisions.clear()
         # Once a second authenticated deferral exists the group can never be
@@ -1696,18 +1700,22 @@ class NativeStageRunner:
                             park(index, criterion, exc)
                             return
                     if self._local_execution_failure(exc, child):
-                        if not local_failures:
+                        if not local_failures or genuine_epoch > local_failures[-1][1]:
                             # This criterion's own native call did not run to an answer.
                             # That proves nothing about any other criterion, whose lanes
-                            # keep their work. Nothing durable is written: a later
+                            # keep their work: it is the first such failure, or another
+                            # original criterion completed a new reviewed check since
+                            # the previous one. Nothing durable is written: a later
                             # invocation asks this criterion again. The failure stays
                             # the review's outcome once the lanes have joined.
-                            local_failures.append(index)
+                            local_failures.append((index, genuine_epoch))
                             park(index, criterion, exc)
                             return
-                        # A second one is not local: both original failures stand for
-                        # the terminal selection, and this one ends the group.
-                        failures.setdefault(local_failures[0], unavailable[local_failures[0]])
+                        # No new reviewed check since the previous one: nothing shows
+                        # this failure is local. Every original failure stands for the
+                        # terminal selection, and this one ends the group.
+                        for first, _ in local_failures:
+                            failures.setdefault(first, unavailable[first])
                 raise
             if invoked:
                 genuine_epoch += 1
