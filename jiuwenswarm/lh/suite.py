@@ -537,9 +537,24 @@ def register_suite_checks(runtime: Any, state: Any, *, upgrade_registered: bool 
     verification = state.advisory.get("long_horizon_suite", {}).get("public_verification", {})
     if verification.get("status") != "ready":
         return state
+    return _register_generated_checks(runtime, state, verification["checks"], upgrade_registered=upgrade_registered)
+
+
+def register_reviewed_checks(runtime: Any, state: Any, checks: Any) -> Any:
+    """Register the reviewed methods of an incomplete review exactly as a complete one would.
+
+    The names, commands, requirement and pending disposition are those of
+    ``register_suite_checks``, so the later complete review finds these
+    definitions already present and adds only the missing ones. Registration
+    grants nothing: the review stays incomplete and P1 stays closed.
+    """
+    return _register_generated_checks(runtime, state, list(checks), upgrade_registered=False)
+
+
+def _register_generated_checks(runtime: Any, state: Any, checks: list[Any], *, upgrade_registered: bool) -> Any:
     registered = {row["name"]: row for row in state.checks}
     proposals = []
-    for check in verification["checks"]:
+    for check in checks:
         name = "suite-" + check["id"]
         original = check["command"]
         command = _suite_shell_command(original)

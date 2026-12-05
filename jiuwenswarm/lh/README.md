@@ -256,3 +256,43 @@ jiuwenswarm-process --lh --help
 时间不足 `min(60, max(1, turn_timeout_seconds))`，则跳过。原始 P0 回执、快照和原始进度保留在
 重试标记中；若第二次草稿已保存但尚未封存，恢复时先封存并终结该标记，不会重放外部调用。
 默认关闭时冻结输入不变，旧 Work 的配置字节保持不变。
+
+## 公开复审未完成时的检查反馈
+
+宿主 run-json 的 legacy suite 由原生插件执行强制的完整公开复审。只要有一项准则无法复审，复审即关闭，
+Work 回到 `p0_saved`，本次调用交付已保存的首稿。此前已经完成严格复审的准则各自留下了可执行的检查，
+原始预算往往还有剩余。此时控制器默认执行一个反馈阶段：
+
+- 只使用本 Work、本次输入中仍能自证的已复审准则检查点。检查按完整复审发布时的名字
+  （`suite-ac<序号>-check<n>`）注册为 Core 的待定检查，由 Core 在候选检查点的独立检出中执行，
+  不生成、修补或推断任何检查，也不发起模型调用。未复审的准则保持待核，Goal Contract 和任务要求不变。
+- 同一候选至多观测两次。两次都通过记为 `passed`；两次都失败且症状相同记为 `reproduced`；两次都失败
+  但症状不同记为 `inconsistent`；一次通过一次失败记为 `unreliable`；检查运行器记录了缺失的前置条件
+  （工具、shell 选项、临时目录）或命令未能启动记为 `environment`；截止前未能跑完记为 `not_run`。
+  症状按退出码和两路输出比较，比较前屏蔽每次运行各不相同的文本：本次检出的目录名、临时目录下的路径、
+  时间戳、耗时和对象地址。原始输出字节不必相同，同为退出码 1 的两条不同断言也不算同一失败。
+- 只有 `reproduced` 和 `inconsistent` 会交给原作者一轮修复。提示保留完整的原始要求，说明检查只覆盖
+  部分准则。`reproduced` 引用一次运行的输出；`inconsistent` 逐次引用每次运行的输出，并说明其中任何
+  一次都不能当作原因。`unreliable`、`environment` 只列出名称，不作为修改依据。
+- 作者的一轮沿用原实现用途的准入、原绝对截止和普通的候选保存路径，并在截止前为新稿留出两次观测的时间。
+  准入标记在外部调用之前落盘。
+- 新稿只有在此前每次都失败的某项检查现在两次都通过、且此前通过的检查无一例外仍然通过时才被选用，
+  随后针对剩余的失败继续下一轮。未修复、发生倒退、树未变化、无法在截止前判定或观测条件变化时，
+  交付上一份稿，阶段结束。同一棵树的同一组失败只交给作者一次。
+- Core 不能把较早的稿重新设为当前候选，未被选用的新稿仍是 Core 的当前候选，交付以本阶段在 Work 中的
+  记录为准（`selection.json` 的 `export_status` 为 `exported_from_partial_review_feedback`）。
+  同一 Work 的后续调用在开始复审之前先读取该记录：准入后未保存的一轮不重放（`not_auto_resumable`）；
+  已保存但未判定的稿先判定，不再调用作者；此前保留了旧稿的 Work 直接交付旧稿，不再复审，也不进入绑定和 P1。
+- 该阶段不是公开验证：`selection.json` 的 `public_verification` 保持为空，复审仍未完成，
+  不产生 P1 准入、验收或交付，`stop_reason` 仍是复审关闭的原因。作者这一轮自身超时只记入该轮记录；
+  只有原生配置漂移会像其它任何一轮那样把 `stop_reason` 记为 `configuration_drift`。
+
+阶段的完整记录写入私有输出目录的 `partial-review-feedback.json` 和 `selection.json` 的
+`long_horizon.partial_review_feedback`。`lh.finished` 在该阶段运行过时增加 `partial_review_feedback`
+块，只含计数和封闭标签：`status`、`stop`、`reviewed_checks`、`rounds`、`rounds_selected`、
+`selected`（`first_draft` 或 `later_draft`）以及首稿和所选稿的六类计数；不含检查名、命令、输出、路径或模型文本。
+阶段未运行时整键省略。
+
+`--no-partial-review-feedback` 关闭该阶段，行为与此前一致。关闭会写入冻结输入，默认开启时冻结输入不变，
+旧 Work 的配置字节保持不变。benchmark 流程、带 `--verify` 的 suite、bounded 配置和非宿主入口没有
+强制的完整公开复审，不执行该阶段。

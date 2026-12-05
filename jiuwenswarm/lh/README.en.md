@@ -322,3 +322,78 @@ original P0 receipt, snapshot and progress stay under the retry marker. If the
 second draft was saved but not yet sealed, resume seals it and closes the marker
 without replaying the external call. With the default off, frozen input bytes
 are unchanged, including for old Works.
+
+## Check feedback after an incomplete public review
+
+The legacy suite of a hosted run-json has its native plugin run a mandatory,
+complete public review. When one criterion cannot be reviewed the review
+closes, the Work returns to `p0_saved` and the invocation delivers the saved
+first draft. The criteria that were strictly reviewed before that point each
+left executable checks, and much of the original budget is usually unused. By
+default the controller then runs a feedback stage:
+
+- It uses only the reviewed criterion checkpoints of this Work and this input
+  that still prove themselves. The checks are registered as pending Core checks
+  under the names a complete review publishes (`suite-ac<ordinal>-check<n>`)
+  and Core executes them in its own checkout of the candidate checkpoint. No
+  check is generated, repaired or inferred, and no model is called. A criterion
+  that was not reviewed stays unverified; the Goal Contract and the task stay
+  as they are.
+- One candidate is observed at most twice. Two passing runs are `passed`; two
+  failing runs with the same symptom are `reproduced`; two failing runs with
+  different symptoms are `inconsistent`; one passing and one failing run are
+  `unreliable`; a missing prerequisite recorded by the check runner (a tool, a
+  shell option, a temporary directory) or a command that never started is
+  `environment`; a check that did not get its runs before the deadline is
+  `not_run`. A symptom is the exit code and both output streams, compared after
+  the text that differs on every run is masked: the directory name of that
+  run's checkout, paths below a temporary directory, timestamps, durations and
+  object addresses. Raw output bytes need not be equal, and two different
+  assertions that both exit with 1 are not the same failure.
+- Only `reproduced` and `inconsistent` checks are handed to the original
+  author, for one turn. The prompt keeps the whole original requirement and
+  says that the checks cover only part of the criteria. A `reproduced` failure
+  quotes the output of one run; an `inconsistent` one quotes every run and says
+  that none of them is known to be the cause. `unreliable` and `environment`
+  checks are named only and are no ground for a change.
+- The author's turn uses the ordinary implementation admission, the original
+  absolute deadline and the ordinary candidate save, and ends early enough for
+  its draft to be observed twice before that deadline. The admission marker is
+  persisted before the external call.
+- A later draft is selected only when a check that failed in every run now
+  passes twice and every check that passed still passes; the stage then
+  continues with the failures that are left. When nothing was repaired,
+  something regressed, the tree did not change, the draft cannot be judged
+  before the deadline or the observations are not comparable, the earlier draft
+  is delivered and the stage ends. The same failures of the same tree are
+  handed to the author once.
+- Core cannot make an earlier draft its current candidate again, so a later
+  draft that was not selected stays Core's candidate and the stage's record in
+  the Work decides what is delivered (`export_status` in `selection.json` is
+  `exported_from_partial_review_feedback`). A later invocation of the same Work
+  reads that record before it starts a review: a turn that was admitted and
+  never saved is not replayed (`not_auto_resumable`); a draft that was saved
+  and never judged is judged first, without another author turn; a Work that
+  kept an earlier draft delivers it and is neither reviewed again nor bound or
+  continued into P1.
+- The stage is not a public verification. `public_verification` in
+  `selection.json` stays empty, the review stays incomplete, nothing is
+  admitted to P1, accepted or delivered by it, and `stop_reason` remains the
+  reason the review closed. A timeout of the author's own turn is recorded with
+  that turn only; a drifted native configuration alone sets `stop_reason` to
+  `configuration_drift`, as it does after any other turn.
+
+The full record of the stage is written to `partial-review-feedback.json` in
+the private output directory and to `long_horizon.partial_review_feedback` in
+`selection.json`. When the stage ran, `lh.finished` gains a
+`partial_review_feedback` block of counts and closed labels only: `status`,
+`stop`, `reviewed_checks`, `rounds`, `rounds_selected`, `selected`
+(`first_draft` or `later_draft`) and the six class counts of the first and of
+the selected draft. It carries no check name, command, output, path or model
+text, and is omitted when the stage did not run.
+
+`--no-partial-review-feedback` switches the stage off and keeps the earlier
+behavior. The opt-out is bound to the frozen input; with the default on, frozen
+input bytes are unchanged, including for old Works. The benchmark workflow, a
+suite with `--verify`, the bounded profile and non-hosted entries have no
+mandatory complete public review and never run the stage.

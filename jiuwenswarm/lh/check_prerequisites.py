@@ -3,6 +3,11 @@
 
 The runner still owns all command execution, output, timeouts and verdicts.
 Core persists the observations in its ordinary candidate-bound check results.
+
+The runner starts every check in the one disposable checkout Core made for the
+verification. A derived check is written for the committed candidate, so before
+one starts the checkout is returned to that commit and what the previous check
+left in it is recorded on that check's result.
 """
 
 from __future__ import annotations
@@ -26,6 +31,97 @@ _STRICT = r"(?:set[ \t]+-(?P<flags>[eu]+)[ \t]*;[ \t]*)?"
 _FIRST_TOOL = re.compile(_STRICT + r"(?P<tool>[a-z0-9]+)(?=[ \t\n]|$)")
 _PIPEFAIL = re.compile(r"set[ \t]+-(?P<flags>[eu]*)o[ \t]+pipefail[ \t]*(?:;|\n|$)")
 _TMP = re.compile(r"(?:^|[;\n])[ \t]*(?:env[ \t]+)?TMPDIR=(/tmp/[A-Za-z0-9_./-]+)(?=[ \t])")
+# Variables that point Git at another repository, index or work tree.
+_GIT_REDIRECTS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+    }
+)
+_RESIDUE_ENTRIES = 20
+
+
+def _git(arguments: list[str], root: str) -> subprocess.CompletedProcess:
+    env = {key: value for key, value in os.environ.items() if key not in _GIT_REDIRECTS}
+    return subprocess.run(
+        ["git", *arguments],
+        cwd=root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+
+
+def _checkout_git(checkout: dict, *arguments: str) -> subprocess.CompletedProcess:
+    """Run Git on the identified checkout only: never rediscovered, never hooked."""
+    fixed = ["--git-dir=" + checkout["git_dir"], "--work-tree=" + checkout["root"]]
+    return _git([*fixed, "-c", "core.hooksPath=" + os.devnull, *arguments], checkout["root"])
+
+
+def _checkout_state(checkout: dict) -> tuple[list[str] | None, bool]:
+    """Return Git's status lines and whether HEAD is detached at the sealed candidate."""
+    status = _checkout_git(checkout, "status", "--porcelain")
+    head = _checkout_git(checkout, "rev-parse", "--verify", "HEAD")
+    branch = _checkout_git(checkout, "symbolic-ref", "-q", "HEAD")
+    detached = head.returncode == 0 and head.stdout.strip() == checkout["candidate"] and branch.returncode == 1
+    return (status.stdout.splitlines() if status.returncode == 0 else None), detached
+
+
+def _link_intact(checkout: dict) -> bool:
+    link = os.path.join(checkout["root"], ".git")
+    return not os.path.islink(link) and os.path.isfile(link) and Path(link).read_bytes() == checkout["link"]
+
+
+def _sealed_checkout(candidate: object) -> dict | None:
+    """Identify Core's disposable verification checkout; None leaves the directory alone."""
+    if not isinstance(candidate, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", candidate):
+        return None
+    root = os.path.realpath(os.getcwd())
+    link = os.path.join(root, ".git")
+    # Core adds the checkout as a linked worktree: its .git is a file naming a private directory.
+    if os.path.islink(link) or not os.path.isfile(link):
+        return None
+    found = _git(["rev-parse", "--absolute-git-dir", "--show-toplevel"], root)
+    paths = found.stdout.splitlines()
+    if found.returncode != 0 or len(paths) != 2 or os.path.realpath(paths[1]) != root:
+        return None
+    checkout = {"root": root, "git_dir": paths[0], "candidate": candidate, "link": Path(link).read_bytes()}
+    # Only a clean, detached checkout of the sealed candidate is ever put back. Whatever
+    # appears in it afterwards was written by the commands the runner started there.
+    return checkout if _checkout_state(checkout) == ([], True) else None
+
+
+def _put_back(checkout: dict) -> dict | None:
+    """Return the checkout to the committed candidate; describe what a check left in it.
+
+    Tracked files, the index and HEAD go back to the candidate, and untracked files that Git
+    does not ignore are removed. Ignored files stay, and no ref is moved.
+    """
+    intact = _link_intact(checkout)
+    entries, detached = _checkout_state(checkout)
+    if intact and entries == [] and detached:
+        return None
+    restored = False
+    if intact:
+        _checkout_git(checkout, "checkout", "--quiet", "--force", "--detach", checkout["candidate"])
+        _checkout_git(checkout, "clean", "-ffd", "--quiet")
+        restored = _link_intact(checkout) and _checkout_state(checkout) == ([], True)
+    entries = entries or []
+    return {
+        "entries": [line[:300] for line in entries[:_RESIDUE_ENTRIES]],
+        "omitted": max(0, len(entries) - _RESIDUE_ENTRIES),
+        "head_moved": not detached,
+        "restored": restored,
+    }
 
 
 def _leading_tool(script, errexit):
@@ -133,6 +229,12 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str):
     checks = manifest["checks"]
     index = 0
     observation = []
+    checkout = None
+    if any(check.get("source") == "derived" for check in checks[1:]):
+        try:
+            checkout = _sealed_checkout(manifest.get("candidate"))
+        except (OSError, subprocess.SubprocessError):
+            checkout = None
     original_dumps = json.dumps
     original_popen = subprocess.Popen
 
@@ -183,9 +285,22 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str):
         # Both pinned runners publish the completed row before starting the
         # next one. Preserve their streamed output and their atomic write,
         # including when the collection subsequently times out.
-        nonlocal index, observation
+        nonlocal index, observation, checkout
         following = _record_completed_check(payload, manifest, index, observation)
         if following != index:
+            # Supplied commands are the task owner's own sequence and keep sharing the
+            # checkout. A derived check gets the committed candidate, before the runner
+            # reads its pinned definition files.
+            if checkout is not None and following < len(checks) and checks[following].get("source") == "derived":
+                try:
+                    left = _put_back(checkout)
+                except (OSError, subprocess.SubprocessError):
+                    left = {"entries": [], "omitted": 0, "head_moved": False, "restored": False}
+                if left is not None:
+                    payload["results"][index]["checkout_residue"] = left
+                    if not left["restored"]:
+                        # The checkout is no longer one this wrapper can vouch for.
+                        checkout = None
             observation = []
             index = following
         return original_dumps(payload, *args, **kwargs)

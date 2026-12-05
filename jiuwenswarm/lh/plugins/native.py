@@ -515,6 +515,23 @@ class NativeClarification(SideCalls):
             return None
         return decision if type(decision) is str and decision in PUBLIC_SUPPLEMENT_DECISIONS else None
 
+    @staticmethod
+    def _reviewed_public_checks(runner: Any, prompt: str, criteria: tuple) -> tuple[dict[str, Any], ...]:
+        """Read the reviewed checks that survive an incomplete review; never raise.
+
+        What the controller does with them is optional. A runner without the
+        reader, a checkpoint that no longer proves itself or an unreadable
+        store therefore yields no check instead of changing how the review
+        closes.
+        """
+        reader = getattr(runner, "reviewed_public_checks", None)
+        if not callable(reader):
+            return ()
+        try:
+            return tuple(reader(prompt, criteria))
+        except (PlanningCheckpointError, OSError, ValueError, TypeError):
+            return ()
+
     def _recoverable_public_review(
         self,
         runner,
@@ -568,6 +585,7 @@ class NativeClarification(SideCalls):
             completed_count=degradation["completed_count"],
             required_count=degradation["required_count"],
             timer_owner=timer_owner,
+            reviewed_checks=self._reviewed_public_checks(runner, prompt, criteria),
         )
         set_public_review(progress)
         self.public_verification_degradation = degradation
