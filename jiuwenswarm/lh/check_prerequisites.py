@@ -16,6 +16,12 @@ checkout receives its own copy before the first check (``_hand_over``). A
 failed derived check that names a project tool the checkout does not have is
 recorded as a missing dependency, not as candidate behavior.
 
+That copy stays what was captured for every derived check (``_DependencyGuard``):
+what one check changed, removed or added under the copied roots is recorded on
+its result and put back from the capture before the next derived check starts.
+A derived check that cannot get the captured dependencies is not run, and its
+result says why.
+
 This file runs as ``python -I`` from Core's verification command: it imports
 nothing but the standard library.
 """
@@ -241,7 +247,7 @@ def _remove_copied(root: str, roots: list[str]) -> None:
         shutil.rmtree(target, ignore_errors=True)
 
 
-def _hand_over(input_dir: Path, root: str) -> dict:
+def _hand_over(input_dir: Path, root: str, manifest: dict | None = None) -> dict:
     """Give this checkout its own copy of the dependencies captured for the Work.
 
     Only for a candidate whose tracked manifests and lock files are, blob for
@@ -259,10 +265,11 @@ def _hand_over(input_dir: Path, root: str) -> dict:
         summary.update(status=status, reason=reason[:300], seconds=round(time.monotonic() - started, 3))
         return summary
 
-    try:
-        manifest = _read_dependency_manifest(input_dir)
-    except (OSError, ValueError, AttributeError) as exc:
-        return done("skipped", f"captured dependency manifest is unavailable: {exc}")
+    if manifest is None:
+        try:
+            manifest = _read_dependency_manifest(input_dir)
+        except (OSError, ValueError, AttributeError) as exc:
+            return done("skipped", f"captured dependency manifest is unavailable: {exc}")
     roots = list(manifest["roots"])
     summary["roots"] = roots
     if _checkout_identity(root) != manifest["identity"]:
@@ -315,6 +322,237 @@ def _hand_over(input_dir: Path, root: str) -> dict:
         return done("skipped", f"dependency copy failed: {exc}")
     summary.update(files=files, bytes=size)
     return done("materialized")
+
+
+def _entry_state(path: str) -> tuple | None:
+    """The lstat identity of one copied entry; None when nothing is there."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return ("unreadable", exc.errno)
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = None
+        return ("link", info.st_ino, info.st_ctime_ns, target)
+    if stat.S_ISDIR(info.st_mode):
+        return ("dir", info.st_ino, stat.S_IMODE(info.st_mode), info.st_mtime_ns, info.st_ctime_ns)
+    kind = "file" if stat.S_ISREG(info.st_mode) else "other"
+    return (kind, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, stat.S_IMODE(info.st_mode))
+
+
+def _same_entry(before: tuple | None, now: tuple | None) -> bool:
+    if before is None or now is None or before[0] != now[0]:
+        return before == now
+    # A directory is the same directory while its inode and mode are; its times say
+    # only that its entries changed, which the listing settles.
+    return before[:3] == now[:3] if before[0] == "dir" else before == now
+
+
+def _remove_tree(path: str) -> None:
+    """Remove a real directory inside the checkout; links in it are removed, never followed."""
+    os.chmod(path, 0o700)
+    for directory, names, _files in os.walk(path):
+        for name in names:
+            child = os.path.join(directory, name)
+            if not os.path.islink(child):
+                os.chmod(child, 0o700)
+    shutil.rmtree(path)
+
+
+class _DependencyGuard:
+    """Keep one verification's copied dependencies at what the controller captured.
+
+    The identity of every copied entry is taken once, right after ``_hand_over``.
+    Changing a file's content or metadata gives it a new ctime, which no ordinary
+    write can set back; replacing an entry gives it a new inode; adding or removing
+    an entry gives its directory a new mtime. So between checks one lstat per copied
+    entry finds what a check changed, and only directories whose times moved are
+    listed. Changed and removed entries are copied again from the capture with the
+    manifest's size and digest, entries a check added are removed. Nothing is
+    followed through a link and nothing outside the copied roots is written. When the
+    copy cannot be put back, the guard stops vouching for it and later derived
+    checks are not run.
+    """
+
+    def __init__(self, input_dir: Path, root: str, manifest: dict) -> None:
+        self.source = input_dir / "roots"
+        self.root = root
+        self.entries = {str(entry["path"]): entry for entry in manifest["entries"]}
+        self.children: dict[str, set[str]] = {
+            path: set() for path, entry in self.entries.items() if entry["kind"] == "dir"
+        }
+        for path in self.entries:
+            parent, _separator, name = path.rpartition("/")
+            if parent in self.children:
+                self.children[parent].add(name)
+        self.trusted = True
+        self.reason = ""
+        self.baseline = self._snapshot()
+        if any(_entry_state(self._path(path)) is None for path in manifest["roots"]):
+            raise ValueError("a copied dependency root is missing")
+
+    def _path(self, relative: str) -> str:
+        return os.path.join(self.root, relative)
+
+    def _real_parents(self, relative: str) -> bool:
+        """Whether every directory between the checkout and ``relative`` is a real directory."""
+        parts = relative.split("/")[:-1]
+        current = self.root
+        for part in parts:
+            current = os.path.join(current, part)
+            try:
+                if not stat.S_ISDIR(os.lstat(current).st_mode):
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def _snapshot(self) -> dict[str, tuple | None]:
+        states: dict[str, tuple | None] = {}
+        gone: set[str] = set()
+        # Sorted: a directory is seen before what is below it, and nothing below a
+        # directory that is no longer a real directory is looked up through it.
+        for path in sorted(self.entries):
+            if path.rpartition("/")[0] in gone:
+                states[path] = None
+                gone.add(path)
+                continue
+            state = _entry_state(self._path(path))
+            states[path] = state
+            if self.entries[path]["kind"] == "dir" and (state is None or state[0] != "dir"):
+                gone.add(path)
+        return states
+
+    def changes(self) -> dict[str, list[str]] | None:
+        """What differs from the captured copy now: changed, removed and added entries."""
+        current = self._snapshot()
+        changed: list[str] = []
+        removed: list[str] = []
+        added: list[str] = []
+        for path, before in self.baseline.items():
+            now = current[path]
+            if now is None:
+                removed.append(path)
+                continue
+            if not _same_entry(before, now):
+                changed.append(path)
+            if self.entries[path]["kind"] == "dir" and now[0] == "dir" and (
+                before is None or before[3:] != now[3:] or not _same_entry(before, now)
+            ):
+                try:
+                    names = set(os.listdir(self._path(path)))
+                except OSError:
+                    if path not in changed:
+                        changed.append(path)
+                    continue
+                added.extend(path + "/" + name for name in sorted(names - self.children[path]))
+        if not (changed or removed or added):
+            return None
+        return {"changed": sorted(changed), "removed": sorted(removed), "added": sorted(added)}
+
+    def restore(self, found: dict[str, list[str]]) -> bool:
+        """Put the copy back to the capture; False (and no further checks) when it cannot be."""
+        try:
+            self._restore(found)
+            left = self.changes()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            left, error = {"unrestored": ["?"]}, exc
+        else:
+            error = None
+        if left is not None:
+            self.trusted = False
+            first = next((paths[0] for paths in left.values() if paths), "?")
+            self.reason = f"could not restore {first}" + (f": {error}" if error is not None else "")
+            self.reason = self.reason[:300]
+            return False
+        return True
+
+    def _restore(self, found: dict[str, list[str]]) -> None:
+        # A directory a check made inaccessible is opened again first, top-down.
+        for path in sorted(self.entries):
+            if self.entries[path]["kind"] == "dir" and self._real_parents(path):
+                info = os.lstat(self._path(path)) if os.path.lexists(self._path(path)) else None
+                if info is not None and stat.S_ISDIR(info.st_mode) and (info.st_mode & 0o700) != 0o700:
+                    os.chmod(self._path(path), stat.S_IMODE(info.st_mode) | 0o700)
+        found = self.changes() or {"changed": [], "removed": [], "added": []}
+        replace = set(found["removed"])
+        modes: set[str] = set()
+        for path in found["changed"]:
+            if self.entries[path]["kind"] != "dir":
+                replace.add(path)
+                continue
+            state = _entry_state(self._path(path))
+            if state is not None and state[0] == "dir" and self._real_parents(path):
+                modes.add(path)
+                continue
+            # Not a directory any more: it goes, with everything the capture has below it.
+            replace.add(path)
+            replace.update(entry for entry in self.entries if entry.startswith(path + "/"))
+        for path in sorted(replace | set(found["added"])):
+            if not self._real_parents(path):
+                continue  # it goes with the ancestor that replaced its directory
+            full = self._path(path)
+            try:
+                info = os.lstat(full)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                _remove_tree(full)
+            else:
+                os.unlink(full)
+        for path in sorted(replace):
+            entry = self.entries[path]
+            full = self._path(path)
+            if not self._real_parents(path):
+                raise ValueError("dependency destination parent is not a real directory: " + path)
+            if entry["kind"] == "dir":
+                os.mkdir(full, 0o700)
+            elif entry["kind"] == "file":
+                _copy_dependency_file(self.source / path, Path(full), entry)
+            else:
+                target = entry.get("target")
+                if not isinstance(target, str) or not target or os.path.isabs(target):
+                    raise ValueError("captured dependency link is invalid: " + path)
+                resolved = os.path.realpath(os.path.join(os.path.dirname(full), target))
+                if os.path.commonpath([resolved, self.root]) != self.root:
+                    raise ValueError("captured dependency link leaves the checkout: " + path)
+                os.symlink(target, full)
+        for path in sorted(replace | modes, reverse=True):
+            entry = self.entries[path]
+            mode = entry.get("mode")
+            if entry["kind"] == "link" or isinstance(mode, bool) or not isinstance(mode, int):
+                continue
+            os.chmod(self._path(path), (mode | 0o700) if entry["kind"] == "dir" else mode)
+        # What was put back is the new identity of the copy.
+        self.baseline = self._snapshot()
+        for path, entry in self.entries.items():
+            state = self.baseline[path]
+            if state is None or state[0] != entry["kind"]:
+                raise ValueError("dependency entry was not restored: " + path)
+            if entry["kind"] == "file" and state[2] != entry.get("size"):
+                raise ValueError("dependency file was not restored: " + path)
+            if entry["kind"] == "link" and state[3] != entry.get("target"):
+                raise ValueError("dependency link was not restored: " + path)
+        touched = {path.rpartition("/")[0] for path in replace | set(found["added"])} | replace
+        for path in sorted(touched & set(self.children)):
+            if set(os.listdir(self._path(path))) != self.children[path]:
+                raise ValueError("dependency directory was not restored: " + path)
+
+    def refusal(self) -> str:
+        """The command a derived check runs instead when the copy is no longer the capture."""
+        message = (
+            "dependency_integrity: the copied project dependencies of this verification are no longer the "
+            "captured ones (" + self.reason + "); this check was not run"
+        )
+        return "printf '%s\\n' " + shlex.quote(message) + " >&2; exit 1"
+
+
+def _residue_paths(paths: list[str]) -> list[str]:
+    return [path[:300] for path in paths[:_RESIDUE_ENTRIES]]
 
 
 def _declared_tools(root: str, manifest: dict | None) -> frozenset[str]:
@@ -491,15 +729,24 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
     handoff = None
     dependencies = None
     derived = any(check.get("source") == "derived" for check in checks)
+    guard = None
     if derived and dependency_input is not None:
         try:
             dependencies = _read_dependency_manifest(dependency_input)
         except (OSError, ValueError, AttributeError):
             dependencies = None
         try:
-            handoff = _hand_over(dependency_input, root)
+            handoff = _hand_over(dependency_input, root, dependencies)
         except (OSError, subprocess.SubprocessError) as exc:
             handoff = {"schema": _HANDOFF_SCHEMA, "status": "skipped", "reason": str(exc)[:300], "roots": []}
+        if handoff.get("status") == "materialized" and dependencies is not None:
+            try:
+                guard = _DependencyGuard(dependency_input, root, dependencies)
+                handoff["watched"] = True
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                # Without its identity the copy cannot be vouched for between checks.
+                guard = None
+                handoff.update(watched=False, reason=f"copied dependencies cannot be watched: {exc}"[:300])
     try:
         declared = _declared_tools(root, dependencies) if derived else frozenset()
     except (OSError, ValueError):
@@ -507,6 +754,23 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
     tool_directories = _tool_directories(dependencies)
     # Declared tools a derived check names that its checkout does not have when it starts.
     absent: dict[int, list[str]] = {}
+    # Derived checks that were not run because the copied dependencies were not the capture,
+    # and what was put back right before a derived check started.
+    refused: dict[int, str] = {}
+    at_start: dict[int, dict] = {}
+
+    def guarded(found: dict[str, list[str]]) -> dict:
+        started = time.monotonic()
+        restored = guard.restore(found)
+        listed = [path for paths in found.values() for path in paths]
+        return {
+            "changed": _residue_paths(found["changed"]),
+            "removed": _residue_paths(found["removed"]),
+            "added": _residue_paths(found["added"]),
+            "omitted": max(0, len(listed) - sum(min(len(paths), _RESIDUE_ENTRIES) for paths in found.values())),
+            "restored": restored,
+            "seconds": round(time.monotonic() - started, 3),
+        }
     original_dumps = json.dumps
     original_popen = subprocess.Popen
 
@@ -540,16 +804,29 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                 and os.name == "posix"
             ):
                 observation = self._prerequisite_observation
-                try:
-                    absent[index] = _missing_tools(
-                        root, _named_project_tools(args, root, declared), tool_directories
-                    )
-                except OSError:
-                    absent[index] = []
-                try:
-                    args, descriptors = _observed_shell(args, observation)
-                except OSError:
-                    descriptors = ()
+                if guard is not None and guard.trusted:
+                    # Whatever changed the copy since the last check ended (a process
+                    # left running, a supplied command) is put back before this one.
+                    try:
+                        found = guard.changes()
+                    except OSError as exc:
+                        guard.trusted, guard.reason, found = False, f"cannot inspect the copy: {exc}"[:300], None
+                    if found is not None:
+                        at_start[index] = guarded(found)
+                if guard is not None and not guard.trusted:
+                    refused[index] = guard.reason
+                    args, descriptors = guard.refusal(), ()
+                else:
+                    try:
+                        absent[index] = _missing_tools(
+                            root, _named_project_tools(args, root, declared), tool_directories
+                        )
+                    except OSError:
+                        absent[index] = []
+                    try:
+                        args, descriptors = _observed_shell(args, observation)
+                    except OSError:
+                        descriptors = ()
                 if descriptors:
                     kwargs["pass_fds"] = descriptors
             super().__init__(args, *extra, **kwargs)
@@ -587,6 +864,44 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                         "tools": missing,
                         "handoff": (handoff or {}).get("status", "not_captured"),
                     }
+                if index in at_start:
+                    row["dependency_restored_before_start"] = at_start[index]
+                if index in refused:
+                    row["dependency_prerequisite"] = {
+                        "kind": "dependency_integrity",
+                        "value": "not run",
+                        "reason": refused[index],
+                        "restored": False,
+                    }
+            if guard is not None and guard.trusted and (
+                row.get("source") == "derived"
+                or (following < len(checks) and checks[following].get("source") == "derived")
+            ):
+                # What this check left in the copied dependencies, put back before the
+                # next derived check. A supplied command keeps its own sequence: it is
+                # looked at only where the derived checks begin.
+                try:
+                    found = guard.changes()
+                except OSError as exc:
+                    guard.trusted, guard.reason, found = False, f"cannot inspect the copy: {exc}"[:300], None
+                if found is not None:
+                    left_behind = guarded(found)
+                    row["dependency_residue"] = left_behind
+                    if (
+                        row.get("source") == "derived"
+                        and row.get("status") == "failed"
+                        and type(row.get("exit_code")) is int
+                        and "dependency_prerequisite" not in row
+                        and (found["changed"] or found["removed"])
+                    ):
+                        # It failed on dependencies it had changed itself: that says
+                        # nothing about the candidate.
+                        row["dependency_prerequisite"] = {
+                            "kind": "dependency_integrity",
+                            "value": (found["changed"] or found["removed"])[0][:300],
+                            "reason": "the check changed the captured dependencies while it ran",
+                            "restored": left_behind["restored"],
+                        }
             # Supplied commands are the task owner's own sequence and keep sharing the
             # checkout. A derived check gets the committed candidate, before the runner
             # reads its pinned definition files.
