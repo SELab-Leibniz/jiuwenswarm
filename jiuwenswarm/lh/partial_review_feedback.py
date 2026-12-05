@@ -193,8 +193,9 @@ _RUNNER_TAIL_CHARS = 12000
 # Text that two runs of one command on one candidate print differently while
 # failing the same way: when they ran, how long they took and where objects
 # were allocated. It is masked only on a line that states no expectation,
-# comparison or error: a duration, a time of day or a number in such a line is
-# what the assertion asserted, and two runs that differ there failed
+# comparison or error, and never inside quotes: a duration, a time of day or a
+# number in such a line, or a quoted value that a diff prints on a line of its
+# own, is what the assertion asserted, and two runs that differ there failed
 # differently. Anything else that differs makes the runs different failures.
 _RUN_SPECIFIC = (
     (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?"), "<time>"),
@@ -207,6 +208,7 @@ _DIAGNOSTIC_LINE = re.compile(
     r"(?i)assert|expect|actual|error|exception|mismatch|differ|should|must|\bgot\b|\bwant\b"
     r"|[\w'\")\]]\s*(?:!==?|===?|<=|>=)\s*[\w'\"(\[-]"
 )
+_QUOTED = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|`[^`\n]*`")
 
 
 def _temporary_paths() -> re.Pattern[str]:
@@ -240,10 +242,19 @@ def _stable(text: object, run_id: str) -> str:
     lines = []
     for line in value.split("\n"):
         if not _DIAGNOSTIC_LINE.search(line):
-            for pattern, label in _RUN_SPECIFIC:
-                line = pattern.sub(label, line)
+            pieces, start = [], 0
+            for quoted in _QUOTED.finditer(line):
+                pieces.extend((_masked(line[start:quoted.start()]), quoted.group(0)))
+                start = quoted.end()
+            line = "".join(pieces) + _masked(line[start:])
         lines.append(line)
     return "\n".join(lines)
+
+
+def _masked(text: str) -> str:
+    for pattern, label in _RUN_SPECIFIC:
+        text = pattern.sub(label, text)
+    return text
 
 
 def symptom(row: dict[str, Any], run_id: str) -> str:

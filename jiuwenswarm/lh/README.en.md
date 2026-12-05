@@ -402,14 +402,15 @@ default the controller then runs a feedback stage:
   every run is masked: the directory name of that run's checkout and paths
   below a temporary directory on every line; timestamps, durations and object
   addresses only on lines that state no expectation, comparison or error (a
-  test framework's summary line, for example). A number, a time or a
-  hexadecimal value on an assertion or error line is what was asserted, and a
-  difference there is a different symptom. Output the runner cut at 12,000
-  characters is compared from its first complete line when it has one; a cut
-  single line is compared as it is. Raw output bytes need not be equal, and two
-  different assertions that both exit with 1 are not the same failure; when
-  noise and assertion cannot be told apart, the runs are reported as
-  `inconsistent`, a command that keeps failing with differing symptoms.
+  test framework's summary line, for example), and never inside quotes. A
+  number, a time or a hexadecimal value on an assertion or error line, and a
+  quoted value a diff prints on a line of its own (`+ '12ms'`), is what was
+  asserted, and a difference there is a different symptom. Output the runner
+  cut at 12,000 characters is compared from its first complete line when it has
+  one; a cut single line is compared as it is. Raw output bytes need not be
+  equal, and two different assertions that both exit with 1 are not the same
+  failure; when noise and assertion cannot be told apart, the runs are reported
+  as `inconsistent`, a command that keeps failing with differing symptoms.
 - Only `reproduced` and `inconsistent` checks are handed to the original
   author, for one turn. The prompt keeps the whole original requirement and
   says that the checks cover only part of the criteria. A `reproduced` failure

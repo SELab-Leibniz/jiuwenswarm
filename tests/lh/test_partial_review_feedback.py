@@ -981,6 +981,15 @@ def test_only_a_criterions_own_native_call_that_failed_to_run_is_local(tmp_path)
         # A single line cut at the runner's limit is compared as it is.
         ("x" * 11962 + " AssertionError: missing left operand", "x" * 11962 + " AssertionError: missing right field",
          False),
+        # A multi-line assertion diff prints the compared values on lines of their own, quoted.
+        ("Expected values to be strictly equal:\n+ actual - expected\n\n+ '12ms'\n- '10ms'\n",
+         "Expected values to be strictly equal:\n+ actual - expected\n\n+ '2ms'\n- '10ms'\n", False),
+        ("Expected values to be strictly equal:\n+ actual - expected\n\n+ '11:45:00'\n- '12:00:00'\n",
+         "Expected values to be strictly equal:\n+ actual - expected\n\n+ '22:01:30'\n- '12:00:00'\n", False),
+        ('expect(received).toBe(expected)\n\nExpected: "10ms"\nReceived: "12ms"\n',
+         'expect(received).toBe(expected)\n\nExpected: "10ms"\nReceived: "2ms"\n', False),
+        # Timing outside the quotes of a test's name is still the runner's.
+        ("  1) 'a caller suffix' (12ms)\n  1 failing\n", "  1) 'a caller suffix' (2ms)\n  1 failing\n", True),
     ],
 )
 def test_symptom_keeps_what_an_assertion_asserted(first, second, same):
