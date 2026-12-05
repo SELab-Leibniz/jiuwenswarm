@@ -275,9 +275,28 @@ every file is checked against the manifest's size and digest; a failure removes
 what was copied. A candidate that changed a manifest or lock file gets nothing,
 because the installed tools would not be the locked ones. Every derived check
 result carries `dependency_handoff` (`materialized`, or `skipped` with the
-reason). The copied dependencies are ignored files: resetting the checkout
-between checks keeps them, they never enter a candidate commit, and they go
-when Core removes the checkout.
+reason). The copied dependencies are ignored files: they never enter a
+candidate commit, and they go when Core removes the checkout.
+
+After the copy the wrapper records the lstat identity of every copied entry
+(changing content or metadata gives a file a new ctime, replacing an entry
+gives it a new inode, adding or removing an entry gives its directory a new
+mtime). When a derived check ends, and again before the next derived check
+starts, every entry is compared and only directories whose times moved are
+listed. What the check changed, removed or added is recorded on its result as
+`dependency_residue`; changed and removed entries are copied again from the
+private capture against the manifest's size and digest, and added entries (a
+cache, for example) are removed. Restoring never follows a link and writes
+nothing outside the dependency roots, so every derived check starts on the
+captured dependencies and its verdict does not depend on the check order. The
+task owner's own commands keep their shared sequence and are restored from
+only before the first derived check. When the copy cannot be restored (for
+example because the capture no longer matches its manifest), later derived
+checks are not run: each fails with `dependency_prerequisite`
+(`dependency_integrity`). A derived check that changed or removed captured
+entries and then failed carries the same mark. A check that changed its
+dependencies and then passed keeps its result, recorded only by
+`dependency_residue`, for the review to judge the method.
 
 When a derived check fails and its command names, directly or through the
 package script it runs, an executable the project's dependencies provide (a
@@ -285,10 +304,22 @@ package script it runs, an executable the project's dependencies provide (a
 in the npm lock file) that no `node_modules/.bin` of the checkout provided when
 the check started nor when it ended (a dangling link provides nothing), its
 result carries `dependency_prerequisite` (`project_tool`), whether the shell
-exited with 127 or a wrapper turned that into 1. Such a failure belongs to the
-environment and is not handed to the author as a candidate defect. A check that
-put the tool in place itself, and an executable the project's own root package
-has to provide, are not covered and stay candidate defects.
+exited with 127 or a wrapper turned that into 1. A failure with
+`project_tool` or `dependency_integrity` belongs to the environment: the
+feedback stage after an incomplete review, the P1 routing after a complete
+review (`method_routing.method_diagnosis`) and the regression record handed to
+later Workers (`regression_handoff`) decide it with the same function
+(`method_routing.recorded_environment`, which accepts only a failed row with an
+integer exit code and a well-formed mark; each of them still checks that the
+row belongs to the current candidate and the registered definition), and none
+of them hands it to the author as a candidate defect. The P1 routing treats it as a
+failed method prerequisite: the review may correct the method and the same
+candidate is verified again; when only such failures remain, the run stops
+with `public_check_method_unresolved`. A check that put the tool in place
+itself, and an executable the project's own root package has to provide, are
+not covered and stay candidate defects, as do an assertion failure of an
+installed tool that ran the candidate and source the candidate failed to
+deliver.
 
 Package-manager and environment configuration (for example `.npmrc` and `.env`
 files) is excluded by name and is never read, hashed or copied. No network

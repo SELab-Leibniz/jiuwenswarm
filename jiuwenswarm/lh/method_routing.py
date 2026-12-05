@@ -5,6 +5,32 @@ from __future__ import annotations
 
 from .public_reference_evidence import direct_reference_failure
 
+# Prerequisites the check wrapper records on a derived row (``dependency_prerequisite``):
+# a project tool the verification checkout lacked, or copied dependencies that could not
+# be returned to the captured state. Either way the row says nothing about the candidate.
+_ENVIRONMENT_KINDS = frozenset({"project_tool", "dependency_integrity"})
+
+
+def recorded_environment(row):
+    """The wrapper's witness that a failed derived row ran without its own prerequisite.
+
+    Only a failed row with an integer exit code and a well-formed witness counts. The
+    feedback stage, the P1 routing and the regression handoff all decide with this, so
+    one recorded row gets one decision; binding the row to its registered definition
+    and to the current candidate stays each caller's part.
+    """
+    witness = row.get("dependency_prerequisite")
+    if (
+        not isinstance(witness, dict)
+        or row.get("status") != "failed"
+        or type(row.get("exit_code")) is not int
+        or witness.get("kind") not in _ENVIRONMENT_KINDS
+        or not isinstance(witness.get("value"), str)
+        or not witness["value"].strip()
+    ):
+        return None
+    return witness
+
 
 def method_diagnosis(state):
     verification = getattr(state, "verification", None)
@@ -56,6 +82,13 @@ def method_diagnosis(state):
             ):
                 methods[row["name"]] = witness
                 other |= witness["kind"] == "temp_directory"
+                continue
+            environment = recorded_environment(row)
+            if environment is not None:
+                # The same decision the feedback stage makes for this row: the
+                # environment failed, so neither a Worker nor this row's own
+                # result can show anything about the candidate.
+                methods[row["name"]] = dict(environment)
                 continue
             reference_failure = direct_reference_failure(row)
             if reference_failure:

@@ -16,6 +16,7 @@ from typing import Any
 
 from jiuwenswarm.pact_core.runtime.types import WorkSnapshot
 
+from .method_routing import recorded_environment
 from .public_reference_evidence import _literal_helper, _receipt
 from .reference_client_spec import PUBLIC_REFERENCE_COMMAND
 
@@ -102,7 +103,12 @@ def _bound_rows(state: WorkSnapshot) -> Iterator[tuple[Mapping[str, Any], Mappin
     )
     for row in rows:
         command = row.get("command")
-        if not isinstance(command, str) or row.get("method_prerequisite") is not None:
+        if (
+            not isinstance(command, str)
+            or row.get("method_prerequisite") is not None
+            or recorded_environment(row) is not None
+        ):
+            # A row whose own prerequisite failed is no evidence of the candidate's behavior.
             continue
         if row.get("source") == "supplied" and command in supplied:
             yield row, None

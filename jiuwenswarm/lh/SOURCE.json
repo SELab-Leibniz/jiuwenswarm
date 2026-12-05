@@ -145,7 +145,7 @@
       "source_sha256": "1dd32d90e8ceeb0a5d5a0589d5444d85bc893bc627f40d6aa116f83c6f3ceed8"
     },
     "jiuwenswarm/lh/check_prerequisites.py": {
-      "sha256": "842dccb1a814f7444e945a7757ec3c4b563a469d6f654c19b690b978e9cd1aba",
+      "sha256": "c8766285ec0c77ac24ca28c39954db47bb6c2df987c382fd821e1de2d4ba6272",
       "source": "src/long_horizon/check_prerequisites.py",
       "source_sha256": "d58ac2f833315cf8a613584862f440c6c2b5a1c3a4d4bfc1a70cbaa31e9d641a"
     },
@@ -248,7 +248,7 @@
       "source_sha256": "29b583d87970a0a8bd2c95b00f1aa2a8bd967735ceba45d8ff6a5e60c9b483d3"
     },
     "jiuwenswarm/lh/method_routing.py": {
-      "sha256": "6768f8e0f2db7738dad2cbbb840fc4e44c5c7aa9521e04682d6929688ed50e59",
+      "sha256": "ee01424357708418ed09f80b2d09fd23f2a7d3c9c19b2e9a4af154af5e44b5f4",
       "source": "src/long_horizon/method_routing.py",
       "source_sha256": "6768f8e0f2db7738dad2cbbb840fc4e44c5c7aa9521e04682d6929688ed50e59"
     },
@@ -341,7 +341,7 @@
       "source_sha256": "e64831aab90e4e7fd9a1c16cecc08e8cc1c96518022c637c2f785b51cb26af97"
     },
     "jiuwenswarm/lh/regression_handoff.py": {
-      "sha256": "877d7eae1d729f5af736076ac1b8d51ff4f25a3e7490a1173ff885e1ed753996",
+      "sha256": "481746772a07a4234af9893f50a0cdab907215f20f6bf36610f2f463744e262b",
       "source": "src/long_horizon/regression_handoff.py",
       "source_sha256": "66b1bea5c7fdde643d139745083d7e3742dc929ff1a28d35f7c5a2f478a141b1"
     },
