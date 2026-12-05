@@ -6108,7 +6108,10 @@ class LongHorizonBenchmark:
             # While the public review is incomplete, Core's verification covers
             # only its reviewed checks. That measurement has its own record and
             # is never reported as the public verification of the candidate.
-            if not measures_only(self._progress(state)):
+            # The progress is read as the rest of the report reads it: a Work
+            # without a supported progress record has no such measurement.
+            progress = state.advisory.get(self._plugin.spec.progress_key)
+            if not measures_only(progress if isinstance(progress, dict) else {}):
                 sources.append((state.verification, None))
         rejected: set[Path] = set()
         for source, recorded in sources:
