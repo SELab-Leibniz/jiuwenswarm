@@ -501,6 +501,7 @@ CHECKOUT_SPELLINGS = {
     "command-substitution": 'node "$(pwd)/{program}"',
     "assigned-variable": 'here=$(pwd); node "$here/{program}"',
     "git-toplevel": 'node "$(git rev-parse --show-toplevel)/{program}"',
+    "from-a-subdirectory": "cd src && node ../{program}",
 }
 # The same launch with everything the check prints thrown away.
 SILENCED = 'exec >/dev/null 2>&1; node "$PWD/{program}"'
@@ -625,6 +626,23 @@ def test_record_naming_only_a_missing_copy_elsewhere_stays_undecided(tmp_path):
     assert str(elsewhere / PROGRAM) in row["stderr_tail"]
     assert row["dependency_prerequisite"]["launch"] == "unconfirmed"
     assert row["dependency_prerequisite"]["value"] == PROGRAM
+
+
+def test_check_that_puts_the_program_in_place_under_a_directory_the_shell_supplies_is_judged_by_what_it_ran(tmp_path):
+    repo = build_project(tmp_path / "repo", installed=False)
+    tool = tmp_path / "local-cache/tinytest.js"
+    tool.parent.mkdir()
+    tool.write_text(TOOL_SOURCE)
+    setup = f'mkdir -p "$PWD/node_modules/{TOOL}/bin" && cp {shlex.quote(str(tool))} "$PWD/{PROGRAM}" && '
+    check = setup + probe("suffix", SUFFIX_BODY, runner=CHECKOUT_SPELLINGS["pwd-variable"].format(program=PROGRAM))
+
+    _, state = verified(tmp_path, repo, {"suffix": check})
+
+    row = rows(state)["suffix"]
+    # The draft's own defect, reached with the program the check put in place.
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert ASSERTION in row["stderr_tail"]
+    assert "dependency_prerequisite" not in row
 
 
 @pytest.mark.parametrize("vendored", [False, True], ids=["undeclared-package", "tracked-dependency-directory"])

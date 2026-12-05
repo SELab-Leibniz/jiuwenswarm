@@ -291,10 +291,10 @@ what the failed run printed, not by how the directory was spelled: when its
 output names the checkout's own copy of the file as an absolute path, the run
 looked for the program where it is missing, and the result carries the same
 witness. When the output names a copy that exists (a stack frame of a tool that
-ran from elsewhere), nothing is recorded. When it names no copy at all (the check
-discarded its output, for example), the witness carries `"launch":
-"unconfirmed"`: whether the tool started is undecided, so the failure is no
-evidence about the candidate either. Such a failure belongs to the
+ran from elsewhere), nothing is recorded. When it names neither (the check
+discarded its output, for example, or the only copy it names is elsewhere and not
+there either), the witness carries `"launch": "unconfirmed"`: whether the tool
+started is undecided, so the failure is no evidence about the candidate either. Such a failure belongs to the
 environment and is not handed to the author as a candidate defect. A check that
 put the tool in place itself, and an executable the project's own root package
 has to provide, are not covered and stay candidate defects. So are a file of an
