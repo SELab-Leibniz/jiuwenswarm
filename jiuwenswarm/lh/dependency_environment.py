@@ -1,15 +1,21 @@
 # Copyright (c) 2026 Chrys. All rights reserved.
 
-"""Offline pnpm dependency parity for hosted suite P0/P1 writer checkouts.
+"""Offline pnpm and npm dependency parity for hosted suite role and check checkouts.
 
-The prepared run-json arena is disposable.  Before Core starts, a common pnpm
-workspace is discovered from *every* outer ``node_modules`` directory in that
-arena, qualified against the tracked root ``pnpm-lock.yaml`` importers and the
-tracked package manifests, and then moved into a controller-private input that
-Core never sees.  Each writer call receives a fresh short-lived copy of that
-input; the copy is removed again before Core captures the candidate.
+The prepared run-json arena is disposable.  Before Core starts, the installed
+dependency roots are discovered from *every* outer ``node_modules`` directory in
+that arena, qualified against the tracked lock file and package manifests, and
+then moved into a controller-private input that Core never sees.  Each writer
+call receives a fresh short-lived copy of that input; the copy is removed again
+before Core captures the candidate.  Each public verification of a candidate
+whose manifests and lock files are still the captured ones receives its own
+copy in Core's disposable verification checkout (see ``check_prerequisites``).
 
-Only positively qualified pnpm workspaces are supported.  Ambiguity rejects the
+Two layouts are supported.  A pnpm workspace is qualified against the tracked
+root ``pnpm-lock.yaml`` importers.  An npm project has exactly one root
+``node_modules`` whose installed package versions (npm's own
+``node_modules/.package-lock.json``) are the ones the tracked root
+``package-lock.json`` or ``npm-shrinkwrap.json`` locks.  Ambiguity rejects the
 whole set: a partially installed tree could silently resolve a child importer
 through an ancestor.  Rejected and skipped captures never modify the arena; a
 move that cannot be rolled back raises ``DependencyIntegrityError`` instead of
@@ -32,7 +38,7 @@ from typing import Any, Callable
 
 import yaml
 
-from jiuwenswarm.pact_core.artifacts import write_json_atomic
+from jiuwenswarm.pact_core.artifacts import atomic_write_text
 
 CAPTURE_SCHEMA = "long-horizon/dependency-input/v1"
 MANIFEST_SCHEMA = "long-horizon/dependency-manifest/v1"
@@ -46,6 +52,7 @@ _CHUNK = 1024 * 1024
 _MAX_IDENTITY_FILES = 4096
 _MAX_TREE_BYTES = 64 * 1024 * 1024
 
+_NPM_LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json")
 _OTHER_LOCKFILES = frozenset(
     {
         "package-lock.json",
@@ -437,6 +444,73 @@ def _validate_roots(
     return tuple(sorted(accepted))
 
 
+def _npm_packages(data: bytes, what: str) -> dict[str, dict]:
+    """Return the ``packages`` map of an npm lock file (version 2 or 3)."""
+    try:
+        parsed = json.loads(data)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _Reject(f"{what} is not valid JSON: {exc}") from exc
+    packages = parsed.get("packages") if isinstance(parsed, dict) else None
+    if not isinstance(packages, dict):
+        raise _Skip(f"{what} has no packages map (npm lock file version 2 or later is required)")
+    if any(not isinstance(key, str) or not isinstance(value, dict) for key, value in packages.items()):
+        raise _Reject(f"{what} has a malformed packages map")
+    return packages
+
+
+def _validate_npm_roots(
+    workspace: Path,
+    roots: list[tuple[str, os.stat_result]],
+    tracked: tuple[str, ...],
+    lock_name: str,
+    lock_bytes: bytes,
+    *,
+    max_lock_bytes: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+) -> tuple[str, ...]:
+    """Qualify the one root ``node_modules`` of an npm project against its tracked lock.
+
+    npm records what it installed in ``node_modules/.package-lock.json``. Every
+    installed package must be one the tracked lock locks, at the same version
+    (and the same source, when both record it); a package the lock names but
+    the install omitted (an optional or platform package) is simply absent.
+    Nested installations and other package managers make the set ambiguous.
+    """
+    if [relative for relative, _info in roots] != ["node_modules"]:
+        raise _Reject("npm dependency roots other than the root node_modules are not supported")
+    _relative, info = roots[0]
+    tracked_set = set(tracked)
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise _Reject("dependency root is not a real directory: node_modules")
+    if any(path == "node_modules" or path.startswith("node_modules/") for path in tracked):
+        raise _Reject("tracked file exists under dependency root: node_modules")
+    for lock in _OTHER_LOCKFILES | {"pnpm-lock.yaml"}:
+        if lock != lock_name and (lock in tracked_set or os.path.lexists(workspace / lock)):
+            raise _Reject(f"independent package-manager lock at .: {lock}")
+    for marker in (".modules.yaml", ".pnpm", ".yarn-integrity", ".yarn-state.yml"):
+        if os.path.lexists(workspace / "node_modules" / marker):
+            raise _Reject(f"ambiguous package-manager marker under node_modules: {marker}")
+    _assert_ignored(workspace, "node_modules", deadline=deadline, clock=clock)
+    hidden = workspace / "node_modules/.package-lock.json"
+    _regular_file(hidden, "node_modules/.package-lock.json")
+    if hidden.stat().st_size > max_lock_bytes:
+        raise _Reject("installed npm lock exceeds the dependency read bound")
+    locked = _npm_packages(lock_bytes, lock_name)
+    installed = _npm_packages(hidden.read_bytes(), "node_modules/.package-lock.json")
+    for key, entry in installed.items():
+        _check_time(deadline, clock)
+        expected = locked.get(key)
+        if key == "" or expected is None:
+            raise _Reject(f"installed npm package is not in the tracked lock: {key or '.'}")
+        for field in ("version", "resolved", "integrity"):
+            if field in entry and field in expected and entry[field] != expected[field]:
+                raise _Reject(f"installed npm package differs from the tracked lock: {key} ({field})")
+        if entry.get("link") is True and entry.get("resolved") != expected.get("resolved"):
+            raise _Reject(f"installed npm workspace link differs from the tracked lock: {key}")
+    return ("node_modules",)
+
+
 def _identity_for_head(
     worktree: Path,
     *,
@@ -475,8 +549,10 @@ def _identity_for_head(
         identity[path] = oid.decode("ascii")
         if len(identity) % 256 == 0:
             _check_time(deadline, clock)
-    if "package.json" not in identity or "pnpm-lock.yaml" not in identity:
-        raise _Skip("root package.json and pnpm-lock.yaml are not tracked")
+    if "package.json" not in identity or not any(
+        lock in identity for lock in ("pnpm-lock.yaml", *_NPM_LOCKFILES)
+    ):
+        raise _Skip("root package.json and a supported lock file are not tracked")
     return identity
 
 
@@ -684,12 +760,21 @@ def capture_dependency_input(
             result["status"] = "empty"
             return result
         tracked = _tracked_files(workspace, deadline=deadline, clock=clock)
-        if "package.json" not in tracked or "pnpm-lock.yaml" not in tracked:
-            raise _Skip("root package.json and pnpm-lock.yaml are not tracked")
+        npm_locks = [lock for lock in _NPM_LOCKFILES if lock in tracked]
+        if "package.json" not in tracked or ("pnpm-lock.yaml" not in tracked and not npm_locks):
+            raise _Skip("root package.json and a supported lock file are not tracked")
+        layout = "pnpm" if "pnpm-lock.yaml" in tracked else "npm"
+        if layout == "npm" and len(npm_locks) != 1:
+            raise _Reject("both package-lock.json and npm-shrinkwrap.json are tracked")
+        lock_name = "pnpm-lock.yaml" if layout == "pnpm" else npm_locks[0]
         lock_bytes = _tracked_blob(
-            workspace, "pnpm-lock.yaml", max_bytes=max_lock_bytes, deadline=deadline, clock=clock
+            workspace, lock_name, max_bytes=max_lock_bytes, deadline=deadline, clock=clock
         )
-        importers = _lock_importers(lock_bytes, max_bytes=max_lock_bytes, deadline=deadline, clock=clock)
+        importers = (
+            _lock_importers(lock_bytes, max_bytes=max_lock_bytes, deadline=deadline, clock=clock)
+            if layout == "pnpm"
+            else frozenset()
+        )
         try:
             root_package = json.loads(
                 _tracked_blob(
@@ -701,23 +786,35 @@ def capture_dependency_input(
         if not isinstance(root_package, dict):
             raise _Skip("root package.json is not an object")
         manager = root_package.get("packageManager")
-        if manager is not None and (not isinstance(manager, str) or not manager.startswith("pnpm@")):
-            raise _Skip("root package manager is not pnpm")
+        if manager is not None and (not isinstance(manager, str) or not manager.startswith(layout + "@")):
+            raise _Skip(f"root package manager is not {layout}")
         identity = _identity_for_head(
             workspace, max_bytes=max_lock_bytes, deadline=deadline, clock=clock
         )
         result["identity"] = dict(sorted(identity.items()))
-        roots = _validate_roots(
-            workspace,
-            workspace,
-            found,
-            tracked,
-            importers,
-            lock_bytes,
-            max_lock_bytes=max_lock_bytes,
-            deadline=deadline,
-            clock=clock,
-        )
+        if layout == "pnpm":
+            roots = _validate_roots(
+                workspace,
+                workspace,
+                found,
+                tracked,
+                importers,
+                lock_bytes,
+                max_lock_bytes=max_lock_bytes,
+                deadline=deadline,
+                clock=clock,
+            )
+        else:
+            roots = _validate_npm_roots(
+                workspace,
+                found,
+                tracked,
+                lock_name,
+                lock_bytes,
+                max_lock_bytes=max_lock_bytes,
+                deadline=deadline,
+                clock=clock,
+            )
         input_root.mkdir(parents=True, exist_ok=False)
         moved = _move_roots(workspace, input_root, roots)
         try:
@@ -735,7 +832,12 @@ def capture_dependency_input(
                 "identity": dict(sorted(identity.items())),
                 "entries": list(entries),
             }
-            write_json_atomic(input_root / "manifest.json", manifest)
+            # The writer and every reader agree on the bytes actually written:
+            # compact JSON, checked against the one read bound before sealing.
+            encoded = json.dumps(manifest, separators=(",", ":"), ensure_ascii=True) + "\n"
+            if len(encoded.encode("ascii")) > DEFAULT_MAX_MANIFEST_BYTES:
+                raise _Skip("dependency manifest exceeds its read bound")
+            atomic_write_text(input_root / "manifest.json", encoded)
             _seal_input(input_root, entries)
         except BaseException as exc:
             try:
@@ -744,7 +846,7 @@ def capture_dependency_input(
                 raise restore_exc from exc
             _discard_input(input_root)
             raise
-        result.update(status="ready", input_dir=str(input_root), roots=list(roots))
+        result.update(status="ready", input_dir=str(input_root), roots=list(roots), layout=layout)
         return result
     except _Reject as exc:
         result.update(status="rejected", reason=str(exc))
@@ -1365,6 +1467,27 @@ def dependency_scope_for(
     )
 
 
+def verification_dependency_input(args: Any) -> Path | None:
+    """The captured input that public verification checkouts copy, when this run uses one.
+
+    The same opt-in as the writer scope: a hosted suite run whose capture is
+    ready and whose dependency materialization was not switched off.
+    """
+    capture = getattr(args, "dependency_capture", None)
+    if not (
+        getattr(args, "dependency_materialization", True)
+        and getattr(args, "hosted_run_json", False)
+        and getattr(args, "workflow", "") == "suite"
+        and isinstance(capture, dict)
+        and capture.get("schema") == CAPTURE_SCHEMA
+        and capture.get("status") == "ready"
+        and isinstance(capture.get("input_dir"), str)
+        and capture.get("input_dir")
+    ):
+        return None
+    return Path(str(capture["input_dir"]))
+
+
 # Backwards-compatible name for callers that used the prototype's class.
 DependencyScope = DependencySession
 
@@ -1381,4 +1504,5 @@ __all__ = [
     "capture_dependency_input",
     "dependency_scope_for",
     "descriptor_cleanup_available",
+    "verification_dependency_input",
 ]

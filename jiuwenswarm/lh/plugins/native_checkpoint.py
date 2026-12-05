@@ -362,6 +362,14 @@ _PUBLIC_PENDING_STAGE = {
     "generation": "public-verification-ac1",
     "review": "public-verification-review-ac1",
 }
+_PUBLIC_STAGE_PHASE = {stage: phase for phase, stage in _PUBLIC_PENDING_STAGE.items()}
+_PUBLIC_STAGE_RECEIPT_SCHEMA = "jiuwenswarm/public-verification-stage/v1"
+_PUBLIC_UNAVAILABLE_SCHEMA = "long-horizon/public-criterion-unavailable/v1"
+_PUBLIC_UNAVAILABLE_TEXT_LIMIT = 6000
+# Typed supplement decisions that leave no further public file to read for the
+# same frozen input. A spent opportunity is read from the stage receipt
+# instead; every other skipped or interrupted opportunity stays retryable.
+_PUBLIC_CLOSED_SUPPLEMENT_DECISIONS = frozenset({"no_candidate", "ambiguous_candidate"})
 
 
 @dataclass(frozen=True)
@@ -409,6 +417,9 @@ class NativeStageRunner:
         self.public_review_started = False
         self.public_review_completed: set[str] = set()
         self._public_lane_runners: list[Any] = []
+        # Supplement decisions read back from durable unavailable-criterion
+        # records. No live child owns them after a resume.
+        self._public_stored_decisions: dict[tuple[str, str], str] = {}
         self._public_review_depth = 0
         self.public_review_progress_validated = False
         self.public_review_baseline: set[str] | None = None
@@ -532,7 +543,9 @@ class NativeStageRunner:
         Decisions are owned by the child model that actually evaluated the
         supplement opportunity. The parent facade is consulted only because the
         serial path shares it. Several distinct live answers are ambiguous and
-        therefore omitted rather than mixed.
+        therefore omitted rather than mixed. A criterion restored from its
+        durable unavailable record has no live child; its recorded decision is
+        returned only when no live answer exists.
         """
         if type(criterion_id) is not str or type(phase) is not str:
             return None
@@ -555,7 +568,8 @@ class NativeStageRunner:
             return next(iter(values))
         if values:
             return "unknown"
-        return None
+        stored = getattr(self, "_public_stored_decisions", {}).get((criterion_id, phase))
+        return stored if type(stored) is str and stored in PUBLIC_SUPPLEMENT_DECISIONS else None
 
     def public_identity(self, prompt, criterion):
         # Exact public augmentation in the pinned native model. Binding also
@@ -969,6 +983,272 @@ class NativeStageRunner:
         )
         return project(stages[0], stages[1], following_stages=stages[2:]) is None
 
+    @classmethod
+    def _public_unavailable_key(cls, inputs: dict) -> str:
+        return "public-criterion-unavailable:" + hashlib.sha256(canonical(inputs)).hexdigest()
+
+    def _unavailable_stage_receipt(self, root: Path, stage: str, status: str) -> tuple[dict, dict]:
+        """Read the newest receipt a native root holds for ``stage`` and bind it.
+
+        A criterion's own native runner writes one receipt per stage call and
+        numbers it with its native sequence, so the newest one belongs to the
+        call that reported the result (an earlier one can only come from a
+        failed transport attempt in the same root). Returns the receipt and
+        its ``{path, sha256}`` reference. The receipt must carry the expected
+        status and name the frozen snapshot of this invocation.
+        """
+        prefix, suffix = "public-stage-" + stage + "-", ".json"
+        numbered = []
+        for path in root.iterdir():
+            sequence = path.name[len(prefix):-len(suffix)]
+            if path.name.startswith(prefix) and path.name.endswith(suffix) and sequence.isascii() and sequence.isdigit():
+                numbered.append((int(sequence), path))
+        numbered.sort(key=lambda item: item[0])
+        if not numbered or (len(numbered) > 1 and numbered[-1][0] == numbered[-2][0]):
+            raise PlanningCheckpointError("native public stage receipt is absent or ambiguous")
+        newest = numbered[-1][1]
+        raw = owned_file(root, newest)
+        receipt = json.loads(raw)
+        snapshot = self.context.snapshot
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("schema") != _PUBLIC_STAGE_RECEIPT_SCHEMA
+            or receipt.get("stage") != stage
+            or receipt.get("status") != status
+            or receipt.get("synthesis_tool_policy") != "none"
+            or receipt.get("snapshot_id") != getattr(snapshot, "snapshot_id", None)
+            or receipt.get("snapshot_manifest_hash") != getattr(snapshot, "manifest_hash", None)
+        ):
+            raise PlanningCheckpointError("native public stage receipt does not bind this unavailable result")
+        return receipt, {"path": str(newest), "sha256": hashlib.sha256(raw).hexdigest()}
+
+    def _local_unavailable(self, exc: BaseException, child: Any, criterion: Any, prompt: str) -> dict | None:
+        """Prove that one criterion's own review found no public check to write.
+
+        Only typed machine data is read: the native failure type with its
+        stamped stage, phase and stop class, the child's native root inside
+        this Work, the one criterion identity that root served, and the stage
+        receipt that recorded ``unavailable`` for the frozen snapshot. Model
+        prose is carried as the original reason and never interpreted. ``None``
+        leaves the failure on its original path.
+        """
+        from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable
+
+        if not isinstance(exc, PublicEvidenceUnavailable):
+            return None
+        stage = getattr(exc, "stage", None)
+        phase = _PUBLIC_STAGE_PHASE.get(stage) if type(stage) is str else None
+        reason = getattr(exc, "reason", None)
+        if (
+            phase is None
+            or type(reason) is not str
+            or getattr(exc, "public_review_phase", None) != phase
+            or getattr(exc, "public_review_stop_class", None) != "evidence_unavailable"
+        ):
+            return None
+        try:
+            root = Path(child.output_dir).absolute()
+            if not root.is_relative_to(Path(self.context.session_dir).absolute()):
+                return None
+            # A lane child serves exactly one criterion. Its native store names
+            # that criterion's exact public input and runtime identity.
+            store = root / "public-verification-checkpoints"
+            identity = hashlib.sha256(canonical(self.public_identity(prompt, criterion))).hexdigest()
+            if store.is_symlink() or sorted(item.name for item in store.iterdir()) != [identity]:
+                return None
+            references = []
+            if phase == "review":
+                _, reference = self._unavailable_stage_receipt(
+                    root, _PUBLIC_PENDING_STAGE["generation"], "completed"
+                )
+                references.append(reference)
+            receipt, reference = self._unavailable_stage_receipt(root, stage, "unavailable")
+            references.append(reference)
+            used = receipt.get("supplement_used")
+            attempts = receipt.get("supplement_attempts")
+            new_files = receipt.get("supplement_new_files")
+            if type(used) is not bool or any(type(value) is not int or value < 0 for value in (attempts, new_files)):
+                return None
+            probe = getattr(child, "public_supplement_decision", None)
+            decision = probe(criterion.id, phase) if callable(probe) else None
+            if type(decision) is not str or decision not in PUBLIC_SUPPLEMENT_DECISIONS:
+                decision = None
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, PlanningCheckpointError):
+            return None
+        return {
+            "phase": phase,
+            "stage": stage,
+            "reason": reason[:_PUBLIC_UNAVAILABLE_TEXT_LIMIT],
+            "message": str(exc)[:_PUBLIC_UNAVAILABLE_TEXT_LIMIT],
+            "supplement_decision": decision,
+            "supplement_attempts": attempts,
+            "supplement_new_files": new_files,
+            # The one opportunity is spent, or the frozen discovery set offers
+            # no admissible target: asking again with the same input cannot
+            # read anything new.
+            "closed": used or decision in _PUBLIC_CLOSED_SUPPLEMENT_DECISIONS,
+            "origin": {"native_root": str(root), "references": references},
+        }
+
+    def _save_unavailable(self, inputs: dict, criterion: Any, index: int, proof: dict) -> None:
+        """Keep the original requirement and reason of a closed evidence gap.
+
+        The row lives in this Work's planning checkpoint, so it is bound to the
+        same Work, frozen source, configuration and implementation as a
+        reviewed criterion, and to the exact public input of this criterion.
+        """
+        snapshot = self.context.snapshot
+        self.checkpoint.save(
+            self._public_unavailable_key(inputs),
+            {
+                "schema": _PUBLIC_UNAVAILABLE_SCHEMA,
+                "criterion": criterion.model_dump(mode="json"),
+                "criterion_index": index,
+                "phase": proof["phase"],
+                "stage": proof["stage"],
+                "stop_class": "evidence_unavailable",
+                "reason": proof["reason"],
+                "message": proof["message"],
+                "supplement_decision": proof["supplement_decision"],
+                "supplement_attempts": proof["supplement_attempts"],
+                "supplement_new_files": proof["supplement_new_files"],
+                "snapshot_id": getattr(snapshot, "snapshot_id", None),
+                "snapshot_manifest_hash": getattr(snapshot, "manifest_hash", None),
+                "origin": proof["origin"],
+            },
+        )
+
+    def _stored_unavailable(self, inputs: dict, criterion: Any, index: int) -> dict | None:
+        """Read and prove a durable unavailable-criterion record, if one exists.
+
+        A record that no longer binds this criterion, this snapshot or its
+        native receipts is corrupt own-Work evidence and fails closed, exactly
+        like a reviewed criterion checkpoint.
+        """
+        row = self.checkpoint.read(self._public_unavailable_key(inputs))
+        if row is None:
+            return None
+        snapshot = self.context.snapshot
+        try:
+            if not isinstance(row, dict) or row.get("schema") != _PUBLIC_UNAVAILABLE_SCHEMA:
+                raise PlanningCheckpointError("invalid unavailable public criterion record")
+            phase, stage = row["phase"], row["stage"]
+            decision = row["supplement_decision"]
+            if (
+                row["criterion"] != criterion.model_dump(mode="json")
+                or row["criterion_index"] != index
+                or type(phase) is not str
+                or _PUBLIC_PENDING_STAGE.get(phase) != stage
+                or row["stop_class"] != "evidence_unavailable"
+                or type(row["reason"]) is not str
+                or type(row["message"]) is not str
+                or not (decision is None or (type(decision) is str and decision in PUBLIC_SUPPLEMENT_DECISIONS))
+                or any(
+                    type(row[name]) is not int or row[name] < 0
+                    for name in ("supplement_attempts", "supplement_new_files")
+                )
+                or row["snapshot_id"] != getattr(snapshot, "snapshot_id", None)
+                or row["snapshot_manifest_hash"] != getattr(snapshot, "manifest_hash", None)
+            ):
+                raise PlanningCheckpointError("unavailable public criterion record does not bind this input")
+            origin = row["origin"]
+            native_root, references = origin["native_root"], origin["references"]
+            if not isinstance(native_root, str) or not native_root or not isinstance(references, list):
+                raise PlanningCheckpointError("invalid unavailable public criterion origin")
+            root = Path(native_root)
+            if not root.is_relative_to(self.context.session_dir):
+                raise PlanningCheckpointError("unavailable public criterion origin belongs to another Work")
+            expected = (
+                [(_PUBLIC_PENDING_STAGE["generation"], "completed"), (stage, "unavailable")]
+                if phase == "review"
+                else [(stage, "unavailable")]
+            )
+            if len(references) != len(expected):
+                raise PlanningCheckpointError("invalid unavailable public criterion origin")
+            for reference, (receipt_stage, status) in zip(references, expected):
+                _, current = self._unavailable_stage_receipt(root, receipt_stage, status)
+                if reference != current:
+                    raise PlanningCheckpointError("unavailable public criterion origin changed after checkpoint")
+            return row
+        except PlanningCheckpointError:
+            raise
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            raise PlanningCheckpointError("invalid unavailable public criterion record") from exc
+
+    def _restored_unavailable(self, row: dict, criterion: Any) -> BaseException:
+        """Rebuild the original typed failure of a stored unavailable criterion."""
+        from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable
+
+        error = PublicEvidenceUnavailable(row["message"], stage=row["stage"], reason=row["reason"])
+        error.public_review_phase = row["phase"]
+        error.public_review_stop_class = "evidence_unavailable"
+        if row["supplement_decision"] is not None:
+            self._public_stored_decisions[(criterion.id, row["phase"])] = row["supplement_decision"]
+        return error
+
+    def unavailable_public_criteria(self, prompt: str, acceptance_criteria: tuple) -> tuple[dict, ...]:
+        """Original criteria whose review found no public check, with their reason.
+
+        Read-only and durable: a later invocation of the same Work reads back
+        each original requirement and the reason its own review gave, without
+        a native call. A criterion with a reviewed checkpoint is never listed.
+        """
+        full = [criterion.model_dump(mode="json") for criterion in acceptance_criteria]
+        rows = []
+        for index, criterion in enumerate(acceptance_criteria, 1):
+            inputs = self._public_inputs(prompt, full, full[index - 1])
+            if self.checkpoint.has(self._public_key(inputs)):
+                continue
+            row = self._stored_unavailable(inputs, criterion, index)
+            if row is None:
+                continue
+            rows.append(
+                {
+                    "criterion_index": index,
+                    "criterion_id": criterion.id,
+                    "criterion": row["criterion"],
+                    "phase": row["phase"],
+                    "stop_class": row["stop_class"],
+                    "reason": row["reason"],
+                    "supplement_decision": row["supplement_decision"],
+                    "supplement_attempts": row["supplement_attempts"],
+                    "supplement_new_files": row["supplement_new_files"],
+                }
+            )
+        return tuple(rows)
+
+    @staticmethod
+    def _local_execution_failure(exc: BaseException, child: Any) -> bool:
+        """Whether ``exc`` is one native call of this criterion's own runner that failed to execute.
+
+        Only a genuine native execution failure whose evidence directory lies
+        in the criterion's own native root qualifies. A timeout, an exhausted
+        budget, a configuration or protocol failure, a stop, an integrity or
+        storage failure and anything wrapped together with another failure
+        concern the whole review and still end it.
+        """
+        from jiuwenswarm.long_horizon.worker import (
+            WorkerBudgetExhaustedError,
+            WorkerExecutionError,
+            WorkerTimeoutError,
+        )
+
+        leaves = list(_leaf_exceptions(exc))
+        if len(leaves) != 1:
+            return False
+        (leaf,) = leaves
+        if not isinstance(leaf, WorkerExecutionError) or isinstance(
+            leaf, (WorkerTimeoutError, WorkerBudgetExhaustedError)
+        ):
+            return False
+        evidence, root = getattr(leaf, "output_dir", None), getattr(child, "output_dir", None)
+        if evidence is None or root is None:
+            return False
+        try:
+            return Path(evidence).absolute().is_relative_to(Path(root).absolute())
+        except (TypeError, ValueError):
+            return False
+
     def _public_failure_priority(self, exc: BaseException) -> int | None:
         """Select a stable original failure; never expose a TaskGroup wrapper."""
         if isinstance(exc, asyncio.CancelledError):
@@ -1081,10 +1361,40 @@ class NativeStageRunner:
         sufficient: the typed value, its native receipt, all referenced artifacts
         and the recomputed public identity must still match.
         """
+        return self._validated_public_value(prompt, full, criterion) is not None
+
+    def reviewed_public_checks(self, prompt: str, acceptance_criteria: tuple) -> tuple[dict, ...]:
+        """Reviewed checks of every criterion whose checkpoint still proves itself.
+
+        The ids are the ones a completed review publishes (``ac<ordinal>-check<n>``),
+        so a later complete review names the same definitions. A criterion without
+        a checkpoint for this exact input contributes nothing: no check is
+        generated, repaired or inferred here, and no native call is made. A
+        checkpoint that no longer proves itself raises, as it does for the review.
+        """
+        full = [criterion.model_dump(mode="json") for criterion in acceptance_criteria]
+        checks: list[dict] = []
+        for index, criterion in enumerate(acceptance_criteria, 1):
+            value = self._validated_public_value(prompt, full, criterion)
+            if value is None:
+                continue
+            for number, check in enumerate(value.checks, 1):
+                checks.append(
+                    {
+                        "id": f"ac{index}-check{number}",
+                        "command": check.command,
+                        "criterion_index": index,
+                        "criterion_id": criterion.id,
+                    }
+                )
+        return tuple(checks)
+
+    def _validated_public_value(self, prompt: str, full: list[dict], criterion: Any) -> Any | None:
+        """Return the proven typed value of one criterion checkpoint, if one exists."""
         key = self._public_key(self._public_inputs(prompt, full, criterion.model_dump(mode="json")))
         row = self.checkpoint.read(key)
         if row is None:
-            return False
+            return None
         try:
             if not isinstance(row, dict) or "value" not in row or "origin" not in row:
                 raise PlanningCheckpointError("invalid completed native public checkpoint")
@@ -1116,7 +1426,7 @@ class NativeStageRunner:
             )
             if current != proof:
                 raise PlanningCheckpointError("reviewed native origin no longer matches")
-            return True
+            return value
         except PlanningCheckpointError:
             raise
         except (ValueError, TypeError, KeyError, OSError) as exc:
@@ -1234,28 +1544,63 @@ class NativeStageRunner:
             method(guard)
 
         deferrals: dict[int, _DeferredPublicCriterion] = {}
+        # Original criteria whose own review proved that no public check can
+        # be written. Such a criterion is parked: it never completes, owes no
+        # further mandatory call and does not end the group, so every other
+        # original criterion keeps its lane, its admission and its checkpoint.
+        # The original failures decide the terminal outcome once the lanes
+        # have joined.
+        unavailable: dict[int, BaseException] = {}
+        parked: set[str] = set()
+        # The one criterion whose own native call failed to run, if any. A
+        # second such failure in the same review is not local to a criterion.
+        local_failures: list[int] = []
+        # A restored decision describes this invocation's criteria only.
+        self._public_stored_decisions.clear()
         # Once a second authenticated deferral exists the group can never be
-        # replayed. A synchronous cut-off stops every lane from taking another
-        # queued original criterion before TaskGroup can cancel and join them.
-        cutoff = False
+        # replayed: both original failures stand and neither is retried.
+        replay_closed = False
         # A sibling's own validated checkpoint is the only credit for a late
         # revisit. Warm cache hits and the baseline state never advance this.
         genuine_epoch = 0
+
+        def park(index: int, criterion: Any, error: BaseException) -> None:
+            unavailable[index] = error
+            parked.add(criterion.id)
 
         async def evaluate(
             index: int, criterion: Any, *, existing_child: Any = None, allow_defer: bool,
             usage_before: tuple[dict, ...] = (),
         ) -> None:
-            nonlocal genuine_epoch, cutoff
+            nonlocal genuine_epoch, replay_closed
             inputs = self._public_inputs(prompt, full, full[index - 1])
             child = existing_child
             current_id = criterion.id
             rejected_epoch: list[int] = []
             invoked = False
+            # Only an original criterion on its own independent native runner
+            # can be parked. The one late replay and the historical shared
+            # serial runner keep their original failure path.
+            independent = allow_defer and existing_child is None and self.public_runner_factory is not None
+            if (
+                independent
+                and self.checkpoint.has(self._public_unavailable_key(inputs))
+                and not self.checkpoint.has(self._public_key(inputs))
+            ):
+                # The same Work already asked this exact input and its evidence
+                # path is closed. Only a new input (another requirement,
+                # contract, plan or frozen source) is dispatched again; the
+                # original requirement and reason stand.
+                self.guard()
+                stored = self._stored_unavailable(inputs, criterion, index)
+                if stored is not None:
+                    park(index, criterion, self._restored_unavailable(stored, criterion))
+                    return
 
             def optional_allowed() -> bool:
                 allowed = not any(
-                    item.id != current_id and item.id not in finished for item in criteria
+                    item.id != current_id and item.id not in finished and item.id not in parked
+                    for item in criteria
                 )
                 if not allowed:
                     # Capture synchronously at the exact rejection. The lane
@@ -1317,30 +1662,25 @@ class NativeStageRunner:
                     invalid_is_fatal=True,
                 )
             except BaseException as exc:
-                if (
-                    allow_defer
-                    and self.public_runner_factory is not None
-                    and existing_child is None
-                    and child is not None
-                    and rejected_epoch
-                ):
+                if independent and child is not None:
                     from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable
 
                     if isinstance(exc, PublicEvidenceUnavailable):
-                        phase = self._public_pending_gate(exc, child, criterion)
+                        phase = self._public_pending_gate(exc, child, criterion) if rejected_epoch else None
                         if phase is not None:
-                            if deferrals:
+                            if deferrals or replay_closed:
                                 # The second authenticated original deferral
-                                # makes the group unreplayable. Publish both
-                                # original failures for the existing priority
-                                # selection, then fail synchronously in this
-                                # lane so TaskGroup cancels every sibling and
-                                # no lane can dispatch queued work.
-                                first_index, first = next(iter(deferrals.items()))
-                                failures.setdefault(first_index, first.error)
-                                failures.setdefault(index, exc)
-                                cutoff = True
-                                raise exc
+                                # makes the group unreplayable. Both original
+                                # failures stand for the terminal selection
+                                # and neither is retried. They are local to
+                                # their criteria, so the other lanes keep
+                                # their in-flight and queued originals.
+                                replay_closed = True
+                                for first_index, first in deferrals.items():
+                                    park(first_index, first.criterion, first.error)
+                                deferrals.clear()
+                                park(index, criterion, exc)
+                                return
                             deferrals[index] = _DeferredPublicCriterion(
                                 criterion=criterion,
                                 child=child,
@@ -1349,6 +1689,25 @@ class NativeStageRunner:
                                 epoch=rejected_epoch[-1],
                             )
                             return
+                        proof = self._local_unavailable(exc, child, criterion, prompt)
+                        if proof is not None and roots.get(proof["origin"]["native_root"]) == index:
+                            if proof["closed"]:
+                                self._save_unavailable(inputs, criterion, index, proof)
+                            park(index, criterion, exc)
+                            return
+                    if self._local_execution_failure(exc, child):
+                        if not local_failures:
+                            # This criterion's own native call did not run to an answer.
+                            # That proves nothing about any other criterion, whose lanes
+                            # keep their work. Nothing durable is written: a later
+                            # invocation asks this criterion again. The failure stays
+                            # the review's outcome once the lanes have joined.
+                            local_failures.append(index)
+                            park(index, criterion, exc)
+                            return
+                        # A second one is not local: both original failures stand for
+                        # the terminal selection, and this one ends the group.
+                        failures.setdefault(local_failures[0], unavailable[local_failures[0]])
                 raise
             if invoked:
                 genuine_epoch += 1
@@ -1363,9 +1722,10 @@ class NativeStageRunner:
         async def lane() -> None:
             # A lane takes the next original criterion only after it has joined
             # the prior chain, so #5 starts as soon as any first lane is free.
-            # The synchronous cut-off is checked before consuming an index so a
-            # second deferral cannot race a sibling into queued work.
-            while not cutoff:
+            # A deferred or parked criterion returns normally: the lane goes on
+            # to the next queued original under the same guard and admission.
+            # Any other failure, a stop and a cancellation still end the group.
+            while True:
                 try:
                     index = next(order)
                 except StopIteration:
@@ -1408,23 +1768,18 @@ class NativeStageRunner:
 
             # One narrowly proven deferral may be replayed once, and only
             # after every other original criterion has genuinely completed
-            # since the deferral. Two deferrals, no new sibling checkpoint, or
-            # a local time/quota refusal surface the original stable failure.
-            if deferrals:
-                if len(deferrals) != 1:
-                    selected = self._selected_public_failure(
-                        {index: record.error for index, record in deferrals.items()}
-                    )
-                    raise selected if selected is not None else next(iter(deferrals.values())).error
-                index, record = next(iter(deferrals.items()))
+            # since the deferral. A parked sibling, no new sibling checkpoint,
+            # or a local time/quota refusal keep the original stable failure.
+            for index, record in list(deferrals.items()):
                 if (
-                    len(finished) != count - 1
+                    unavailable
+                    or len(finished) != count - 1
                     or any(results[offset] is None for offset in range(count) if offset != index - 1)
                     or record.epoch >= genuine_epoch
                     or not self._replay_allowed(record)
                 ):
-                    selected = self._selected_public_failure({index: record.error})
-                    raise selected if selected is not None else record.error
+                    unavailable[index] = record.error
+                    continue
                 usage_before = tuple(dict(item) for item in getattr(record.child, "usage_details", ()))
                 try:
                     await evaluate(
@@ -1439,6 +1794,13 @@ class NativeStageRunner:
                 except BaseException as replay_error:
                     selected = self._selected_public_failure({index: replay_error})
                     raise selected if selected is not None else replay_error
+
+            # The full contract stays incomplete while any original criterion
+            # lacks a reviewed check. Every other criterion has had its lane by
+            # now; the original failures are selected exactly as before.
+            if unavailable:
+                selected = self._selected_public_failure(dict(unavailable))
+                raise selected if selected is not None else unavailable[min(unavailable)]
 
             # Only concurrent independent runners need this extra separation proof.
             # The historical serial path intentionally shares one native directory.

@@ -94,6 +94,14 @@ def build_parser(prog: str = "jiuwenswarm --lh") -> argparse.ArgumentParser:
             "dependency roots into writer checkouts"
         ),
     )
+    parser.add_argument(
+        "--no-partial-review-feedback",
+        action="store_true",
+        help=(
+            "Hosted suite only: after an incomplete mandatory public review, do not run its reviewed "
+            "checks on the saved draft or hand the ones that fail in every run to the author"
+        ),
+    )
     parser.add_argument("--max-role-calls", type=int, help="Explicit hard spending cap for role calls (default: no cap)")
     turns = parser.add_mutually_exclusive_group()
     turns.add_argument("--max-stalled-turns", "--max-turns", dest="max_turns", type=int,
@@ -211,6 +219,7 @@ def arguments_from_namespace(options: argparse.Namespace) -> Any:
         ),
         dependency_capture=getattr(options, "dependency_capture", None),
         retry_unchanged_draft=options.retry_unchanged_draft,
+        partial_review_feedback=not bool(getattr(options, "no_partial_review_feedback", False)),
         max_role_calls=options.max_role_calls,
         max_turns=options.max_turns,
         deadline_only_budget_seconds=options.budget_seconds if deadline_only else None,
@@ -254,18 +263,20 @@ async def run_command(options: argparse.Namespace) -> int:
     outcome = await run_controller(options)
     # Hide the raw diagnostics before asdict deep-copies again: the direct --lh
     # stdout keeps its pre-change shape. The bounded public review,
-    # runtime-error and controller-memory metadata are --run-json lh.finished
-    # projections.
+    # runtime-error, controller-memory and review-feedback metadata are
+    # --run-json lh.finished projections.
     payload = asdict(
         replace(
             outcome,
             runtime_error_category=None,
             controller_memory_diagnostic=None,
+            partial_review_feedback=None,
         )
     )
     payload.pop("public_review_diagnostics", None)
     payload.pop("runtime_error_category", None)
     payload.pop("controller_memory_diagnostic", None)
+    payload.pop("partial_review_feedback", None)
     sys.stdout.write(json.dumps(payload, default=str) + "\n")
     return outcome_exit_code(outcome)
 

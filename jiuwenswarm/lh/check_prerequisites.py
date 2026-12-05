@@ -3,6 +3,21 @@
 
 The runner still owns all command execution, output, timeouts and verdicts.
 Core persists the observations in its ordinary candidate-bound check results.
+
+The runner starts every check in the one disposable checkout Core made for the
+verification. A derived check is written for the committed candidate, so before
+one starts the checkout is returned to that commit and what the previous check
+left in it is recorded on that check's result.
+
+A Git checkout of the candidate carries none of the project's installed,
+ignored dependencies. When the controller captured them for this Work and the
+candidate still has the manifests and lock files they were installed for, the
+checkout receives its own copy before the first check (``_hand_over``). A
+failed derived check that names a project tool the checkout does not have is
+recorded as a missing dependency, not as candidate behavior.
+
+This file runs as ``python -I`` from Core's verification command: it imports
+nothing but the standard library.
 """
 
 from __future__ import annotations
@@ -15,8 +30,10 @@ import runpy
 import shlex
 import shutil
 import subprocess
+import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 # Only execution tools supplied by the runtime. A missing candidate executable
@@ -26,6 +43,337 @@ _STRICT = r"(?:set[ \t]+-(?P<flags>[eu]+)[ \t]*;[ \t]*)?"
 _FIRST_TOOL = re.compile(_STRICT + r"(?P<tool>[a-z0-9]+)(?=[ \t\n]|$)")
 _PIPEFAIL = re.compile(r"set[ \t]+-(?P<flags>[eu]*)o[ \t]+pipefail[ \t]*(?:;|\n|$)")
 _TMP = re.compile(r"(?:^|[;\n])[ \t]*(?:env[ \t]+)?TMPDIR=(/tmp/[A-Za-z0-9_./-]+)(?=[ \t])")
+# Variables that point Git at another repository, index or work tree.
+_GIT_REDIRECTS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+    }
+)
+_RESIDUE_ENTRIES = 20
+# Kept equal to dependency_environment (a test compares them): the files whose
+# Git blob ids identify what the captured dependencies were installed for, and
+# the one read bound of the dependency manifest.
+_DEPENDENCY_IDENTITY_NAMES = frozenset(
+    {
+        "package.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "pnpm-workspace.yml",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+    }
+)
+_DEPENDENCY_MANIFEST_SCHEMA = "long-horizon/dependency-manifest/v1"
+_DEPENDENCY_MANIFEST_BYTES = 16 * 1024 * 1024
+_HANDOFF_SCHEMA = "long-horizon/dependency-handoff/v1"
+_NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
+_PACKAGE_RUNNERS = frozenset({"npm", "pnpm", "yarn"})
+_TOKEN = re.compile(r"[A-Za-z0-9@._:+/-]+")
+_CHUNK = 1024 * 1024
+
+
+def _git(arguments: list[str], root: str) -> subprocess.CompletedProcess:
+    env = {key: value for key, value in os.environ.items() if key not in _GIT_REDIRECTS}
+    return subprocess.run(
+        ["git", *arguments],
+        cwd=root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+
+
+def _checkout_git(checkout: dict, *arguments: str) -> subprocess.CompletedProcess:
+    """Run Git on the identified checkout only: never rediscovered, never hooked."""
+    fixed = ["--git-dir=" + checkout["git_dir"], "--work-tree=" + checkout["root"]]
+    return _git([*fixed, "-c", "core.hooksPath=" + os.devnull, *arguments], checkout["root"])
+
+
+def _checkout_state(checkout: dict) -> tuple[list[str] | None, bool]:
+    """Return Git's status lines and whether HEAD is detached at the sealed candidate."""
+    status = _checkout_git(checkout, "status", "--porcelain")
+    head = _checkout_git(checkout, "rev-parse", "--verify", "HEAD")
+    branch = _checkout_git(checkout, "symbolic-ref", "-q", "HEAD")
+    detached = head.returncode == 0 and head.stdout.strip() == checkout["candidate"] and branch.returncode == 1
+    return (status.stdout.splitlines() if status.returncode == 0 else None), detached
+
+
+def _link_intact(checkout: dict) -> bool:
+    link = os.path.join(checkout["root"], ".git")
+    return not os.path.islink(link) and os.path.isfile(link) and Path(link).read_bytes() == checkout["link"]
+
+
+def _sealed_checkout(candidate: object) -> dict | None:
+    """Identify Core's disposable verification checkout; None leaves the directory alone."""
+    if not isinstance(candidate, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", candidate):
+        return None
+    root = os.path.realpath(os.getcwd())
+    link = os.path.join(root, ".git")
+    # Core adds the checkout as a linked worktree: its .git is a file naming a private directory.
+    if os.path.islink(link) or not os.path.isfile(link):
+        return None
+    found = _git(["rev-parse", "--absolute-git-dir", "--show-toplevel"], root)
+    paths = found.stdout.splitlines()
+    if found.returncode != 0 or len(paths) != 2 or os.path.realpath(paths[1]) != root:
+        return None
+    checkout = {"root": root, "git_dir": paths[0], "candidate": candidate, "link": Path(link).read_bytes()}
+    # Only a clean, detached checkout of the sealed candidate is ever put back. Whatever
+    # appears in it afterwards was written by the commands the runner started there.
+    return checkout if _checkout_state(checkout) == ([], True) else None
+
+
+def _put_back(checkout: dict) -> dict | None:
+    """Return the checkout to the committed candidate; describe what a check left in it.
+
+    Tracked files, the index and HEAD go back to the candidate, and untracked files that Git
+    does not ignore are removed. Ignored files stay, and no ref is moved.
+    """
+    intact = _link_intact(checkout)
+    entries, detached = _checkout_state(checkout)
+    if intact and entries == [] and detached:
+        return None
+    restored = False
+    if intact:
+        _checkout_git(checkout, "checkout", "--quiet", "--force", "--detach", checkout["candidate"])
+        _checkout_git(checkout, "clean", "-ffd", "--quiet")
+        restored = _link_intact(checkout) and _checkout_state(checkout) == ([], True)
+    entries = entries or []
+    return {
+        "entries": [line[:300] for line in entries[:_RESIDUE_ENTRIES]],
+        "omitted": max(0, len(entries) - _RESIDUE_ENTRIES),
+        "head_moved": not detached,
+        "restored": restored,
+    }
+
+
+def _safe_relative(value: object) -> bool:
+    if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value:
+        return False
+    return all(part not in ("", ".", "..") for part in value.split("/"))
+
+
+def _checkout_identity(root: str) -> dict[str, str] | None:
+    """Blob ids of the candidate's tracked manifests and lock files, as the capture records them."""
+    listed = _git(["ls-tree", "-r", "-z", "HEAD"], root)
+    if listed.returncode != 0:
+        return None
+    identity: dict[str, str] = {}
+    for record in listed.stdout.split("\0"):
+        if not record:
+            continue
+        metadata, separator, name = record.partition("\t")
+        parts = metadata.split()
+        if not separator or len(parts) != 3:
+            return None
+        if parts[1] == "blob" and name.rsplit("/", 1)[-1] in _DEPENDENCY_IDENTITY_NAMES:
+            identity[name] = parts[2]
+    return identity
+
+
+def _read_dependency_manifest(input_dir: Path) -> dict:
+    path = input_dir / "manifest.json"
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _DEPENDENCY_MANIFEST_BYTES:
+        raise ValueError("dependency manifest is not a regular file within its read bound")
+    manifest = json.loads(path.read_bytes())
+    roots, entries, identity = manifest.get("roots"), manifest.get("entries"), manifest.get("identity")
+    if (
+        manifest.get("schema") != _DEPENDENCY_MANIFEST_SCHEMA
+        or not isinstance(roots, list)
+        or not roots
+        or not all(_safe_relative(root) for root in roots)
+        or not isinstance(entries, list)
+        or not isinstance(identity, dict)
+    ):
+        raise ValueError("dependency manifest is malformed")
+    for entry in entries:
+        path_value = entry.get("path") if isinstance(entry, dict) else None
+        if not _safe_relative(path_value) or not any(
+            path_value == root or path_value.startswith(root + "/") for root in roots
+        ):
+            raise ValueError("dependency manifest entry is outside its roots")
+        if entry.get("kind") not in ("dir", "file", "link"):
+            raise ValueError("dependency manifest entry kind is invalid")
+    return manifest
+
+
+def _copy_dependency_file(source: Path, destination: Path, entry: dict) -> None:
+    info = os.lstat(source)
+    if not stat.S_ISREG(info.st_mode) or info.st_size != entry.get("size"):
+        raise ValueError("captured dependency file changed: " + entry["path"])
+    digest = hashlib.sha256()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(destination, flags, 0o600)
+    with open(source, "rb") as reader, os.fdopen(descriptor, "wb") as writer:
+        while True:
+            chunk = reader.read(_CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+            writer.write(chunk)
+    if digest.hexdigest() != entry.get("sha256"):
+        raise ValueError("captured dependency file changed: " + entry["path"])
+
+
+def _remove_copied(root: str, roots: list[str]) -> None:
+    for relative in roots:
+        target = os.path.join(root, relative)
+        if not os.path.lexists(target) or os.path.islink(target):
+            continue
+        for directory, _dirs, _files in os.walk(target):
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def _hand_over(input_dir: Path, root: str) -> dict:
+    """Give this checkout its own copy of the dependencies captured for the Work.
+
+    Only for a candidate whose tracked manifests and lock files are, blob for
+    blob, the ones the dependencies were installed for: a candidate that
+    changed them gets nothing, because the installed tools would not be the
+    locked ones. Destinations must be free, ignored by the candidate's own
+    rules and below real directories. Every file is checked against the
+    manifest's size and digest while it is copied; a failure removes what was
+    copied. Nothing outside this checkout is written.
+    """
+    started = time.monotonic()
+    summary: dict = {"schema": _HANDOFF_SCHEMA, "status": "skipped", "reason": "", "roots": []}
+
+    def done(status: str, reason: str = "") -> dict:
+        summary.update(status=status, reason=reason[:300], seconds=round(time.monotonic() - started, 3))
+        return summary
+
+    try:
+        manifest = _read_dependency_manifest(input_dir)
+    except (OSError, ValueError, AttributeError) as exc:
+        return done("skipped", f"captured dependency manifest is unavailable: {exc}")
+    roots = list(manifest["roots"])
+    summary["roots"] = roots
+    if _checkout_identity(root) != manifest["identity"]:
+        return done(
+            "skipped",
+            "the candidate's package manifests or lock files are not the ones the dependencies were installed for",
+        )
+    for relative in roots:
+        parent = root
+        for part in relative.split("/")[:-1]:
+            parent = os.path.join(parent, part)
+            if os.path.islink(parent) or not os.path.isdir(parent):
+                return done("skipped", f"dependency destination parent is not a real directory: {relative}")
+        if os.path.lexists(os.path.join(root, relative)):
+            return done("skipped", f"occupied dependency destination: {relative}")
+        # The root does not exist yet: the trailing slash lets a directory-only rule match it.
+        if _git(["check-ignore", "-q", "--no-index", "--", relative + "/"], root).returncode != 0:
+            return done("skipped", f"dependency root is not ignored by the candidate's rules: {relative}")
+    source = input_dir / "roots"
+    created: list[str] = []
+    files = size = 0
+    try:
+        for entry in sorted(manifest["entries"], key=lambda item: item["path"]):
+            relative = entry["path"]
+            destination = os.path.join(root, relative)
+            if entry["kind"] == "dir":
+                os.mkdir(destination, 0o700)
+                if relative in roots:
+                    created.append(relative)
+            elif entry["kind"] == "file":
+                _copy_dependency_file(source / relative, Path(destination), entry)
+                files += 1
+                size += int(entry["size"])
+            else:
+                target = entry.get("target")
+                if not isinstance(target, str) or not target or os.path.isabs(target):
+                    raise ValueError("captured dependency link is invalid: " + relative)
+                resolved = os.path.realpath(os.path.join(os.path.dirname(destination), target))
+                if os.path.commonpath([resolved, root]) != root:
+                    raise ValueError("captured dependency link leaves the checkout: " + relative)
+                os.symlink(target, destination)
+        for entry in sorted(manifest["entries"], key=lambda item: item["path"], reverse=True):
+            mode = entry.get("mode")
+            if entry["kind"] == "link" or isinstance(mode, bool) or not isinstance(mode, int):
+                continue
+            # Directories stay owner-writable so that Core can remove the checkout.
+            os.chmod(os.path.join(root, entry["path"]), (mode | 0o700) if entry["kind"] == "dir" else mode)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _remove_copied(root, created)
+        return done("skipped", f"dependency copy failed: {exc}")
+    summary.update(files=files, bytes=size)
+    return done("materialized")
+
+
+def _declared_tools(root: str, manifest: dict | None) -> frozenset[str]:
+    """Executables the project's dependencies provide: captured ``.bin`` entries and npm lock bins."""
+    names: set[str] = set()
+    for entry in (manifest or {}).get("entries", ()):
+        path = entry.get("path", "") if isinstance(entry, dict) else ""
+        parent, _separator, name = path.rpartition("/")
+        if parent.endswith("node_modules/.bin") and name:
+            names.add(name)
+    for lock in _NPM_LOCKS:
+        path = os.path.join(root, lock)
+        try:
+            if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > _DEPENDENCY_MANIFEST_BYTES:
+                continue
+            packages = json.loads(Path(path).read_bytes()).get("packages", {})
+        except (OSError, ValueError, AttributeError):
+            continue
+        for key, value in packages.items() if isinstance(packages, dict) else ():
+            # The project's own executables are what its author has to write.
+            bins = value.get("bin") if key and isinstance(value, dict) else None
+            if isinstance(bins, dict):
+                names.update(name for name in bins if isinstance(name, str))
+    return frozenset(names)
+
+
+def _tool_directories(manifest: dict | None) -> tuple[str, ...]:
+    """Checkout-relative ``.bin`` directories that can provide a declared tool."""
+    directories = {"node_modules/.bin"}
+    for relative in (manifest or {}).get("roots", ()):
+        if isinstance(relative, str) and relative.rsplit("/", 1)[-1] == "node_modules":
+            directories.add(relative + "/.bin")
+    return tuple(sorted(directories))
+
+
+def _missing_tools(root: str, names: list[str], directories: tuple[str, ...]) -> list[str]:
+    """The names no ``.bin`` directory of the checkout provides; a dangling link provides nothing."""
+    return [
+        name
+        for name in names
+        if not any(os.path.exists(os.path.join(root, directory, name)) for directory in directories)
+    ]
+
+
+def _named_project_tools(command: str, root: str, declared: frozenset[str]) -> list[str]:
+    """Declared tools a command names, directly or through the package script it runs."""
+    if not declared:
+        return []
+    tokens = _TOKEN.findall(command)
+    texts = [command]
+    if any(token.rsplit("/", 1)[-1] in _PACKAGE_RUNNERS for token in tokens):
+        try:
+            scripts = json.loads(Path(root, "package.json").read_bytes()).get("scripts", {})
+        except (OSError, ValueError, AttributeError):
+            scripts = {}
+        if isinstance(scripts, dict):
+            texts.extend(scripts[token] for token in tokens if isinstance(scripts.get(token), str))
+    named = {token.rsplit("/", 1)[-1] for text in texts for token in _TOKEN.findall(text)}
+    return sorted(named & declared)
 
 
 def _leading_tool(script, errexit):
@@ -125,7 +473,7 @@ def _record_completed_check(payload, manifest, index, observation):
     return index + 1
 
 
-def run_observed(runner: Path, manifest_path: Path, manifest_digest: str):
+def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, dependency_input: Path | None = None):
     raw = manifest_path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != manifest_digest:
         raise SystemExit("check_manifest_changed")
@@ -133,6 +481,32 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str):
     checks = manifest["checks"]
     index = 0
     observation = []
+    checkout = None
+    if any(check.get("source") == "derived" for check in checks[1:]):
+        try:
+            checkout = _sealed_checkout(manifest.get("candidate"))
+        except (OSError, subprocess.SubprocessError):
+            checkout = None
+    root = os.path.realpath(os.getcwd())
+    handoff = None
+    dependencies = None
+    derived = any(check.get("source") == "derived" for check in checks)
+    if derived and dependency_input is not None:
+        try:
+            dependencies = _read_dependency_manifest(dependency_input)
+        except (OSError, ValueError, AttributeError):
+            dependencies = None
+        try:
+            handoff = _hand_over(dependency_input, root)
+        except (OSError, subprocess.SubprocessError) as exc:
+            handoff = {"schema": _HANDOFF_SCHEMA, "status": "skipped", "reason": str(exc)[:300], "roots": []}
+    try:
+        declared = _declared_tools(root, dependencies) if derived else frozenset()
+    except (OSError, ValueError):
+        declared = frozenset()
+    tool_directories = _tool_directories(dependencies)
+    # Declared tools a derived check names that its checkout does not have when it starts.
+    absent: dict[int, list[str]] = {}
     original_dumps = json.dumps
     original_popen = subprocess.Popen
 
@@ -167,6 +541,12 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str):
             ):
                 observation = self._prerequisite_observation
                 try:
+                    absent[index] = _missing_tools(
+                        root, _named_project_tools(args, root, declared), tool_directories
+                    )
+                except OSError:
+                    absent[index] = []
+                try:
                     args, descriptors = _observed_shell(args, observation)
                 except OSError:
                     descriptors = ()
@@ -183,9 +563,43 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str):
         # Both pinned runners publish the completed row before starting the
         # next one. Preserve their streamed output and their atomic write,
         # including when the collection subsequently times out.
-        nonlocal index, observation
+        nonlocal index, observation, checkout
         following = _record_completed_check(payload, manifest, index, observation)
         if following != index:
+            row = payload["results"][index]
+            if row.get("source") == "derived":
+                if handoff is not None:
+                    row["dependency_handoff"] = handoff
+                missing: list[str] = []
+                if row.get("status") == "failed" and type(row.get("exit_code")) is int and absent.get(index):
+                    # Only a tool still missing now that the check ended: one the
+                    # check put in place itself was there for it to run.
+                    try:
+                        missing = _missing_tools(root, absent[index], tool_directories)
+                    except OSError:
+                        missing = []
+                if missing:
+                    # The check names a tool the project's dependencies provide and
+                    # this checkout lacks: what failed is the environment.
+                    row["dependency_prerequisite"] = {
+                        "kind": "project_tool",
+                        "value": missing[0],
+                        "tools": missing,
+                        "handoff": (handoff or {}).get("status", "not_captured"),
+                    }
+            # Supplied commands are the task owner's own sequence and keep sharing the
+            # checkout. A derived check gets the committed candidate, before the runner
+            # reads its pinned definition files.
+            if checkout is not None and following < len(checks) and checks[following].get("source") == "derived":
+                try:
+                    left = _put_back(checkout)
+                except (OSError, subprocess.SubprocessError):
+                    left = {"entries": [], "omitted": 0, "head_moved": False, "restored": False}
+                if left is not None:
+                    payload["results"][index]["checkout_residue"] = left
+                    if not left["restored"]:
+                        # The checkout is no longer one this wrapper can vouch for.
+                        checkout = None
             observation = []
             index = following
         return original_dumps(payload, *args, **kwargs)
@@ -201,8 +615,12 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str):
         finish_occurrence(observation)
 
 
-def observed_command(config, installed_runner):
-    """Wrap only the exact Core-generated manifest invocation."""
+def observed_command(config, installed_runner, dependency_input: Path | None = None):
+    """Wrap only the exact Core-generated manifest invocation.
+
+    ``dependency_input`` is the controller-private dependency input captured
+    for this Work; the wrapper hands a copy of it to the verification checkout.
+    """
     manifest_path = config.plan_file.with_suffix(".checks.json")
     if os.name != "posix" or not config.verify_command or not manifest_path.is_file():
         return config.verify_command
@@ -210,8 +628,14 @@ def observed_command(config, installed_runner):
     expected = [sys.executable, "-I", str(installed_runner), str(manifest_path), digest]
     if config.verify_command != shlex.join(expected):
         return config.verify_command
-    return shlex.join([*expected[:2], str(Path(__file__).resolve()), *expected[2:]])
+    handed = [str(Path(dependency_input))] if dependency_input is not None else []
+    return shlex.join([*expected[:2], str(Path(__file__).resolve()), *expected[2:], *handed])
 
 
 if __name__ == "__main__":
-    run_observed(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
+    run_observed(
+        Path(sys.argv[1]),
+        Path(sys.argv[2]),
+        sys.argv[3],
+        Path(sys.argv[4]) if len(sys.argv) > 4 else None,
+    )

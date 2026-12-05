@@ -46,6 +46,7 @@ from .dependency_environment import (
     capture_dependency_input,
     descriptor_cleanup_available,
 )
+from .partial_review_feedback import sanitize_projection
 from .publication import apply_candidate, caller_tracked, git_env
 from .public_review import sanitize_review_diagnostics
 from .runtime_error_diagnostics import sanitize_runtime_error_category
@@ -586,11 +587,13 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
         memory_pressure = sanitize_controller_memory_diagnostic(
             outcome.controller_memory_diagnostic
         )
+        review_feedback = sanitize_projection(getattr(outcome, "partial_review_feedback", None))
         outcome_payload = asdict(
             replace(
                 outcome,
                 runtime_error_category=None,
                 controller_memory_diagnostic=None,
+                partial_review_feedback=None,
             )
         )
         public_review = sanitize_review_diagnostics(
@@ -598,6 +601,7 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
         )
         outcome_payload.pop("runtime_error_category", None)
         outcome_payload.pop("controller_memory_diagnostic", None)
+        outcome_payload.pop("partial_review_feedback", None)
         finished_payload = {
             "long_horizon": True,
             "outcome": outcome_payload | {"selection": str(outcome.selection) if outcome.selection else None},
@@ -626,6 +630,10 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
         # when no mandatory public review was closed.
         if public_review is not None:
             finished_payload["public_review"] = public_review
+        # Counts and closed labels of the feedback stage that may follow a closed
+        # review. Absent whenever that stage did not run.
+        if review_feedback is not None:
+            finished_payload["partial_review_feedback"] = review_feedback
         if (
             runtime_error_category is not None
             and outcome.internal_failure is True

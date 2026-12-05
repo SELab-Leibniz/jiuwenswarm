@@ -83,7 +83,7 @@ from .checkpoint_guard import (
     controller_memory_diagnostic,
     sha256_file,
 )
-from .dependency_environment import DependencyIntegrityError, dependency_scope_for
+from .dependency_environment import DependencyIntegrityError, dependency_scope_for, verification_dependency_input
 from .control_policy import PhasePolicy, TurnWindowSpent, official_residual
 from .early_acceptance_audit import (
     SCHEMA as EARLY_AUDIT_SCHEMA,
@@ -381,6 +381,10 @@ class BenchmarkArguments:
     dependency_materialization: bool = True
     dependency_capture: dict[str, object] | None = None
     retry_unchanged_draft: bool = False
+    # Hosted native suite only: after an incomplete mandatory public review,
+    # run its reviewed checks on the saved draft and hand the ones that fail
+    # in every run to the author. ``False`` keeps the draft as the review left it.
+    partial_review_feedback: bool = True
     cutoff_at_unix: float | None = None
     external_prompt_verbatim: str | None = None
     external_regression_context: str = ""
@@ -476,6 +480,8 @@ class BenchmarkArguments:
             raise RuntimeContractError("clarification ratio provenance must be boolean")
         if not isinstance(self.retry_unchanged_draft, bool):
             raise RuntimeContractError("retry_unchanged_draft must be boolean")
+        if not isinstance(self.partial_review_feedback, bool):
+            raise RuntimeContractError("partial_review_feedback must be boolean")
         if not isinstance(self.dependency_materialization, bool):
             raise RuntimeContractError("dependency_materialization must be boolean")
         if self.dependency_capture is not None and not isinstance(self.dependency_capture, dict):
@@ -564,6 +570,7 @@ class _Invocation:
     budget_detail: str | None = None
     public_review_basis_sha256: str | None = None
     public_review: PublicReviewProgress | None = None
+    partial_review_feedback: dict[str, object] | None = None
     p0_ran: bool = False
     clarification_calls: list[str] = field(default_factory=list)
     driver_result: BenchResult | None = None
@@ -620,6 +627,7 @@ class BenchmarkOutcome:
     public_review_diagnostics: dict[str, object] | None = None
     runtime_error_category: str | None = None
     controller_memory_diagnostic: dict[str, object] | None = None
+    partial_review_feedback: dict[str, object] | None = None
 
 
 async def _ignore_update(_update: object) -> None:
@@ -701,6 +709,10 @@ class LongHorizonBenchmark:
         self._review_quota_passed_receipt: ExportReceipt | None = None
         self._review_quota_passed_verification: VerificationEvidence | None = None
         self._review_quota_passed_sha256: str | None = None
+        # Feedback from an incomplete public review may save a later draft. The
+        # sealed export of the draft it started from stays the delivery
+        # authority until a later draft has earned its place.
+        self._partial_review_receipt: ExportReceipt | None = None
         # Time-and-progress governance evidence is metadata only, never a
         # substitute for Core acceptance.
         self._review_governance: dict[str, object] = {}
@@ -746,6 +758,7 @@ class LongHorizonBenchmark:
         )
         runtime.on_verification = args.on_external_verification
         runtime.save_admission_allowance = self._save_admission_allowance
+        runtime.verification_dependency_input = verification_dependency_input(args)
         diagnosis_limit, acceptance_limit = args.review_limits()
         self._review_admissions = ReviewAdmissions(
             runtime.workspace / ".pact" / "bench" / "trials" / args.trial_id / "review-admissions.json",
@@ -875,6 +888,7 @@ class LongHorizonBenchmark:
             public_review_diagnostics=self._public_review_diagnostics(),
             runtime_error_category=self._runtime_error_category(),
             controller_memory_diagnostic=self._controller_memory_diagnostic(),
+            partial_review_feedback=self._invocation.partial_review_feedback,
         )
 
     async def _execute_with_finish_boundary(self, runtime: WorkRuntime, output: Path) -> dict[str, object] | None:
@@ -2794,6 +2808,10 @@ class LongHorizonBenchmark:
             # an explicit opt-in changes the binding, and every resume must
             # repeat it rather than silently inherit a new retry policy.
             **({"retry_unchanged_draft": True} if args.retry_unchanged_draft else {}),
+            # Default-on, so its absence is the frozen input of every other run.
+            # An opt-out is bound: a resume cannot switch the stage off while a
+            # draft kept by an earlier invocation is what has to be delivered.
+            **({"partial_review_feedback": False} if not args.partial_review_feedback else {}),
             **(
                 {
                     "turn_budget_policy": "original_global_deadline_v1",
@@ -2999,9 +3017,22 @@ class LongHorizonBenchmark:
         if self._phase(state) in ("p0_saved", "clarification_started"):
             if self._abort.is_set():
                 return state, turns
+            from .partial_review_feedback import resume as resume_partial_review_feedback
+            from .partial_review_feedback import run as run_partial_review_feedback
+
+            # An earlier invocation of this Work may have left a feedback draft
+            # that was never judged, or kept the draft before the current one.
+            state, ended = resume_partial_review_feedback(self, runtime, output, turn_root, budget, window, state)
+            if ended:
+                return state, turns
             state = self._clarify(runtime, output, turn_root, store, budget, window, task_text, resolved, state)
             if self._phase(state) not in ("brief_binding", "brief_bound"):
-                return state, turns
+                # A mandatory public review that closed incomplete leaves a saved
+                # draft, reviewed checks and unused time. Binding and P1 stay closed.
+                state, later_turns = run_partial_review_feedback(
+                    self, runtime, output, turn_root, budget, window, state
+                )
+                return state, turns + later_turns
         if self._phase(state) == "brief_binding":
             try:
                 state = self._bind_brief(runtime, output, turn_root, state, task_text)
@@ -3181,6 +3212,14 @@ class LongHorizonBenchmark:
             # An in-flight recovery has no saved result. Even if its budget
             # admission is absent, the external side effects are unconfirmed.
             raise RuntimeStateError("not_auto_resumable: saved draft recovery was interrupted before save")
+        from .partial_review_feedback import interrupted_round
+
+        if interrupted_round(self._progress(state)):
+            # Same rule for a feedback turn after an incomplete public review:
+            # its external effects are unconfirmed and it is never replayed.
+            raise RuntimeStateError(
+                "not_auto_resumable: partial-review feedback turn was admitted but its candidate was not saved"
+            )
         calls = cast(list[dict[str, object]], budget.snapshot()["calls"])
         if any(call.get("purpose") == "implementation" for call in calls):
             raise RuntimeStateError(
@@ -5842,6 +5881,9 @@ class LongHorizonBenchmark:
                     latest_check_error = f"{type(exc).__name__}: {exc}"[:2000]
                     state = runtime.read_work(state.work_id)
                 invocation.state = state
+                from .partial_review_feedback import kept_draft
+
+                kept_review_draft = kept_draft(self, runtime, output, state)
                 if self._gate is not None:
                     unresolved_current = self._stop_for_public_check(state)
                     selected = self._gate.selected
@@ -5860,6 +5902,11 @@ class LongHorizonBenchmark:
                     # the public check even if a later repair round regressed.
                     export = LatestCandidateExport(self._review_quota_passed_receipt, ())
                     export_status = "exported_from_review_quota_repair"
+                elif kept_review_draft is not None:
+                    # A draft saved after public-review feedback did not earn its
+                    # place (or was never judged): deliver the draft it started from.
+                    export = LatestCandidateExport(kept_review_draft, ())
+                    export_status = "exported_from_partial_review_feedback"
                 elif self._rpc_public_check:
                     export = LatestCandidateExport(None, ())
                     export_status = "no_publicly_validated_candidate"
@@ -6056,7 +6103,13 @@ class LongHorizonBenchmark:
         if fallback is not None and not self._early_audit_replaced and receipt.artifact == fallback.artifact:
             sources.append((self._early_audit_verification, None))
         if state is not None and state.verification is not None:
-            sources.append((state.verification, None))
+            from .partial_review_feedback import measures_only
+
+            # While the public review is incomplete, Core's verification covers
+            # only its reviewed checks. That measurement has its own record and
+            # is never reported as the public verification of the candidate.
+            if not measures_only(self._progress(state)):
+                sources.append((state.verification, None))
         rejected: set[Path] = set()
         for source, recorded in sources:
             resolved = self._verification_source(source, target, recorded, rejected)
@@ -6288,6 +6341,13 @@ class LongHorizonBenchmark:
             long_horizon = base.get("long_horizon")
             if isinstance(long_horizon, dict):
                 long_horizon["review_quota_worker_repair"] = quota_repair
+        review_feedback = progress.get("partial_review_feedback")
+        if isinstance(review_feedback, dict):
+            long_horizon = base.get("long_horizon")
+            if isinstance(long_horizon, dict):
+                # Measurements of the reviewed checks only: the review stays
+                # incomplete and nothing here is a public pass or an acceptance.
+                long_horizon["partial_review_feedback"] = review_feedback
         if self._args.reviewer_launch_policy is not None:
             base["review_isolation"] = self._review_isolation()
             base["review_isolation_reason"] = self._review_isolation_reason()

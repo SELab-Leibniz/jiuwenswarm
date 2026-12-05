@@ -193,6 +193,24 @@ UUID cannot replay the same immutable criterion phase. A wrong binding or unsafe
 store fails closed. Ordinary JSON/schema/coverage repairs do not trigger it, and
 unknown exceptions are not retried.
 
+In a mandatory public review, a criterion whose own review proves its public
+evidence unavailable (a structured `unavailable` result and a stage receipt of
+the same frozen snapshot) is parked alone; every other criterion keeps its
+generation, review and checkpoint. When its supplement path is closed, the
+parked record, with the original requirement and reason, is kept in this
+Work's planning checkpoint, so a later invocation does not dispatch the same
+input again; a changed input is dispatched again. A criterion whose own native
+call fails to execute (its evidence directory lies in that criterion's own
+native root, and it is no timeout, budget, configuration or protocol failure)
+is parked alone too, without a durable record, so a later invocation asks it
+again; a second such failure in the same review is not local and ends the whole
+group at once, as a timeout, an exhausted budget, a stop, an integrity or a
+storage failure still do. Both original failures then take part in selecting
+the terminal one, so the outcome does not depend on which of them happened
+first. While any criterion lacks a reviewed check the full contract stays
+incomplete, and once the lanes have joined the review closes with the original
+failure.
+
 On a hosted run-JSON legacy suite using the implicit default clarification ratio,
 native mandatory public review may continue past the clarification soft deadline
 on the same in-flight task only when a new validated, public-source-bound
@@ -220,21 +238,55 @@ the interrupted P1 operation before retrying under the original deadline and per
 Only the upstream external driver owns persistent session rotation. Ordinary
 native resumption reports an interrupted, unsealed P1 for inspection.
 
-### Hosted pnpm dependency materialization
+### Hosted pnpm and npm dependency materialization
 
 The approved native hosted suite (`--run-json` with a real host ceiling and
-`--workflow suite`) keeps offline pnpm tools available to P0 and P1 without
-letting ignored dependency trees enter Core. Before Core starts, the disposable
-arena is scanned for every outer `node_modules` directory without following
-symlinks. The set is accepted only when each root has a tracked package
-manifest, is a declared importer in the tracked root `pnpm-lock.yaml`, matches
-the installed pnpm lock and metadata, and is ignored by the repository rules;
-otherwise the whole set is rejected and no writer receives tools. The accepted
+`--workflow suite`) keeps offline pnpm and npm tools available to P0, P1 and
+the public checks without letting ignored dependency trees enter Core. Before
+Core starts, the disposable arena is scanned for every outer `node_modules`
+directory without following symlinks. A pnpm set is accepted only when each
+root has a tracked package manifest, is a declared importer in the tracked root
+`pnpm-lock.yaml`, matches the installed pnpm lock and metadata, and is ignored
+by the repository rules. An npm project is accepted with exactly one root
+`node_modules`: one tracked root `package-lock.json` or `npm-shrinkwrap.json`
+(lock file version 2 or later), every package in npm's install record
+`node_modules/.package-lock.json` locked by it at the same version (and the
+same source and integrity, where both record them), no lock file or marker of
+another package manager, and the root ignored by the repository rules.
+Otherwise the whole set is rejected and no role receives tools. The accepted
 roots are moved into controller-private storage, then copied privately into one
 writer checkout for the duration of that P0/P1 call and removed before Core
 captures the candidate. Skipped capture preserves the caller's tracked files;
 only the role-local dependency copies are optional, and the caller's original
-checkout is never changed.
+checkout is never changed. The dependency manifest is written as compact JSON
+and checked against its read bound (16 MiB) before it is sealed; a capture
+beyond the bound is skipped and the roots go back into the arena, so a capture
+never succeeds for a manifest no role can read.
+
+Every public verification makes a fresh disposable checkout of the candidate
+commit, which carries none of the ignored dependencies. When the candidate's
+tracked manifests, lock files and workspace files are, blob for blob, the ones
+the dependencies were installed for, the check wrapper copies the private
+dependencies into that checkout before the first check: each destination must
+be free, below real directories and ignored by the candidate's own rules, and
+every file is checked against the manifest's size and digest; a failure removes
+what was copied. A candidate that changed a manifest or lock file gets nothing,
+because the installed tools would not be the locked ones. Every derived check
+result carries `dependency_handoff` (`materialized`, or `skipped` with the
+reason). The copied dependencies are ignored files: resetting the checkout
+between checks keeps them, they never enter a candidate commit, and they go
+when Core removes the checkout.
+
+When a derived check fails and its command names, directly or through the
+package script it runs, an executable the project's dependencies provide (a
+`node_modules/.bin` entry of the captured manifest, or a `bin` of a dependency
+in the npm lock file) that no `node_modules/.bin` of the checkout provided when
+the check started nor when it ended (a dangling link provides nothing), its
+result carries `dependency_prerequisite` (`project_tool`), whether the shell
+exited with 127 or a wrapper turned that into 1. Such a failure belongs to the
+environment and is not handed to the author as a candidate defect. A check that
+put the tool in place itself, and an executable the project's own root package
+has to provide, are not covered and stay candidate defects.
 
 Package-manager and environment configuration (for example `.npmrc` and `.env`
 files) is excluded by name and is never read, hashed or copied. No network
@@ -259,8 +311,8 @@ run-json and ordinary direct `--lh` runs are unchanged.
 - `--reviewer-uid` and `--reviewer-gid` select a dedicated reviewer identity for
   Linux root execution.
 - `--no-dependency-materialization` opts the hosted native suite out of the
-  offline pnpm capture and per-role materialization described above; it does not
-  change benchmark, unhosted or direct `--lh` runs.
+  offline pnpm/npm capture and the per-role and per-verification materialization
+  described above; it does not change benchmark, unhosted or direct `--lh` runs.
 
 MemGraph remains disabled by default. Controller retrieval requires both
 `--memgraph-command` and `--memgraph-receipt`. Native MCP retrieval requires
@@ -326,3 +378,93 @@ original P0 receipt, snapshot and progress stay under the retry marker. If the
 second draft was saved but not yet sealed, resume seals it and closes the marker
 without replaying the external call. With the default off, frozen input bytes
 are unchanged, including for old Works.
+
+## Check feedback after an incomplete public review
+
+The legacy suite of a hosted run-json has its native plugin run a mandatory,
+complete public review. When one criterion cannot be reviewed the review
+closes, the Work returns to `p0_saved` and the invocation delivers the saved
+first draft. The criteria that were strictly reviewed before that point each
+left executable checks, and much of the original budget is usually unused. By
+default the controller then runs a feedback stage:
+
+- It uses only the reviewed criterion checkpoints of this Work and this input
+  that still prove themselves. The checks are registered as pending Core checks
+  under the names a complete review publishes (`suite-ac<ordinal>-check<n>`)
+  and Core executes them in its own checkout of the candidate checkpoint. No
+  check is generated, repaired or inferred, and no model is called. A criterion
+  that was not reviewed stays unverified; the Goal Contract and the task stay
+  as they are.
+- One candidate is observed at most twice. Two passing runs are `passed`; two
+  failing runs with the same symptom are `reproduced`; two failing runs with
+  different symptoms are `inconsistent`; one passing and one failing run are
+  `unreliable`; a missing prerequisite recorded by the check runner (a runtime
+  tool, a shell option, a temporary directory, a project dependency tool the
+  checkout lacks) or a command that never started is `environment`; a check
+  that did not get its runs before the deadline is `not_run`. A symptom is the
+  exit code and both output streams, compared after the text that differs on
+  every run is masked: the directory name of that run's checkout and paths
+  below a temporary directory on every line; timestamps, durations and object
+  addresses only on lines that state no expectation, comparison or error (a
+  test framework's summary line, for example), and never inside quotes. A
+  number, a time or a hexadecimal value on an assertion or error line, and a
+  quoted value a diff prints on a line of its own (`+ '12ms'`), is what was
+  asserted, and a difference there is a different symptom. Output the runner
+  cut at 12,000 characters is compared from its first complete line when it has
+  one; a cut single line is compared as it is. Raw output bytes need not be
+  equal, and two different assertions that both exit with 1 are not the same
+  failure; when noise and assertion cannot be told apart, the runs are reported
+  as `inconsistent`, a command that keeps failing with differing symptoms.
+- Only `reproduced` and `inconsistent` checks are handed to the original
+  author, for one turn. The prompt keeps the whole original requirement and
+  says that the checks cover only part of the criteria. A `reproduced` failure
+  quotes the output of one run; an `inconsistent` one quotes every run and says
+  that none of them is known to be the cause. `unreliable` and `environment`
+  checks are named only and are no ground for a change.
+- The author's turn uses the ordinary implementation admission, the original
+  absolute deadline and the ordinary candidate save, and ends early enough for
+  its draft to be observed twice before that deadline. The admission marker is
+  persisted before the external call.
+- A later draft is selected only when a check that failed in every run now
+  passes twice and every check that passed still passes; the stage then
+  continues with the failures that are left and the consecutive-stall count
+  goes back to zero. Progress is counted per check (command): two independent
+  checks of one criterion can be repaired in two rounds and count twice, while
+  a single command that asserts two behaviors still exits with a failure after
+  one of them is repaired, and another failing assertion of that command is
+  neither progress nor a repair (the check runner records a command's exit code
+  and output, not per-assertion results). When nothing was repaired,
+  something regressed, the tree did not change, the draft cannot be judged
+  before the deadline or the observations are not comparable, the earlier draft
+  is delivered and the stage ends. The same failures of the same tree are
+  handed to the author once.
+- Core cannot make an earlier draft its current candidate again, so a later
+  draft that was not selected stays Core's candidate and the stage's record in
+  the Work decides what is delivered (`export_status` in `selection.json` is
+  `exported_from_partial_review_feedback`). A later invocation of the same Work
+  reads that record before it starts a review: a turn that was admitted and
+  never saved is not replayed (`not_auto_resumable`); a draft that was saved
+  and never judged is judged first, without another author turn; a Work that
+  kept an earlier draft delivers it and is neither reviewed again nor bound or
+  continued into P1.
+- The stage is not a public verification. `public_verification` in
+  `selection.json` stays empty, the review stays incomplete, nothing is
+  admitted to P1, accepted or delivered by it, and `stop_reason` remains the
+  reason the review closed. A timeout of the author's own turn is recorded with
+  that turn only; a drifted native configuration alone sets `stop_reason` to
+  `configuration_drift`, as it does after any other turn.
+
+The full record of the stage is written to `partial-review-feedback.json` in
+the private output directory and to `long_horizon.partial_review_feedback` in
+`selection.json`. When the stage ran, `lh.finished` gains a
+`partial_review_feedback` block of counts and closed labels only: `status`,
+`stop`, `reviewed_checks`, `rounds`, `rounds_selected`, `selected`
+(`first_draft` or `later_draft`) and the six class counts of the first and of
+the selected draft. It carries no check name, command, output, path or model
+text, and is omitted when the stage did not run.
+
+`--no-partial-review-feedback` switches the stage off and keeps the earlier
+behavior. The opt-out is bound to the frozen input; with the default on, frozen
+input bytes are unchanged, including for old Works. The benchmark workflow, a
+suite with `--verify`, the bounded profile and non-hosted entries have no
+mandatory complete public review and never run the stage.

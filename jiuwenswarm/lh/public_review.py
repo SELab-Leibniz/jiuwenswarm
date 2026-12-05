@@ -592,6 +592,11 @@ class PublicReviewProgress:
     # Set only by the timer that actually fired. Eligibility for the narrow
     # hosted continuation reads this typed value, never the reason text.
     timer_owner: str | None = None
+    # Reviewed checks of the criteria whose checkpoints still prove themselves
+    # when the review closes, under the ids a completed review would publish.
+    # In-process carriage for the controller only: never part of the receipt
+    # or of the terminal diagnostics.
+    reviewed_checks: tuple[Mapping[str, Any], ...] = ()
 
     def message(self) -> str:
         return (
