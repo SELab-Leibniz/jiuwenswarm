@@ -14,7 +14,9 @@ ignored dependencies. When the controller captured them for this Work and the
 candidate still has the manifests and lock files they were installed for, the
 checkout receives its own copy before the first check (``_hand_over``). A
 failed derived check that names a project tool the checkout does not have is
-recorded as a missing dependency, not as candidate behavior.
+recorded as a missing dependency, not as candidate behavior: a tool named by
+its ``.bin`` name, or a file named by its path inside the install location of
+a package the project declares, where only an install could have put it.
 
 This file runs as ``python -I`` from Core's verification command: it imports
 nothing but the standard library.
@@ -79,6 +81,8 @@ _HANDOFF_SCHEMA = "long-horizon/dependency-handoff/v1"
 _NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
 _PACKAGE_RUNNERS = frozenset({"npm", "pnpm", "yarn"})
 _TOKEN = re.compile(r"[A-Za-z0-9@._:+/-]+")
+# An npm package name as an install location spells it: ``name`` or ``@scope/name``.
+_PACKAGE_NAME = re.compile(r"(?:@[A-Za-z0-9][\w.~-]*/)?[A-Za-z0-9][\w.~-]*")
 _CHUNK = 1024 * 1024
 
 
@@ -317,6 +321,18 @@ def _hand_over(input_dir: Path, root: str) -> dict:
     return done("materialized")
 
 
+def _project_json(root: str, name: str) -> dict:
+    """One of the candidate's own JSON files at the checkout root, within the manifest read bound."""
+    path = os.path.join(root, name)
+    try:
+        if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > _DEPENDENCY_MANIFEST_BYTES:
+            return {}
+        value = json.loads(Path(path).read_bytes())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _declared_tools(root: str, manifest: dict | None) -> frozenset[str]:
     """Executables the project's dependencies provide: captured ``.bin`` entries and npm lock bins."""
     names: set[str] = set()
@@ -326,19 +342,55 @@ def _declared_tools(root: str, manifest: dict | None) -> frozenset[str]:
         if parent.endswith("node_modules/.bin") and name:
             names.add(name)
     for lock in _NPM_LOCKS:
-        path = os.path.join(root, lock)
-        try:
-            if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > _DEPENDENCY_MANIFEST_BYTES:
-                continue
-            packages = json.loads(Path(path).read_bytes()).get("packages", {})
-        except (OSError, ValueError, AttributeError):
-            continue
+        packages = _project_json(root, lock).get("packages", {})
         for key, value in packages.items() if isinstance(packages, dict) else ():
             # The project's own executables are what its author has to write.
             bins = value.get("bin") if key and isinstance(value, dict) else None
             if isinstance(bins, dict):
                 names.update(name for name in bins if isinstance(name, str))
     return frozenset(names)
+
+
+def _install_location(path: object) -> bool:
+    """A checkout-relative directory where an npm install puts one package (``.../node_modules/[@scope/]name``)."""
+    if not _safe_relative(path):
+        return False
+    parts = path.split("/")
+    if "node_modules" not in parts:
+        return False
+    last = len(parts) - 1 - parts[::-1].index("node_modules")
+    return _PACKAGE_NAME.fullmatch("/".join(parts[last + 1 :])) is not None
+
+
+def _declared_packages(root: str, manifest: dict | None) -> frozenset[str]:
+    """Where an install puts the packages the project declares, relative to the checkout.
+
+    The candidate's npm lock files name every install location; its root
+    ``package.json`` names the direct dependencies of a project without one; the
+    captured manifest names what the original workspace had installed.
+    """
+    locations: set[str] = set()
+    for lock in _NPM_LOCKS:
+        document = _project_json(root, lock)
+        packages, dependencies = document.get("packages"), document.get("dependencies")
+        if isinstance(packages, dict):
+            locations.update(key for key in packages if _install_location(key))
+        elif isinstance(dependencies, dict):
+            # lockfileVersion 1 lists the top level by package name.
+            locations.update("node_modules/" + name for name in dependencies if isinstance(name, str))
+    package = _project_json(root, "package.json")
+    for field in ("dependencies", "devDependencies", "optionalDependencies"):
+        names = package.get(field)
+        if isinstance(names, dict):
+            locations.update("node_modules/" + name for name in names if isinstance(name, str))
+    roots = [
+        item for item in (manifest or {}).get("roots", ()) if isinstance(item, str) and item.endswith("node_modules")
+    ]
+    for entry in (manifest or {}).get("entries", ()):
+        path = entry.get("path") if isinstance(entry, dict) else None
+        if isinstance(path, str) and any(path.startswith(item + "/") for item in roots):
+            locations.add(path)
+    return frozenset(location for location in locations if _install_location(location))
 
 
 def _tool_directories(manifest: dict | None) -> tuple[str, ...]:
@@ -359,10 +411,8 @@ def _missing_tools(root: str, names: list[str], directories: tuple[str, ...]) ->
     ]
 
 
-def _named_project_tools(command: str, root: str, declared: frozenset[str]) -> list[str]:
-    """Declared tools a command names, directly or through the package script it runs."""
-    if not declared:
-        return []
+def _command_texts(command: str, root: str) -> list[str]:
+    """A command and the text of each package script it runs through a package runner."""
     tokens = _TOKEN.findall(command)
     texts = [command]
     if any(token.rsplit("/", 1)[-1] in _PACKAGE_RUNNERS for token in tokens):
@@ -372,8 +422,59 @@ def _named_project_tools(command: str, root: str, declared: frozenset[str]) -> l
             scripts = {}
         if isinstance(scripts, dict):
             texts.extend(scripts[token] for token in tokens if isinstance(scripts.get(token), str))
-    named = {token.rsplit("/", 1)[-1] for text in texts for token in _TOKEN.findall(text)}
+    return texts
+
+
+def _named_project_tools(command: str, root: str, declared: frozenset[str]) -> list[str]:
+    """Declared tools a command names, directly or through the package script it runs."""
+    if not declared:
+        return []
+    named = {token.rsplit("/", 1)[-1] for text in _command_texts(command, root) for token in _TOKEN.findall(text)}
     return sorted(named & declared)
+
+
+def _named_dependency_paths(command: str, root: str, packages: frozenset[str]) -> list[str]:
+    """Files inside a declared package's install location that a command names by their path.
+
+    Only a path relative to the directory the check starts in counts: one
+    written from another directory or through a variable is not resolved.
+    """
+    found: list[str] = []
+    if not packages:
+        return found
+    for text in _command_texts(command, root):
+        for token in _TOKEN.findall(text):
+            path = token
+            while path.startswith("./"):
+                path = path[2:]
+            if (
+                _safe_relative(path)
+                and path not in found
+                and any(path == location or path.startswith(location + "/") for location in packages)
+            ):
+                found.append(path)
+    return found
+
+
+def _uninstalled_programs(root: str, paths: list[str]) -> list[str]:
+    """Named dependency files the checkout lacks where only an install could have put them.
+
+    A file the check put in place itself is there now. A path that resolves, through
+    an installed link, into the project's own files, or a location the candidate's
+    ignore rules do not keep out of its commits, is something the candidate could
+    have to deliver: neither is counted.
+    """
+    missing = []
+    for path in paths:
+        target = os.path.join(root, path)
+        if os.path.exists(target):
+            continue
+        resolved = os.path.relpath(os.path.realpath(target), root)
+        if not _safe_relative(resolved):
+            continue
+        if _git(["check-ignore", "-q", "--no-index", "--", resolved], root).returncode == 0:
+            missing.append(path)
+    return missing
 
 
 def _leading_tool(script, errexit):
@@ -502,11 +603,13 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
             handoff = {"schema": _HANDOFF_SCHEMA, "status": "skipped", "reason": str(exc)[:300], "roots": []}
     try:
         declared = _declared_tools(root, dependencies) if derived else frozenset()
+        packages = _declared_packages(root, dependencies) if derived else frozenset()
     except (OSError, ValueError):
-        declared = frozenset()
+        declared = packages = frozenset()
     tool_directories = _tool_directories(dependencies)
-    # Declared tools a derived check names that its checkout does not have when it starts.
-    absent: dict[int, list[str]] = {}
+    # What a derived check names of the project's dependencies that its checkout does not
+    # have when it starts: tools by their ``.bin`` name, and files by their path.
+    absent: dict[int, tuple[list[str], list[str]]] = {}
     original_dumps = json.dumps
     original_popen = subprocess.Popen
 
@@ -541,11 +644,16 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
             ):
                 observation = self._prerequisite_observation
                 try:
-                    absent[index] = _missing_tools(
-                        root, _named_project_tools(args, root, declared), tool_directories
+                    absent[index] = (
+                        _missing_tools(root, _named_project_tools(args, root, declared), tool_directories),
+                        [
+                            path
+                            for path in _named_dependency_paths(args, root, packages)
+                            if not os.path.exists(os.path.join(root, path))
+                        ],
                     )
                 except OSError:
-                    absent[index] = []
+                    absent[index] = ([], [])
                 try:
                     args, descriptors = _observed_shell(args, observation)
                 except OSError:
@@ -571,12 +679,13 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                 if handoff is not None:
                     row["dependency_handoff"] = handoff
                 missing: list[str] = []
-                if row.get("status") == "failed" and type(row.get("exit_code")) is int and absent.get(index):
+                names, paths = absent.get(index) or ([], [])
+                if row.get("status") == "failed" and type(row.get("exit_code")) is int and (names or paths):
                     # Only a tool still missing now that the check ended: one the
                     # check put in place itself was there for it to run.
                     try:
-                        missing = _missing_tools(root, absent[index], tool_directories)
-                    except OSError:
+                        missing = _missing_tools(root, names, tool_directories) + _uninstalled_programs(root, paths)
+                    except (OSError, subprocess.SubprocessError):
                         missing = []
                 if missing:
                     # The check names a tool the project's dependencies provide and

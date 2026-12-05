@@ -807,6 +807,33 @@ async def test_npm_project_without_its_installed_tool_hands_nothing_to_the_autho
 
 @needs_node
 @pytest.mark.asyncio
+async def test_npm_tool_started_by_its_program_path_without_an_install_hands_nothing_to_the_author(tmp_path):
+    from dataclasses import replace as replace_field
+
+    from npm_project_support import DRAFT as NPM_DRAFT, REPAIRED as NPM_REPAIRED, TOOL
+
+    program = f"node_modules/{TOOL}/bin/tinytest.js"
+    project = replace_field(wordtools(), install=None)
+    checks = {
+        name: command.replace(f"./node_modules/.bin/{TOOL} ", f"node {program} ")
+        for name, command in project.checks.items()
+    }
+    assert all(f"node {program} " in command for command in checks.values())
+    run = await run_hosted(tmp_path, npm_script(project=project, checks=checks, later_drafts=(NPM_REPAIRED,)))
+
+    assert_review_still_incomplete(run)
+    assert len(run.worker.author_prompts) == 1
+    assert run.delivered_words() == NPM_DRAFT
+    assert summary(run)["stop"] == "no_repeated_failure"
+    assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 0, "environment": 3}
+    observed = run.feedback["selected"]["observation"]["checks"]
+    for row in observed.values():
+        witness = row["runs"][0]["dependency_prerequisite"]
+        assert (witness["kind"], witness["value"], witness["handoff"]) == ("project_tool", program, "not_captured")
+
+
+@needs_node
+@pytest.mark.asyncio
 async def test_feedback_names_the_requirement_and_draft_wherever_the_contract_places_them(tmp_path):
     from npm_project_support import REPAIRED as NPM_REPAIRED
 

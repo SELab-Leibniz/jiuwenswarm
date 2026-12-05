@@ -279,10 +279,19 @@ package script it runs, an executable the project's dependencies provide (a
 in the npm lock file) that no `node_modules/.bin` of the checkout provided when
 the check started nor when it ended (a dangling link provides nothing), its
 result carries `dependency_prerequisite` (`project_tool`), whether the shell
-exited with 127 or a wrapper turned that into 1. Such a failure belongs to the
+exited with 127 or a wrapper turned that into 1. The same holds when the command
+names a file by its path inside the install location of a package the project
+declares (a location in the npm lock file, a dependency of the root
+`package.json`, or a package of the captured manifest), for example
+`node node_modules/<package>/bin/cli.js`, and that file was missing when the
+check started and when it ended, where the candidate's ignore rules keep it out
+of the candidate's commits. Such a failure belongs to the
 environment and is not handed to the author as a candidate defect. A check that
 put the tool in place itself, and an executable the project's own root package
-has to provide, are not covered and stay candidate defects.
+has to provide, are not covered and stay candidate defects. So are a file of an
+undeclared package, a dependency location the project tracks, a path that
+resolves through an installed link into the project's own files, and a path
+written from another directory or through a variable such as `$PWD`.
 
 Package-manager and environment configuration (for example `.npmrc` and `.env`
 files) is excluded by name and is never read, hashed or copied. No network
