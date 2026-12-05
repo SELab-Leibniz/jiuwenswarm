@@ -192,13 +192,20 @@ def interrupted_round(progress: dict[str, Any]) -> bool:
 _RUNNER_TAIL_CHARS = 12000
 # Text that two runs of one command on one candidate print differently while
 # failing the same way: when they ran, how long they took and where objects
-# were allocated. Anything else that differs makes the runs different failures.
+# were allocated. It is masked only on a line that states no expectation,
+# comparison or error: a duration, a time of day or a number in such a line is
+# what the assertion asserted, and two runs that differ there failed
+# differently. Anything else that differs makes the runs different failures.
 _RUN_SPECIFIC = (
     (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?"), "<time>"),
     (re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"), "<time>"),
     (re.compile(r"\b0x[0-9a-fA-F]+\b"), "<address>"),
     (re.compile(r"(?<![\w.])\d+(?:[.,]\d+)?\s?(?:ns|µs|us|ms|s|secs?|seconds?|mins?|minutes?)\b"), "<duration>"),
-    (re.compile(r"(?m)^\s*(?:duration_seconds|elapsed_seconds)\s*[:=]\s*\d+(?:\.\d+)?\s*$"), "<duration>"),
+    (re.compile(r"^\s*(?:duration_seconds|elapsed_seconds)\s*[:=]\s*\d+(?:\.\d+)?\s*$"), "<duration>"),
+)
+_DIAGNOSTIC_LINE = re.compile(
+    r"(?i)assert|expect|actual|error|exception|mismatch|differ|should|must|\bgot\b|\bwant\b"
+    r"|[\w'\")\]]\s*(?:!==?|===?|<=|>=)\s*[\w'\"(\[-]"
 )
 
 
@@ -221,24 +228,33 @@ def _temporary_name(match: re.Match[str]) -> str:
 def _stable(text: object, run_id: str) -> str:
     """One output stream without the text that belongs to the run instead of the failure."""
     value = text if isinstance(text, str) else ""
-    if len(value) >= _RUNNER_TAIL_CHARS:
-        # A cut tail starts in the middle of a line, at a place that moves between runs.
+    if len(value) >= _RUNNER_TAIL_CHARS and "\n" in value:
+        # A cut tail starts in the middle of a line, at a place that moves between
+        # runs; the complete lines after it are compared. A cut single line is
+        # compared as it is: dropping it would leave nothing to tell runs apart.
         value = value.partition("\n")[2]
     if run_id:
         # Every verification has its own checkout, named after its operation.
         value = value.replace(run_id, "<run>")
     value = _temporary_paths().sub(_temporary_name, value)
-    for pattern, label in _RUN_SPECIFIC:
-        value = pattern.sub(label, value)
-    return value
+    lines = []
+    for line in value.split("\n"):
+        if not _DIAGNOSTIC_LINE.search(line):
+            for pattern, label in _RUN_SPECIFIC:
+                line = pattern.sub(label, line)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def symptom(row: dict[str, Any], run_id: str) -> str:
     """Identify what one failed run showed, so that two runs can be told apart or not.
 
-    Raw output is no identity: the same assertion prints another duration and
-    another temporary path on every run. The exit code and both streams are
-    compared after that run-specific text is masked.
+    Raw output is no identity: the same assertion prints another elapsed time
+    and another temporary path on every run. The exit code and both streams
+    are compared after that run-specific text is masked. What a line of
+    expectation, comparison or error says is never masked, so two runs that
+    asserted different values are two symptoms; when noise and assertion
+    cannot be told apart, the runs are reported as failing differently.
     """
     return _digest(
         [row.get("exit_code"), _stable(row.get("stdout_tail"), run_id), _stable(row.get("stderr_tail"), run_id)]
@@ -249,8 +265,16 @@ def _run_result(row: dict[str, Any] | None, witnessed: bool) -> str:
     if row is None:
         return "not_run"
     code = row.get("exit_code")
-    if witnessed or code is None or isinstance(code, bool) or not isinstance(code, int):
-        # A recorded prerequisite failure, or an error before the shell started.
+    if (
+        witnessed
+        or isinstance(row.get("dependency_prerequisite"), dict)
+        or code is None
+        or isinstance(code, bool)
+        or not isinstance(code, int)
+    ):
+        # A recorded prerequisite failure (a runtime tool, a shell option, a
+        # temporary directory, a project tool missing from the checkout), or an
+        # error before the shell started.
         return "environment"
     if row.get("status") == "passed" and code == 0:
         return "passed"
@@ -546,6 +570,12 @@ class _Stage:
                         entry["duration_seconds"] = round(float(row["duration_seconds"]), 3)
                 if name in methods:
                     entry["method_prerequisite"] = methods[name]
+                if row is not None and isinstance(row.get("dependency_prerequisite"), dict):
+                    entry["dependency_prerequisite"] = row["dependency_prerequisite"]
+                if row is not None and isinstance(row.get("dependency_handoff"), dict):
+                    entry["dependency_handoff"] = {
+                        key: row["dependency_handoff"].get(key) for key in ("status", "reason", "roots")
+                    }
                 per_check[name].append(entry)
             if verification.status not in ("passed", "failed"):
                 # A run that was cut short says nothing a second run could confirm.

@@ -1217,6 +1217,38 @@ class NativeStageRunner:
             )
         return tuple(rows)
 
+    @staticmethod
+    def _local_execution_failure(exc: BaseException, child: Any) -> bool:
+        """Whether ``exc`` is one native call of this criterion's own runner that failed to execute.
+
+        Only a genuine native execution failure whose evidence directory lies
+        in the criterion's own native root qualifies. A timeout, an exhausted
+        budget, a configuration or protocol failure, a stop, an integrity or
+        storage failure and anything wrapped together with another failure
+        concern the whole review and still end it.
+        """
+        from jiuwenswarm.long_horizon.worker import (
+            WorkerBudgetExhaustedError,
+            WorkerExecutionError,
+            WorkerTimeoutError,
+        )
+
+        leaves = list(_leaf_exceptions(exc))
+        if len(leaves) != 1:
+            return False
+        (leaf,) = leaves
+        if not isinstance(leaf, WorkerExecutionError) or isinstance(
+            leaf, (WorkerTimeoutError, WorkerBudgetExhaustedError)
+        ):
+            return False
+        evidence, root = getattr(leaf, "output_dir", None), getattr(child, "output_dir", None)
+        if evidence is None or root is None:
+            return False
+        try:
+            return Path(evidence).absolute().is_relative_to(Path(root).absolute())
+        except (TypeError, ValueError):
+            return False
+
     def _public_failure_priority(self, exc: BaseException) -> int | None:
         """Select a stable original failure; never expose a TaskGroup wrapper."""
         if isinstance(exc, asyncio.CancelledError):
@@ -1520,6 +1552,9 @@ class NativeStageRunner:
         # have joined.
         unavailable: dict[int, BaseException] = {}
         parked: set[str] = set()
+        # The one criterion whose own native call failed to run, if any. A
+        # second such failure in the same review is not local to a criterion.
+        local_failures: list[int] = []
         # A restored decision describes this invocation's criteria only.
         self._public_stored_decisions.clear()
         # Once a second authenticated deferral exists the group can never be
@@ -1660,6 +1695,19 @@ class NativeStageRunner:
                                 self._save_unavailable(inputs, criterion, index, proof)
                             park(index, criterion, exc)
                             return
+                    if self._local_execution_failure(exc, child):
+                        if not local_failures:
+                            # This criterion's own native call did not run to an answer.
+                            # That proves nothing about any other criterion, whose lanes
+                            # keep their work. Nothing durable is written: a later
+                            # invocation asks this criterion again. The failure stays
+                            # the review's outcome once the lanes have joined.
+                            local_failures.append(index)
+                            park(index, criterion, exc)
+                            return
+                        # A second one is not local: both original failures stand for
+                        # the terminal selection, and this one ends the group.
+                        failures.setdefault(local_failures[0], unavailable[local_failures[0]])
                 raise
             if invoked:
                 genuine_epoch += 1

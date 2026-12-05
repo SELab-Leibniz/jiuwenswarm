@@ -271,6 +271,10 @@ class EvidenceWorkRuntime(WorkRuntime):
         # The operation whose save a wait last held open. Only its refusal
         # has to ask whose marker it is about to reset.
         self._waited_save: str | None = None
+        # The controller-private dependency input captured for this Work. Every
+        # verification checkout of a candidate that still has the captured
+        # manifests and lock files receives its own copy before its checks run.
+        self.verification_dependency_input: Path | None = None
 
     def accept_candidate(self, work_id, *, expected_revision, reviewer, timeout_seconds=3600.0, deadline=None):
         if self.acceptance_timings is not None:
@@ -284,7 +288,10 @@ class EvidenceWorkRuntime(WorkRuntime):
     def _config(self, store, state, op, *, full, timeout, deadline=None):
         config = super()._config(store, state, op, full=full, timeout=timeout, deadline=deadline)
         runner = Path(control_plane.__file__).with_name("check_runner.py")
-        return replace(config, verify_command=observed_command(config, runner))
+        return replace(
+            config,
+            verify_command=observed_command(config, runner, self.verification_dependency_input),
+        )
 
     def review_candidate(self, work_id, **kwargs):
         from ..method_routing import method_diagnosis

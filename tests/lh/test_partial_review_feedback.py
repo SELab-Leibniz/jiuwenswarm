@@ -27,6 +27,7 @@ from jiuwenswarm.lh.planning_checkpoint import PlanningCheckpointError
 from jiuwenswarm.lh.plugins.native import NativeClarification
 from partial_review_support import (
     BENCHMARK_JOB,
+    probe,
     COMMENTED,
     COMPLETE,
     DRAFT,
@@ -38,6 +39,7 @@ from partial_review_support import (
     jump_clock,
     run_hosted,
     two_assertions_check,
+    wordtools,
 )
 from test_public_criterion_lanes import ArtifactRunner, criterion_set, lane_cache
 from test_unchanged_draft_retry import plugin as generic_plugin
@@ -716,3 +718,273 @@ def test_measurement_is_the_invocations_public_verification_only_after_a_complet
     assert not feedback.measures_only({"phase": "brief_bound", "partial_review_feedback": marker})
     assert not feedback.measures_only({"phase": "p0_saved"})
     assert not feedback.measures_only({"phase": "p0_saved", "partial_review_feedback": {"schema": "other"}})
+
+
+# -- an npm project whose checks run its own installed test tool ----------------
+
+needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="the npm project's tool needs node")
+
+
+def npm_script(**changes) -> Script:
+    from npm_project_support import DRAFT as NPM_DRAFT
+
+    values = {"project": wordtools(), "first_draft": NPM_DRAFT, "reviewed": ("export", "unchanged", "suffix")}
+    values.update(changes)
+    return Script(**values)
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_npm_draft_fails_at_its_assertion_and_the_repaired_patch_reaches_the_caller(tmp_path):
+    from npm_project_support import REPAIRED as NPM_REPAIRED
+
+    run = await run_hosted(tmp_path, npm_script(later_drafts=(NPM_REPAIRED,)))
+
+    assert_review_still_incomplete(run)
+    assert run.delivered_words() == NPM_REPAIRED
+    assert summary(run)["first_draft"] == SUFFIX_FAILS
+    assert (summary(run)["stop"], summary(run)["rounds_selected"]) == ("all_reviewed_checks_passed", 1)
+    # The project's own tool ran in each verification checkout and reached the assertion.
+    first = run.feedback["first_draft"]
+    observed = run.feedback["rounds"][0]["observation"]["checks"]
+    assert all(
+        entry["dependency_handoff"]["status"] == "materialized" for row in observed.values() for entry in row["runs"]
+    )
+    (shown,) = public_failures(run.worker.author_prompts[1])
+    assert shown["name"] == SUFFIX_CHECK and shown["exit_code"] == 1
+    assert "Expected values to be strictly equal" in shown["stderr_tail"] and "'one...'" in shown["stderr_tail"]
+    assert "not ok - a caller suffix replaces the default" in shown["stdout_tail"]
+    assert first["candidate_tree"] != run.report["candidate"]["tree"]
+    # Neither the copied tools nor a probe file is part of what the caller collects.
+    assert run.collectable() == ["src/words.js"]
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_npm_first_draft_that_passes_is_delivered_as_it_is(tmp_path):
+    from npm_project_support import REPAIRED as NPM_REPAIRED
+
+    run = await run_hosted(tmp_path, npm_script(first_draft=NPM_REPAIRED, later_drafts=(NPM_REPAIRED,)))
+
+    assert_review_still_incomplete(run)
+    assert len(run.worker.author_prompts) == 1
+    assert run.delivered_words() == NPM_REPAIRED
+    assert (summary(run)["stop"], summary(run)["first_draft"]) == ("all_reviewed_checks_passed", ALL_PASSED)
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_npm_regression_of_a_passing_behavior_is_not_delivered(tmp_path):
+    from npm_project_support import DRAFT as NPM_DRAFT, REGRESSED as NPM_REGRESSED
+
+    run = await run_hosted(tmp_path, npm_script(later_drafts=(NPM_REGRESSED,)))
+
+    assert_review_still_incomplete(run)
+    assert run.delivered_words() == NPM_DRAFT
+    turn = run.feedback["rounds"][0]
+    assert (summary(run)["stop"], turn["fixed"], turn["lost"]) == ("regressed", [SUFFIX_CHECK], [check_of(2)])
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_npm_project_without_its_installed_tool_hands_nothing_to_the_author(tmp_path):
+    from dataclasses import replace as replace_field
+
+    from npm_project_support import DRAFT as NPM_DRAFT, REPAIRED as NPM_REPAIRED
+
+    project = replace_field(wordtools(), install=None)
+    run = await run_hosted(tmp_path, npm_script(project=project, later_drafts=(NPM_REPAIRED,)))
+
+    assert_review_still_incomplete(run)
+    assert len(run.worker.author_prompts) == 1
+    assert run.delivered_words() == NPM_DRAFT
+    assert summary(run)["stop"] == "no_repeated_failure"
+    assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 0, "environment": 3}
+    checks = run.feedback["selected"]["observation"]["checks"]
+    witness = checks[SUFFIX_CHECK]["runs"][0]["dependency_prerequisite"]
+    assert (witness["kind"], witness["value"], witness["handoff"]) == ("project_tool", "tinytest", "not_captured")
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_feedback_names_the_requirement_and_draft_wherever_the_contract_places_them(tmp_path):
+    from npm_project_support import REPAIRED as NPM_REPAIRED
+
+    # The delivery requirement comes first and the suffix requirement is split in two.
+    script = npm_script(
+        reviewed=("caller-suffix", "default-suffix", "unchanged", "export"),
+        unobservable_at=0,
+        later_drafts=(NPM_REPAIRED,),
+    )
+    run = await run_hosted(tmp_path, script)
+
+    assert_review_still_incomplete(run, reviewed=4)
+    assert run.finished["public_review"]["criterion_index"] == 1
+    assert run.feedback["review"]["unverified_criteria"] == ["branch"]
+    published = {check["criterion_id"]: (check["name"], check["criterion_index"]) for check in run.feedback["checks"]}
+    assert published == {
+        "caller-suffix": (check_of(2), 2),
+        "default-suffix": (check_of(3), 3),
+        "unchanged": (check_of(4), 4),
+        "export": (check_of(5), 5),
+    }
+    turn = run.feedback["rounds"][0]
+    # What went back to the author is the caller-suffix check, as it failed on the frozen first draft.
+    assert turn["feedback_checks"] == {check_of(2): "reproduced"}
+    assert turn["from_tree"] == run.feedback["first_draft"]["candidate_tree"]
+    (shown,) = public_failures(run.worker.author_prompts[1])
+    assert shown["name"] == check_of(2) and "'one [more]'" in shown["stderr_tail"]
+    assert (turn["fixed"], turn["lost"]) == ([check_of(2)], [])
+    assert run.delivered_words() == NPM_REPAIRED
+
+
+# -- progress that takes two steps ------------------------------------------------
+
+SUFFIX_ONLY = probe(
+    "from textkit import truncate_words\n"
+    "assert truncate_words('one two three', 1, suffix=' [more]') == 'one [more]', 'custom suffix ignored'\n"
+)
+EMPTY_ONLY = probe(
+    "from textkit import truncate_words\n"
+    "assert truncate_words('   ', 0) == '', 'whitespace-only text must give an empty string'\n"
+)
+BOTH_IN_ONE = probe(
+    "from textkit import truncate_words\n"
+    "assert truncate_words('one two three', 1, suffix=' [more]') == 'one [more]', 'custom suffix ignored'\n"
+    "assert truncate_words('   ', 0) == '', 'whitespace-only text must give an empty string'\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_two_checks_of_one_criterion_record_each_repair_as_progress(tmp_path):
+    script = Script(
+        reviewed=("export", "unchanged", "boundaries"),
+        checks={"boundaries": SUFFIX_ONLY},
+        extra_checks={"boundaries": (EMPTY_ONLY,)},
+        later_drafts=(SUFFIX_REPAIRED, COMPLETE),
+    )
+    run = await run_hosted(tmp_path, script)
+
+    assert run.finished["public_review"]["completed_count"] == 3
+    assert (summary(run)["rounds"], summary(run)["rounds_selected"]) == (2, 2)
+    first, second = run.feedback["rounds"]
+    assert (first["fixed"], second["fixed"]) == (["suite-ac3-check1"], ["suite-ac3-check2"])
+    assert run.feedback["consecutive_stalls"] == 0
+    assert run.delivered_words() == COMPLETE
+
+
+@pytest.mark.asyncio
+async def test_one_command_covering_two_behaviors_proves_no_partial_progress(tmp_path):
+    # The later draft repairs the first assertion; the command now fails on the second one.
+    script = Script(
+        reviewed=("export", "unchanged", "boundaries"),
+        checks={"boundaries": BOTH_IN_ONE},
+        later_drafts=(SUFFIX_REPAIRED, COMPLETE),
+    )
+    run = await run_hosted(tmp_path, script)
+
+    turn = run.feedback["rounds"][0]
+    after = turn["observation"]["checks"]["suite-ac3-check1"]
+    before = run.feedback["selected"]["observation"]["checks"]["suite-ac3-check1"]
+    assert before["class"] == after["class"] == "reproduced"
+    # Another message from the same command is no evidence that anything was repaired.
+    assert before["runs"][0]["symptom_sha256"] != after["runs"][0]["symptom_sha256"]
+    assert (summary(run)["stop"], summary(run)["rounds"], summary(run)["rounds_selected"]) == ("not_repaired", 1, 0)
+    assert run.delivered_words() == DRAFT
+
+
+# -- one generator that fails, and a failure that is not local ----------------------
+
+
+@pytest.mark.asyncio
+async def test_a_generator_that_fails_to_run_leaves_the_other_criteria_their_reviews(tmp_path):
+    script = Script(
+        reviewed=("export", "unchanged", "suffix", "empty"),
+        failing_generators=("unchanged",),
+        later_drafts=(SUFFIX_REPAIRED, COMPLETE),
+    )
+    run = await run_hosted(tmp_path, script)
+
+    review = run.finished["public_review"]
+    assert (review["cause"], review["criterion_index"], review["completed_count"]) == ("worker_execution", 2, 3)
+    assert run.feedback["review"]["unverified_criteria"] == ["unchanged", "branch"]
+    # The failures the other reviewed checks reproduced were repaired in two steps.
+    assert (summary(run)["rounds"], summary(run)["rounds_selected"]) == (2, 2)
+    assert run.delivered_words() == COMPLETE
+    assert run.report["internal_accepted"] is False and run.state.acceptance is None
+
+
+@pytest.mark.asyncio
+async def test_a_second_generator_failure_ends_the_review_like_any_shared_failure(tmp_path):
+    script = Script(
+        reviewed=("export", "unchanged", "suffix", "empty"),
+        failing_generators=("unchanged", "empty"),
+        later_drafts=(SUFFIX_REPAIRED,),
+    )
+    run = await run_hosted(tmp_path, script)
+
+    review = run.finished["public_review"]
+    assert review["cause"] == "worker_execution" and review["completed_count"] < 3
+    # Both original failures stand: the outcome does not depend on which one failed first.
+    assert review["criterion_index"] == 2
+    assert run.feedback is None or run.feedback["review"]["reviewed_count"] == review["completed_count"]
+    assert run.delivered_words() == DRAFT
+
+
+def test_only_a_criterions_own_native_call_that_failed_to_run_is_local(tmp_path):
+    from jiuwenswarm.long_horizon.worker import (
+        WorkerBudgetExhaustedError,
+        WorkerConfigurationError,
+        WorkerExecutionError,
+        WorkerTimeoutError,
+    )
+    from jiuwenswarm.lh.plugins.native_checkpoint import NativeStageRunner
+
+    lane = SimpleNamespace(output_dir=tmp_path / "public-lane-2")
+    own_call = tmp_path / "public-lane-2" / "native-call-1"
+
+    def failed(kind, evidence):
+        return kind("native process exited before it answered", code="NATIVE_FAILED", output_dir=evidence)
+
+    def local(exc) -> bool:
+        return NativeStageRunner._local_execution_failure(exc, lane)
+
+    assert local(failed(WorkerExecutionError, own_call))
+    # The whole review's time or budget, a shared workspace and the worker setup are not one criterion's.
+    assert not local(failed(WorkerTimeoutError, own_call))
+    assert not local(failed(WorkerBudgetExhaustedError, own_call))
+    assert not local(failed(WorkerExecutionError, tmp_path / "workspace"))
+    assert not local(failed(WorkerExecutionError, None))
+    assert not local(failed(WorkerConfigurationError, own_call))
+    assert not local(PlanningCheckpointError("reviewed native origin no longer matches"))
+    both = ExceptionGroup("lanes", [failed(WorkerExecutionError, own_call), failed(WorkerExecutionError, own_call)])
+    assert not local(both)
+    assert local(ExceptionGroup("one lane", [failed(WorkerExecutionError, own_call)]))
+
+
+# -- what two runs may claim to be the same failure ---------------------------------
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "same"),
+    [
+        # A value inside an expectation is what was asserted, also when it looks like a duration or a time.
+        ("AssertionError: actual duration 12ms, expected 10ms", "AssertionError: actual duration 2ms, expected 10ms",
+         False),
+        ("AssertionError: expected color 0x008800, actual 0x000011",
+         "AssertionError: expected color 0x008800, actual 0xff2200", False),
+        ("AssertionError: actual time 11:45:00", "AssertionError: actual time 22:01:30", False),
+        # The runner's elapsed time on its summary line is not.
+        ("AssertionError: lost update\n=== 1 failed in 0.12s ===",
+         "AssertionError: lost update\n=== 1 failed in 1.03s ===", True),
+        ("--- FAIL: TestUpdate (0.00s)\nFAIL\tpkg\t0.012s", "--- FAIL: TestUpdate (0.04s)\nFAIL\tpkg\t0.051s", True),
+        # A single line cut at the runner's limit is compared as it is.
+        ("x" * 11962 + " AssertionError: missing left operand", "x" * 11962 + " AssertionError: missing right field",
+         False),
+    ],
+)
+def test_symptom_keeps_what_an_assertion_asserted(first, second, same):
+    def shown(text: str) -> str:
+        return feedback.symptom({"exit_code": 1, "stdout_tail": "", "stderr_tail": text[-12000:]}, "work-verify-1")
+
+    assert (shown(first) == shown(second)) is same

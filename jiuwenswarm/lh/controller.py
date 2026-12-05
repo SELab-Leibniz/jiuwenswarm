@@ -83,7 +83,7 @@ from .checkpoint_guard import (
     controller_memory_diagnostic,
     sha256_file,
 )
-from .dependency_environment import DependencyIntegrityError, dependency_scope_for
+from .dependency_environment import DependencyIntegrityError, dependency_scope_for, verification_dependency_input
 from .control_policy import PhasePolicy, TurnWindowSpent, official_residual
 from .early_acceptance_audit import (
     SCHEMA as EARLY_AUDIT_SCHEMA,
@@ -758,6 +758,7 @@ class LongHorizonBenchmark:
         )
         runtime.on_verification = args.on_external_verification
         runtime.save_admission_allowance = self._save_admission_allowance
+        runtime.verification_dependency_input = verification_dependency_input(args)
         diagnosis_limit, acceptance_limit = args.review_limits()
         self._review_admissions = ReviewAdmissions(
             runtime.workspace / ".pact" / "bench" / "trials" / args.trial_id / "review-admissions.json",

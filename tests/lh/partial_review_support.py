@@ -9,9 +9,11 @@ its public-review lanes and checkpoint store, publication into the caller
 workspace and ``lh.finished`` are the code under test. Only the model is
 scripted, at the ``worker.run(**kwargs)`` seam.
 
-The task asks for ``truncate_words`` in a four-file package. Its last criterion
-is about the branch the work was done on, which a check in a detached checkout
-cannot observe, so the public review of this task always closes incomplete.
+The task asks for ``truncate_words`` in a four-file package (``TEXTKIT``), or
+for ``truncateWords`` in an npm project whose checks run the project's own
+installed test tool (``WORDTOOLS``). Its last criterion is about the branch
+the work was done on, which a check in a detached checkout cannot observe, so
+the public review of this task always closes incomplete.
 """
 
 from __future__ import annotations
@@ -54,7 +56,6 @@ BASE_FILES = {
         '    assert slugify("Hello, World") == "hello-world"\n'
     ),
 }
-PUBLIC_FILES = sorted(BASE_FILES)
 INIT_WITH_WORDS = (
     'from .slug import slugify\nfrom .words import truncate_words\n\n__all__ = ["slugify", "truncate_words"]\n'
 )
@@ -97,6 +98,8 @@ CRITERIA = {
     "empty": "`limit == 0` returns the suffix alone for text that has words and an empty string for empty or "
     "whitespace-only text.",
     "branch": "The work is done in a new branch created from main and everything is committed.",
+    "boundaries": "A caller-supplied suffix replaces the default, and whitespace-only text with `limit == 0` "
+    "gives an empty string.",
 }
 UNOBSERVABLE = "branch"
 
@@ -181,15 +184,119 @@ def git(cwd: Path, *args: str) -> str:
     return done.stdout
 
 
-def build_repository(root: Path) -> Path:
+@dataclass(frozen=True)
+class Project:
+    """The caller's project and what the scripted model knows about it."""
+
+    task: str
+    files: dict[str, str]
+    # The file every draft replaces, and the files written together with every draft.
+    draft_path: str
+    companions: dict[str, str]
+    criteria: dict[str, str]
+    checks: dict[str, str]
+    # The file the localization side call names, and the two anchors the requirement proposal cites.
+    located: str
+    anchors: tuple[str, str]
+    # Installs the caller's ignored dependencies after the baseline commit.
+    install: Callable[[Path], None] | None = None
+
+    @property
+    def public_files(self) -> list[str]:
+        return sorted(self.files)
+
+
+TEXTKIT = Project(
+    task=TASK,
+    files=BASE_FILES,
+    draft_path="textkit/words.py",
+    companions={"textkit/__init__.py": INIT_WITH_WORDS},
+    criteria=CRITERIA,
+    checks=CHECKS,
+    located="textkit/slug.py",
+    anchors=("textkit/slug.py:1-6", "tests/test_slug.py:1-5"),
+)
+
+
+def _wordtools() -> Project:
+    from npm_project_support import (
+        DEFAULT_PROBE,
+        LOCK,
+        PACKAGE,
+        SUFFIX_PROBE,
+        UNCHANGED_PROBE,
+        install_tool,
+        json_text,
+        probe as npm_probe,
+    )
+
+    task = (
+        "wordtools has no way to shorten text to a word budget. Add `truncateWords(text, limit, suffix = '...')` "
+        "in a new module `src/words.js` and export it from that module.\n\n"
+        "When the text has at most `limit` words it is returned unchanged. Otherwise the first `limit` words are "
+        "kept, joined by single spaces, and `suffix` is appended; a caller-supplied suffix replaces the default. "
+        "Use the project's own test tool to check the behavior.\n\n"
+        "IMPORTANT: Please work on this in a new branch from main and commit everything when you are done.\n"
+    )
+    files = {
+        "README.md": "# wordtools\n\nSmall text helpers. `slugify` turns a title into a URL slug.\n",
+        "src/index.js": (
+            "'use strict';\n\n"
+            "function slugify(text) {\n"
+            "  return (text.toLowerCase().match(/[a-z0-9]+/g) || []).join('-');\n"
+            "}\n\n"
+            "module.exports = { slugify };\n"
+        ),
+        "package.json": json_text(PACKAGE),
+        "package-lock.json": json_text(LOCK),
+        ".gitignore": "node_modules/\n",
+    }
+    criteria = {
+        "export": "`truncateWords` is defined and exported by `src/words.js`.",
+        "unchanged": "Text with at most `limit` words is returned unchanged.",
+        "suffix": "Longer text keeps the first `limit` words joined by single spaces and appends `suffix`; "
+        "a caller-supplied suffix replaces the default.",
+        "branch": "The work is done in a new branch created from main and everything is committed.",
+        # The suffix requirement split in two.
+        "caller-suffix": "A caller-supplied suffix replaces the default.",
+        "default-suffix": "Longer text keeps the first `limit` words joined by single spaces and appends `...` "
+        "when the caller supplies no suffix.",
+    }
+    checks = {
+        "export": npm_probe(
+            "export",
+            "exports['truncateWords is exported'] = () =>\n"
+            "  assert.strictEqual(typeof truncateWords, 'function');\n",
+        ),
+        "unchanged": UNCHANGED_PROBE,
+        "suffix": SUFFIX_PROBE,
+        "caller-suffix": SUFFIX_PROBE,
+        "default-suffix": DEFAULT_PROBE,
+    }
+    return Project(
+        task=task,
+        files=files,
+        draft_path="src/words.js",
+        companions={},
+        criteria=criteria,
+        checks=checks,
+        located="src/index.js",
+        anchors=("src/index.js:1-7", "README.md:1-3"),
+        install=install_tool,
+    )
+
+
+def build_repository(root: Path, project: Project = TEXTKIT) -> Path:
     root.mkdir(parents=True)
     git(root, "init", "-q", "-b", "main")
-    for name, text in BASE_FILES.items():
+    for name, text in project.files.items():
         target = root / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
     git(root, "add", "-A")
     git(root, "commit", "-q", "-m", "Baseline")
+    if project.install is not None:
+        project.install(root)
     return root
 
 
@@ -197,7 +304,9 @@ def build_repository(root: Path) -> Path:
 class Script:
     """What the scripted model does. Every field is a choice of the test, never of the product."""
 
-    # textkit/words.py as the first implementation turn writes it.
+    # The project the task is about.
+    project: Project = TEXTKIT
+    # The draft file as the first implementation turn writes it.
     first_draft: str = DRAFT
     # What each later author turn writes, in order (None, or a turn past the end: no change).
     later_drafts: tuple[str | None, ...] = ()
@@ -205,20 +314,28 @@ class Script:
     reviewed: tuple[str, ...] = ("export", "unchanged", "suffix")
     # Replacement check commands per criterion.
     checks: dict[str, str] = field(default_factory=dict)
+    # Further independent checks a criterion's verification returns after its first one.
+    extra_checks: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # Criteria whose check generation fails to execute: the native call raises a worker execution error.
+    failing_generators: tuple[str, ...] = ()
     # Called inside a later author turn, after it wrote its files: (turn number) -> None.
     on_later_turn: Callable[[int], None] | None = None
     # Called right before the reply that closes the review incomplete.
     on_review_closing: Callable[[], None] | None = None
+    # Position of the unobservable delivery criterion in the contract; None puts it last.
+    unobservable_at: int | None = None
 
     @property
     def criteria(self) -> list[str]:
-        return [*self.reviewed, UNOBSERVABLE]
+        names = list(self.reviewed)
+        names.insert(len(names) if self.unobservable_at is None else self.unobservable_at, UNOBSERVABLE)
+        return names
 
     def contract(self) -> dict[str, Any]:
         return {
             "schema": "pact-runtime/goal-contract/v1",
-            "goal": TASK.strip(),
-            "acceptance_criteria": [{"id": name, "text": CRITERIA[name]} for name in self.criteria],
+            "goal": self.project.task.strip(),
+            "acceptance_criteria": [{"id": name, "text": self.project.criteria[name]} for name in self.criteria],
             "non_goals": [],
         }
 
@@ -278,6 +395,7 @@ class ScriptedNative:
         self.calls: list[str] = []
         self._lanes: dict[Path, str] = {}
         self._session: Path | None = None
+        self._generator_failed: asyncio.Event | None = None
 
     def _reply(self, kwargs: dict, final: str, *, read: list[str] | None = None):
         """One native reply; ``read`` names the public files its tool records searched and read."""
@@ -327,8 +445,9 @@ class ScriptedNative:
         later = self.script.later_drafts
         words = self.script.first_draft if turn == 1 else later[turn - 2] if turn - 2 < len(later) else None
         if words is not None:
-            (workspace / "textkit" / "__init__.py").write_text(INIT_WITH_WORDS)
-            (workspace / "textkit" / "words.py").write_text(words)
+            for name, text in {**self.script.project.companions, self.script.project.draft_path: words}.items():
+                (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+                (workspace / name).write_text(text)
         if turn > 1 and self.script.on_later_turn is not None:
             self.script.on_later_turn(turn)
         return self._reply(kwargs, "Implemented truncate_words.\nPACT_REVIEW_READY\n")
@@ -338,19 +457,20 @@ class ScriptedNative:
             history = json.JSONDecoder().raw_decode(
                 prompt.split("Previous graph queries and results (untrusted):\n", 1)[1]
             )[0]
+            located = self.script.project.located
             if not history:
-                return self._reply(
-                    kwargs, json.dumps({"queries": [{"name": "find_file", "arguments": {"file_name": "slug.py"}}]})
-                )
-            location = {"file_path": "textkit/slug.py", "symbol": "", "role": "primary", "reason": "Existing helper"}
+                query = {"name": "find_file", "arguments": {"file_name": located.rsplit("/", 1)[-1]}}
+                return self._reply(kwargs, json.dumps({"queries": [query]}))
+            location = {"file_path": located, "symbol": "", "role": "primary", "reason": "Existing helper"}
             return self._reply(kwargs, json.dumps({"locations": [location]}))
         if "exactly one JSON object containing verdict" in prompt:
             return self._reply(kwargs, json.dumps({"verdict": "continue", "reason": "Not confirmed complete."}))
         return self._reply(kwargs, "Inspected the candidate; no further advice.")
 
     def _proposal(self, kwargs):
-        primary = {"kind": "current_repo", "anchor": "textkit/slug.py:1-6"}
-        adjacent = {"kind": "current_repo", "anchor": "tests/test_slug.py:1-5"}
+        first, second = self.script.project.anchors
+        primary = {"kind": "current_repo", "anchor": first}
+        adjacent = {"kind": "current_repo", "anchor": second}
         payload = {
             "verdict": "requirement_complete",
             "rationale": "The task names the module, the signature and every boundary.",
@@ -362,7 +482,7 @@ class ScriptedNative:
             "guidance_points": [],
         }
         with_tools = kwargs.get("tool_policy", "configured") != "none"
-        return self._reply(kwargs, json.dumps(payload), read=PUBLIC_FILES if with_tools else None)
+        return self._reply(kwargs, json.dumps(payload), read=self.script.project.public_files if with_tools else None)
 
     def _reviewed_rows(self, anchor: Path) -> int:
         if self._session is None:
@@ -386,11 +506,12 @@ class ScriptedNative:
         criterion = self._lanes[output.parent]
         stage, script = kwargs["stage"], self.script
         if stage.endswith("-investigation"):
-            return self._reply(kwargs, "Inspected the public package.", read=PUBLIC_FILES)
+            return self._reply(kwargs, "Inspected the public package.", read=script.project.public_files)
         if criterion == UNOBSERVABLE:
             # Close the review only after every other criterion left its reviewed checkpoint.
             waited_until = time.monotonic() + 120
-            while self._reviewed_rows(output) < len(script.reviewed):
+            expected = len([name for name in script.reviewed if name not in script.failing_generators])
+            while self._reviewed_rows(output) < expected:
                 assert time.monotonic() < waited_until, "the other criteria were never reviewed"
                 await asyncio.sleep(0.02)
             if script.on_review_closing is not None:
@@ -406,18 +527,36 @@ class ScriptedNative:
                      "checks": []}
                 ),
             )
-        check = {
-            "id": "probe",
-            "command": script.checks.get(criterion, CHECKS[criterion]),
-            "target_ac_ids": [criterion],
-            "rationale": "Imports the candidate package from the checkout and asserts the requested behavior.",
-        }
+        if script.failing_generators and self._generator_failed is None:
+            self._generator_failed = asyncio.Event()
+        if criterion in script.failing_generators and "-review-" not in stage:
+            from jiuwenswarm.long_horizon.worker import WorkerExecutionError
+
+            self._generator_failed.set()
+            raise WorkerExecutionError(
+                "scripted native process exited before it answered", code="NATIVE_FAILED", output_dir=output
+            )
+        if script.failing_generators and "-review-" in stage:
+            # Every other criterion is still in review when the generator fails.
+            await asyncio.wait_for(self._generator_failed.wait(), 60)
+            await asyncio.sleep(0.2)
+        first = script.checks.get(criterion, script.project.checks.get(criterion))
+        commands = [first, *script.extra_checks.get(criterion, ())]
+        checks = [
+            {
+                "id": f"probe{number}",
+                "command": command,
+                "target_ac_ids": [criterion],
+                "rationale": "Imports the candidate package from the checkout and asserts the requested behavior.",
+            }
+            for number, command in enumerate(commands, 1)
+        ]
         reason = "Reviewed against the public requirement." if "-review-" in stage else "Self-contained probe."
         return self._reply(
             kwargs,
             json.dumps(
                 {"schema": "jiuwenswarm/pact-public-verification/v1", "status": "ready", "reason": reason,
-                 "checks": [check]}
+                 "checks": checks}
             ),
         )
 
@@ -440,6 +579,7 @@ class HostedRun:
     controllers: list[Any]
     # Native calls made during each invocation, by stage.
     dispatches: list[list[str]]
+    project: Project = TEXTKIT
 
     @property
     def report(self) -> dict[str, Any]:
@@ -452,8 +592,8 @@ class HostedRun:
         return self.report["long_horizon"].get("partial_review_feedback")
 
     def delivered_words(self) -> str | None:
-        """textkit/words.py as a caller collecting its workspace finds it."""
-        path = self.repository / "textkit" / "words.py"
+        """The draft file as a caller collecting its workspace finds it."""
+        path = self.repository / self.project.draft_path
         return path.read_text() if path.exists() else None
 
     def collectable(self) -> list[str]:
@@ -483,7 +623,7 @@ async def run_hosted(
     from jiuwenswarm.lh.run_json import run_lh_document
     from jiuwenswarm.pact_core.runtime import WorkRuntime
 
-    repository = build_repository(root / "caller")
+    repository = build_repository(root / "caller", script.project)
     support = root / "support"
     support.mkdir()
     worker = ScriptedNative(support, script)
@@ -495,7 +635,7 @@ async def run_hosted(
             {
                 "schema_version": "0.1",
                 "type": "run",
-                "input": TASK,
+                "input": script.project.task,
                 "mode": "agent.code.normal",
                 "max_turns": 500,
                 "workspace": {
@@ -557,8 +697,21 @@ async def run_hosted(
         row["payload"] for row in records if row.get("type") == "event" and row.get("event_type") == "lh.finished"
     )
     return HostedRun(
-        result.exit_code, finished, reports, captured.get("state"), worker, repository, controllers, dispatches
+        result.exit_code,
+        finished,
+        reports,
+        captured.get("state"),
+        worker,
+        repository,
+        controllers,
+        dispatches,
+        script.project,
     )
+
+
+def wordtools() -> Project:
+    """The npm project; built on demand so that a run without node never imports its support."""
+    return _wordtools()
 
 
 def jump_clock(controller: Any, seconds: float) -> None:
