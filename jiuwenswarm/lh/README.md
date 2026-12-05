@@ -224,12 +224,17 @@ mtime）。每条派生检查结束时及下一条派生检查开始前逐项比
 派生检查失败时，若其命令直接或经其运行的 package 脚本点名了项目依赖提供的可执行文件（捕获清单中的
 `node_modules/.bin` 项或 npm 锁文件中依赖包的 `bin`），而检查开始时和结束时该检出的各个 `node_modules/.bin`
 都没有提供它（悬空链接不算提供），结果会带 `dependency_prerequisite`（`project_tool`）。退出码是 127
-还是被包装成 1 都一样。带 `project_tool` 或 `dependency_integrity` 的失败按运行环境处理：不完整复审之后的反馈阶段、
+还是被包装成 1 都一样。命令按路径点名项目所声明依赖包安装位置内的文件时（npm 锁文件中的安装位置、根
+`package.json` 的依赖或捕获清单中的包），例如 `node node_modules/<包>/bin/cli.js`，若检查开始和结束时该文件
+都不存在，且候选的忽略规则把该位置排除在候选提交之外，也同样记录。
+带 `project_tool` 或 `dependency_integrity` 的失败按运行环境处理：不完整复审之后的反馈阶段、
 完整复审之后的 P1 路由（`method_routing.method_diagnosis`）和交给后续 Worker 的回归记录（`regression_handoff`）
 都用同一判断（`method_routing.recorded_environment`：只认结果为失败、退出码为整数且标记完整的行；行是否属于当前
 候选与当前登记的定义，由各消费方照旧核对），不作为候选缺陷交回作者。P1 路由把它作为方法前提失败处理：先让复审修正方法并在同一候选上重验，仍只剩这类失败时以
 `public_check_method_unresolved` 停止。检查自己装上了该工具，或缺失的是项目自身（根 package）应提供的可执行文件时，
-都不在此列，仍是候选缺陷；已安装工具运行候选后出现的断言失败、候选漏交本地源码，也仍交回作者。
+都不在此列，仍是候选缺陷；已安装工具运行候选后出现的断言失败、候选漏交本地源码，也仍交回作者；
+未声明的包、项目自己跟踪的依赖目录、经已安装链接解析到项目自身文件的路径，以及从其他目录或经 `$PWD` 等变量
+写出的路径同样如此。
 
 包管理器与环境配置（例如 `.npmrc`、`.env`）按名称排除，绝不读取、哈希或复制。全程不使用网络、不安装包、
 不执行 lifecycle 脚本、不读取私有凭据。`--no-dependency-materialization` 会为 hosted suite 关闭整个特性，

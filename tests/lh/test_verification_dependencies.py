@@ -329,3 +329,190 @@ def test_a_missing_executable_the_project_itself_must_provide_stays_a_candidate_
     assert (row["status"], row["exit_code"]) == ("failed", 127)
     assert "dependency_prerequisite" not in row
     assert rows(state)["suffix"]["status"] == "passed"
+
+
+# -- a tool started by the path of its program file ------------------------------------
+
+SUFFIX_BODY = (
+    "exports['a caller suffix replaces the default'] = () =>\n"
+    "  assert.strictEqual(truncateWords('one two three', 1, ' [more]'), 'one [more]');\n"
+)
+PROGRAM = f"node_modules/{TOOL}/bin/tinytest.js"
+# The draft's own module needs a file the draft never delivered.
+NEEDS_SPLIT = REPAIRED.replace(
+    "'use strict';\n", "'use strict';\n\nconst split = require('./split');\n"
+).replace("text.split(/\\s+/).filter(Boolean)", "split(text)")
+
+
+def redeclare(repo: Path, *, package: str | None = None, lock: bool = True, transitive: bool = False) -> str:
+    """Declare the test tool as ``package`` (program ``lib/run.js``), drop the lock file, or run the
+    program of a package only the lock file names (a dependency of a dependency); commit."""
+    program = PROGRAM
+    if transitive:
+        locked = json.loads((repo / "package-lock.json").read_text())
+        locked["packages"]["node_modules/run-helper"] = {"version": "2.0.0", "dev": True}
+        (repo / "package-lock.json").write_text(json_text(locked))
+        git(repo, "commit", "-q", "-am", "Lock a dependency of the test tool")
+        return "node_modules/run-helper/bin/run.js"
+    if package is None and lock:
+        return program
+    if package is not None:
+        program = f"node_modules/{package}/lib/run.js"
+        manifest = json.loads((repo / "package.json").read_text())
+        manifest["devDependencies"] = {package: "1.0.0"}
+        (repo / "package.json").write_text(json_text(manifest))
+        locked = json.loads((repo / "package-lock.json").read_text())
+        entry = locked["packages"].pop("node_modules/" + TOOL)
+        locked["packages"][""]["devDependencies"] = {package: "1.0.0"}
+        locked["packages"]["node_modules/" + package] = {**entry, "bin": {"wordcheck": "lib/run.js"}}
+        (repo / "package-lock.json").write_text(json_text(locked))
+    if not lock:
+        (repo / "package-lock.json").unlink()
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "Declare the test tool")
+    return program
+
+
+@pytest.mark.parametrize(
+    ("runner_prefix", "package", "lock", "transitive"),
+    [
+        ("", None, True, False),
+        ("./", None, True, False),
+        ("", "@acme/wordcheck", True, False),
+        ("", None, False, False),
+        ("", None, True, True),
+    ],
+    ids=["program-path", "dot-slash", "scoped-package", "declared-without-a-lock", "locked-dependency-of-a-dependency"],
+)
+def test_tool_started_by_its_program_path_without_an_install_fails_as_environment(
+    tmp_path, runner_prefix, package, lock, transitive
+):
+    repo = build_project(tmp_path / "repo", installed=False)
+    program = redeclare(repo, package=package, lock=lock, transitive=transitive)
+    check = probe("suffix", SUFFIX_BODY, runner=f"node {runner_prefix}{program}")
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, author=repair, handed=None)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert row["dependency_prerequisite"] == {
+        "kind": "project_tool", "value": program, "tools": [program], "handoff": "not_captured",
+    }
+
+
+def test_tool_started_by_its_program_path_reaches_the_drafts_assertion(tmp_path):
+    repo = build_project(tmp_path / "repo")
+    handed = Path(capture(repo, tmp_path)["input_dir"])
+    check = probe("suffix", SUFFIX_BODY, runner=f"node {PROGRAM}")
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, handed=handed)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert ASSERTION in row["stderr_tail"] and "'one...'" in row["stderr_tail"]
+    assert "dependency_prerequisite" not in row
+
+
+def test_module_the_candidate_never_delivered_stays_a_candidate_failure(tmp_path):
+    repo = build_project(tmp_path / "repo")
+    handed = Path(capture(repo, tmp_path)["input_dir"])
+    check = probe("suffix", SUFFIX_BODY, runner=f"node {PROGRAM}")
+
+    def author(workdir: Path) -> None:
+        (workdir / "src/words.js").write_text(NEEDS_SPLIT)
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, author=author, handed=handed)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    # Node reports the draft's missing module the way it would report a missing tool.
+    assert "Cannot find module './split'" in row["stderr_tail"]
+    assert "dependency_prerequisite" not in row
+
+
+def test_program_path_of_a_package_the_project_never_declared_is_no_project_tool(tmp_path):
+    repo = build_project(tmp_path / "repo", installed=False)
+    check = probe("suffix", SUFFIX_BODY, runner="node node_modules/other-runner/bin/run.js")
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, author=repair, handed=None)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert "dependency_prerequisite" not in row
+
+
+def test_tool_the_project_keeps_in_version_control_and_the_candidate_deleted_is_the_candidates(tmp_path):
+    repo = build_project(tmp_path / "repo", installed=False)
+    (repo / ".gitignore").write_text("")
+    install_tool(repo)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "Vendor the test tool")
+    check = probe("suffix", SUFFIX_BODY, runner=f"node {PROGRAM}")
+
+    def author(workdir: Path) -> None:
+        repair(workdir)
+        shutil.rmtree(workdir / "node_modules" / TOOL)
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, author=author, handed=None)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert "dependency_prerequisite" not in row
+
+
+def test_check_that_puts_the_program_in_place_itself_is_judged_by_what_it_ran(tmp_path):
+    repo = build_project(tmp_path / "repo", installed=False)
+    tool = tmp_path / "local-cache/tinytest.js"
+    tool.parent.mkdir()
+    tool.write_text(TOOL_SOURCE)
+    setup = f"mkdir -p node_modules/{TOOL}/bin && cp {shlex.quote(str(tool))} {PROGRAM} && "
+
+    _, state = verified(tmp_path, repo, {"suffix": setup + probe("suffix", SUFFIX_BODY, runner=f"node {PROGRAM}")})
+
+    row = rows(state)["suffix"]
+    # The draft's own defect, reached with the program the check put in place.
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert ASSERTION in row["stderr_tail"]
+    assert "dependency_prerequisite" not in row
+
+
+def test_dependency_path_that_resolves_into_the_projects_own_files_is_the_candidates(tmp_path):
+    repo = build_project(tmp_path / "repo", installed=False)
+    manifest = json.loads((repo / "package.json").read_text())
+    manifest["dependencies"] = {"mylib": "file:lib/mylib"}
+    (repo / "package.json").write_text(json_text(manifest))
+    git(repo, "commit", "-q", "-am", "Depend on the project's own library")
+    # Installed the way npm links a local package; the draft never delivered lib/mylib/index.js.
+    check = "mkdir -p node_modules && ln -s ../lib/mylib node_modules/mylib && node node_modules/mylib/index.js"
+
+    _, state = verified(tmp_path, repo, {"mylib": check}, author=repair, handed=None)
+
+    row = rows(state)["mylib"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert "dependency_prerequisite" not in row
+
+
+def test_package_the_original_workspace_installed_counts_after_the_candidate_dropped_its_declaration(tmp_path):
+    repo = build_project(tmp_path / "repo")
+    handed = Path(capture(repo, tmp_path)["input_dir"])
+
+    def author(workdir: Path) -> None:
+        repair(workdir)
+        manifest = json.loads((workdir / "package.json").read_text())
+        manifest.pop("devDependencies")
+        (workdir / "package.json").write_text(json_text(manifest))
+        locked = json.loads((workdir / "package-lock.json").read_text())
+        del locked["packages"]["node_modules/" + TOOL]
+        locked["packages"][""].pop("devDependencies")
+        (workdir / "package-lock.json").write_text(json_text(locked))
+
+    check = probe("suffix", SUFFIX_BODY, runner=f"node {PROGRAM}")
+    _, state = verified(tmp_path, repo, {"suffix": check}, author=author, handed=handed)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    # Only the captured install of the original workspace still declares the package.
+    assert row["dependency_handoff"]["status"] == "skipped"
+    assert row["dependency_prerequisite"] == {
+        "kind": "project_tool", "value": PROGRAM, "tools": [PROGRAM], "handoff": "skipped",
+    }

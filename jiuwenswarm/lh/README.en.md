@@ -304,7 +304,13 @@ package script it runs, an executable the project's dependencies provide (a
 in the npm lock file) that no `node_modules/.bin` of the checkout provided when
 the check started nor when it ended (a dangling link provides nothing), its
 result carries `dependency_prerequisite` (`project_tool`), whether the shell
-exited with 127 or a wrapper turned that into 1. A failure with
+exited with 127 or a wrapper turned that into 1. The same holds when the command
+names a file by its path inside the install location of a package the project
+declares (a location in the npm lock file, a dependency of the root
+`package.json`, or a package of the captured manifest), for example
+`node node_modules/<package>/bin/cli.js`, and that file was missing when the
+check started and when it ended, where the candidate's ignore rules keep it out
+of the candidate's commits. A failure with
 `project_tool` or `dependency_integrity` belongs to the environment: the
 feedback stage after an incomplete review, the P1 routing after a complete
 review (`method_routing.method_diagnosis`) and the regression record handed to
@@ -318,8 +324,11 @@ candidate is verified again; when only such failures remain, the run stops
 with `public_check_method_unresolved`. A check that put the tool in place
 itself, and an executable the project's own root package has to provide, are
 not covered and stay candidate defects, as do an assertion failure of an
-installed tool that ran the candidate and source the candidate failed to
-deliver.
+installed tool that ran the candidate, source the candidate failed to
+deliver, a file of an undeclared package, a dependency location the project
+tracks, a path that resolves through an installed link into the project's own
+files, and a path written from another directory or through a variable such as
+`$PWD`.
 
 Package-manager and environment configuration (for example `.npmrc` and `.env`
 files) is excluded by name and is never read, hashed or copied. No network
