@@ -16,7 +16,11 @@ checkout receives its own copy before the first check (``_hand_over``). A
 failed derived check that names a project tool the checkout does not have is
 recorded as a missing dependency, not as candidate behavior: a tool named by
 its ``.bin`` name, or a file named by its path inside the install location of
-a package the project declares, where only an install could have put it.
+a package the project declares, where only an install could have put it. The
+same file reached under a directory the shell supplies (``"$PWD/..."``) counts
+when the run's own output names the checkout's copy as the one it looked for;
+when that output names no copy at all, the witness records the launch as
+unconfirmed, and the failure is no evidence about the candidate either.
 
 That copy stays what was captured for every derived check (``_DependencyGuard``):
 what one check changed, removed or added under the copied roots is recorded on
@@ -694,6 +698,67 @@ def _named_dependency_paths(command: str, root: str, packages: frozenset[str]) -
     return found
 
 
+def _respelled_dependency_paths(command: str, root: str, packages: frozenset[str]) -> list[str]:
+    """Files inside a declared package's install location that a command reaches after a prefix.
+
+    ``"$PWD/node_modules/pkg/bin/x.js"``, ``"$(pwd)/..."`` or ``"$dir/..."`` name such a
+    file under a directory the shell supplies, which the wrapper does not resolve. Each is
+    returned relative to the checkout; whether the run looked for it there is read from the
+    run's own record (``_launch_record``). A word that names an existing file as it is
+    written runs that file and is not returned.
+    """
+    found: list[str] = []
+    if not packages:
+        return found
+    for text in _command_texts(command, root):
+        for token in _TOKEN.findall(text):
+            word = token
+            while word.startswith("./"):
+                word = word[2:]
+            if _safe_relative(word) and any(word == item or word.startswith(item + "/") for item in packages):
+                # A path from the start directory: ``_named_dependency_paths`` decides it.
+                continue
+            for start in range(1, len(word)):
+                path = word[start:]
+                if word[start - 1] != "/" or not _safe_relative(path):
+                    continue
+                if any(path == item or path.startswith(item + "/") for item in packages):
+                    literal = word if word.startswith("/") else os.path.join(root, word)
+                    if path not in found and not os.path.exists(literal):
+                        found.append(path)
+                    break
+    return found
+
+
+# An absolute path a process printed, up to the next blank, quote or bracket; the
+# ``:line:column`` of a stack frame and a closing colon are not part of it.
+_PRINTED_PATH = re.compile(r"(?<![\w.~@+%-])/[^\s'\"`<>|;,()\[\]{}]+")
+_PRINTED_POSITION = re.compile(r"(?::\d+)*:?\Z")
+
+
+def _launch_record(root: str, path: str, row: dict) -> str | None:
+    """What a failed run printed about the checkout-relative dependency file ``path``.
+
+    ``"missing"`` when it names the checkout's own copy, which is not there, and no copy
+    that is: the run looked for the program where only an install could have put it.
+    ``None`` when it names a copy that exists: the program was there, and it ran.
+    ``"unconfirmed"`` when it names no copy, or only copies elsewhere that are not there.
+    """
+    printed = []
+    for stream in ("stdout_tail", "stderr_tail"):
+        text = row.get(stream)
+        for match in _PRINTED_PATH.finditer(text if isinstance(text, str) else ""):
+            copy = os.path.normpath(_PRINTED_POSITION.sub("", match.group(0)))
+            if copy.endswith("/" + path):
+                printed.append(copy)
+    if any(os.path.exists(copy) for copy in printed):
+        return None
+    own = os.path.realpath(os.path.join(root, path))
+    if any(os.path.realpath(copy) == own for copy in printed):
+        return "missing"
+    return "unconfirmed"
+
+
 def _uninstalled_programs(root: str, paths: list[str]) -> list[str]:
     """Named dependency files the checkout lacks where only an install could have put them.
 
@@ -855,8 +920,9 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
         declared = packages = frozenset()
     tool_directories = _tool_directories(dependencies)
     # What a derived check names of the project's dependencies that its checkout does not
-    # have when it starts: tools by their ``.bin`` name, and files by their path.
-    absent: dict[int, tuple[list[str], list[str]]] = {}
+    # have when it starts: tools by their ``.bin`` name, files by their path from the start
+    # directory, and files reached through a directory the shell supplies.
+    absent: dict[int, tuple[list[str], list[str], list[str]]] = {}
     # Derived checks that were not run because the copied dependencies were not the capture,
     # and what was put back right before a derived check started.
     refused: dict[int, str] = {}
@@ -928,9 +994,14 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                                 for path in _named_dependency_paths(args, root, packages)
                                 if not os.path.exists(os.path.join(root, path))
                             ],
+                            [
+                                path
+                                for path in _respelled_dependency_paths(args, root, packages)
+                                if not os.path.exists(os.path.join(root, path))
+                            ],
                         )
                     except OSError:
-                        absent[index] = ([], [])
+                        absent[index] = ([], [], [])
                     try:
                         args, descriptors = _observed_shell(args, observation)
                     except OSError:
@@ -956,14 +1027,26 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                 if handoff is not None:
                     row["dependency_handoff"] = handoff
                 missing: list[str] = []
-                names, paths = absent.get(index) or ([], [])
-                if row.get("status") == "failed" and type(row.get("exit_code")) is int and (names or paths):
+                unconfirmed: list[str] = []
+                names, paths, respelled = absent.get(index) or ([], [], [])
+                if (
+                    row.get("status") == "failed"
+                    and type(row.get("exit_code")) is int
+                    and (names or paths or respelled)
+                ):
                     # Only a tool still missing now that the check ended: one the
                     # check put in place itself was there for it to run.
                     try:
                         missing = _missing_tools(root, names, tool_directories) + _uninstalled_programs(root, paths)
+                        for path in _uninstalled_programs(root, [item for item in respelled if item not in missing]):
+                            # Where the shell sent the run is what the run printed.
+                            launch = _launch_record(root, path, row)
+                            if launch == "missing":
+                                missing.append(path)
+                            elif launch == "unconfirmed":
+                                unconfirmed.append(path)
                     except (OSError, subprocess.SubprocessError):
-                        missing = []
+                        missing, unconfirmed = [], []
                 if missing:
                     # The check names a tool the project's dependencies provide and
                     # this checkout lacks: what failed is the environment.
@@ -972,6 +1055,18 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                         "value": missing[0],
                         "tools": missing,
                         "handoff": (handoff or {}).get("status", "not_captured"),
+                    }
+                elif unconfirmed:
+                    # The check names such a program, the checkout lacks it, and the run's
+                    # record names neither the checkout's copy nor a copy that ran: whether
+                    # the tool started is undecided, so the failure is no evidence about the
+                    # candidate either.
+                    row["dependency_prerequisite"] = {
+                        "kind": "project_tool",
+                        "value": unconfirmed[0],
+                        "tools": unconfirmed,
+                        "handoff": (handoff or {}).get("status", "not_captured"),
+                        "launch": "unconfirmed",
                     }
                 if index in at_start:
                     row["dependency_restored_before_start"] = at_start[index]
