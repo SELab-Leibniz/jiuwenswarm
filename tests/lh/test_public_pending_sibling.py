@@ -437,7 +437,7 @@ def test_two_pending_siblings_fail_without_replay(tmp_path, git_repo_factory):
     asyncio.run(main())
 
 
-def test_second_deferral_cuts_off_queued_lanes(tmp_path, git_repo_factory):
+def test_second_deferral_parks_both_and_keeps_the_other_lanes(tmp_path, git_repo_factory):
     async def main():
         worker = _worker(tmp_path, pending={"ac1", "ac2"}, block="ac3")
         worker.defer_entered = {name: asyncio.Event() for name in ("ac1", "ac2")}
@@ -445,9 +445,6 @@ def test_second_deferral_cuts_off_queued_lanes(tmp_path, git_repo_factory):
         arm = await Arm(tmp_path, git_repo_factory, count=5, limit=40, worker=worker).prepare()
         arm.runner.public_concurrency = 2
         task = asyncio.create_task(arm.run())
-        # Both pending lanes are at their authenticated deferral decision. Let
-        # ac1 register first, wait until the lane has taken and blocked ac3,
-        # then release the second deferral. ac4 and ac5 remain queued.
         await asyncio.wait_for(
             asyncio.gather(*(worker.defer_entered[name].wait() for name in ("ac1", "ac2"))),
             10,
@@ -455,26 +452,25 @@ def test_second_deferral_cuts_off_queued_lanes(tmp_path, git_repo_factory):
         worker.defer_gate["ac1"].set()
         await asyncio.wait_for(worker.blocked.wait(), 10)
         worker.defer_gate["ac2"].set()
+        # The second authenticated deferral closes the single replay and parks
+        # both original criteria; it no longer ends the group. ac3 stays in
+        # flight, and the free lane reviews the queued ac4 and ac5 meanwhile.
+        waited_until = time.monotonic() + 10
+        while not {"ac4", "ac5"} <= arm.runner.public_review_completed:
+            assert time.monotonic() < waited_until and not task.done()
+            await asyncio.sleep(0.01)
+        assert worker.cancelled == set()
+        worker.release.set()
         with pytest.raises(PublicEvidenceUnavailable) as raised:
             await asyncio.wait_for(task, 20)
-        # ac1 is the lower original index even though ac2 was the second
-        # authenticated deferral. Both original failures were in the shared
-        # priority map, and the selected leaf carries the original index.
         assert public_failure_metadata(raised.value) == ("generation", "evidence_unavailable", 1)
-        assert worker.blocked.is_set()
-        assert worker.cancelled == {"ac3"}
-        assert arm.runner.public_review_completed == set()
-        assert arm.outer_rows() == []
+        assert worker.cancelled == set()
+        assert arm.runner.public_review_completed == {"ac3", "ac4", "ac5"}
+        assert len(arm.outer_rows()) == 3
         for criterion in ("ac1", "ac2"):
             assert _count(worker, criterion, "public-verification-ac1-investigation") == 1
             assert _count(worker, criterion, "public-verification-ac1-synthesis") == 1
             assert _count(worker, criterion, "public-verification-ac1-investigation", optional=True) == 0
-        # The blocked sibling entered exactly one call and was cancelled before
-        # synthesis; the two queued criteria never dispatched any work.
-        assert _count(worker, "ac3", "public-verification-ac1-investigation") == 1
-        assert _count(worker, "ac3", "public-verification-ac1-synthesis") == 0
-        for criterion in ("ac4", "ac5"):
-            assert not any(item_criterion == criterion for item_criterion, _, _ in worker.calls)
         _assert_joined(arm, arm.budget.snapshot())
 
     asyncio.run(main())
