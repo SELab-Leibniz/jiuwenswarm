@@ -832,6 +832,64 @@ async def test_npm_tool_started_by_its_program_path_without_an_install_hands_not
         assert (witness["kind"], witness["value"], witness["handoff"]) == ("project_tool", program, "not_captured")
 
 
+def started_from_the_checkout_directory(project) -> dict[str, str]:
+    """The project's checks with the tool started as ``node "$PWD/<its program file>"``."""
+    from npm_project_support import TOOL
+
+    program = f"node_modules/{TOOL}/bin/tinytest.js"
+    checks = {
+        name: command.replace(f"./node_modules/.bin/{TOOL} ", f'node "$PWD/{program}" ')
+        for name, command in project.checks.items()
+    }
+    assert all(f'node "$PWD/{program}" ' in command for command in checks.values())
+    return checks
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_npm_tool_started_from_the_checkout_directory_without_an_install_hands_nothing_to_the_author(
+    tmp_path,
+):
+    from dataclasses import replace as replace_field
+
+    from npm_project_support import DRAFT as NPM_DRAFT, REPAIRED as NPM_REPAIRED, TOOL
+
+    project = replace_field(wordtools(), install=None)
+    checks = started_from_the_checkout_directory(project)
+    run = await run_hosted(tmp_path, npm_script(project=project, checks=checks, later_drafts=(NPM_REPAIRED,)))
+
+    assert_review_still_incomplete(run)
+    assert len(run.worker.author_prompts) == 1
+    assert run.delivered_words() == NPM_DRAFT
+    assert summary(run)["stop"] == "no_repeated_failure"
+    assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 0, "environment": 3}
+    observed = run.feedback["selected"]["observation"]["checks"]
+    for row in observed.values():
+        witness = row["runs"][0]["dependency_prerequisite"]
+        assert witness == {
+            "kind": "project_tool",
+            "value": f"node_modules/{TOOL}/bin/tinytest.js",
+            "tools": [f"node_modules/{TOOL}/bin/tinytest.js"],
+            "handoff": "not_captured",
+        }
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_npm_draft_checked_from_the_checkout_directory_reaches_its_assertion_and_is_repaired(tmp_path):
+    from npm_project_support import REPAIRED as NPM_REPAIRED
+
+    project = wordtools()
+    checks = started_from_the_checkout_directory(project)
+    run = await run_hosted(tmp_path, npm_script(project=project, checks=checks, later_drafts=(NPM_REPAIRED,)))
+
+    assert_review_still_incomplete(run)
+    assert run.delivered_words() == NPM_REPAIRED
+    assert summary(run)["first_draft"] == SUFFIX_FAILS
+    assert (summary(run)["stop"], summary(run)["rounds_selected"]) == ("all_reviewed_checks_passed", 1)
+    assert len(run.worker.author_prompts) == 2
+
+
 @needs_node
 @pytest.mark.asyncio
 async def test_feedback_names_the_requirement_and_draft_wherever_the_contract_places_them(tmp_path):

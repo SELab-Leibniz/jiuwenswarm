@@ -492,6 +492,166 @@ def test_dependency_path_that_resolves_into_the_projects_own_files_is_the_candid
     assert "dependency_prerequisite" not in row
 
 
+# -- the same program reached through a directory the shell supplies -------------------------
+
+# Each one is the checkout's own program file once the shell has run; the wrapper reads no shell.
+CHECKOUT_SPELLINGS = {
+    "pwd-variable": 'node "$PWD/{program}"',
+    "braced-variable": 'node "${{PWD}}/{program}"',
+    "command-substitution": 'node "$(pwd)/{program}"',
+    "assigned-variable": 'here=$(pwd); node "$here/{program}"',
+    "git-toplevel": 'node "$(git rev-parse --show-toplevel)/{program}"',
+}
+# The same launch with everything the check prints thrown away.
+SILENCED = 'exec >/dev/null 2>&1; node "$PWD/{program}"'
+
+
+@pytest.mark.parametrize(
+    ("spelling", "package"),
+    [*((name, None) for name in CHECKOUT_SPELLINGS), ("pwd-variable", "@acme/wordcheck")],
+    ids=[*CHECKOUT_SPELLINGS, "pwd-variable-scoped-package"],
+)
+def test_tool_started_through_a_directory_the_shell_supplies_fails_as_environment(tmp_path, spelling, package):
+    repo = build_project(tmp_path / "repo", installed=False)
+    program = redeclare(repo, package=package)
+    check = probe("suffix", SUFFIX_BODY, runner=CHECKOUT_SPELLINGS[spelling].format(program=program))
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, author=repair, handed=None)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    # The run's own record names the checkout's copy of the program, which is not there.
+    assert "/" + program in row["stderr_tail"]
+    assert row["dependency_prerequisite"] == {
+        "kind": "project_tool", "value": program, "tools": [program], "handoff": "not_captured",
+    }
+
+
+@pytest.mark.parametrize("spelling", ["pwd-variable", "command-substitution"])
+def test_tool_reached_through_a_directory_the_shell_supplies_reaches_the_drafts_assertion(tmp_path, spelling):
+    repo = build_project(tmp_path / "repo")
+    handed = Path(capture(repo, tmp_path)["input_dir"])
+    check = probe("suffix", SUFFIX_BODY, runner=CHECKOUT_SPELLINGS[spelling].format(program=PROGRAM))
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, handed=handed)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert ASSERTION in row["stderr_tail"] and "'one...'" in row["stderr_tail"]
+    assert "dependency_prerequisite" not in row
+
+
+def test_module_the_candidate_never_delivered_stays_its_failure_through_a_directory_the_shell_supplies(tmp_path):
+    repo = build_project(tmp_path / "repo")
+    handed = Path(capture(repo, tmp_path)["input_dir"])
+    check = probe("suffix", SUFFIX_BODY, runner=CHECKOUT_SPELLINGS["pwd-variable"].format(program=PROGRAM))
+
+    def author(workdir: Path) -> None:
+        (workdir / "src/words.js").write_text(NEEDS_SPLIT)
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, author=author, handed=handed)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    # The record names the installed program too: it is there, and it ran.
+    assert "Cannot find module './split'" in row["stderr_tail"] and "/" + PROGRAM in row["stderr_tail"]
+    assert "dependency_prerequisite" not in row
+
+
+def test_launch_whose_record_names_no_copy_of_the_program_stays_undecided(tmp_path):
+    repo = build_project(tmp_path / "repo", installed=False)
+    check = probe("suffix", SUFFIX_BODY, runner=SILENCED.format(program=PROGRAM))
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, author=repair, handed=None)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"], row["stdout_tail"], row["stderr_tail"]) == ("failed", 1, "", "")
+    assert row["dependency_prerequisite"] == {
+        "kind": "project_tool", "value": PROGRAM, "tools": [PROGRAM], "handoff": "not_captured",
+        "launch": "unconfirmed",
+    }
+
+
+def test_silenced_launch_of_an_installed_tool_stays_the_drafts_failure(tmp_path):
+    repo = build_project(tmp_path / "repo")
+    handed = Path(capture(repo, tmp_path)["input_dir"])
+    check = probe("suffix", SUFFIX_BODY, runner=SILENCED.format(program=PROGRAM))
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, handed=handed)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert "dependency_prerequisite" not in row
+
+
+@pytest.mark.parametrize(
+    ("runner", "prints"),
+    [
+        ('node {copy}', "message"),
+        ('tools={outside}; node "$tools/{program}"', "stack"),
+    ],
+    ids=["literal-path", "through-a-variable-printing-its-stack"],
+)
+def test_tool_that_runs_from_a_copy_outside_the_checkout_keeps_the_drafts_failure(tmp_path, runner, prints):
+    repo = build_project(tmp_path / "repo", installed=False)
+    outside = tmp_path / "outside"
+    copy = outside / PROGRAM
+    copy.parent.mkdir(parents=True)
+    source = TOOL_SOURCE
+    if prints == "stack":
+        source = TOOL_SOURCE.replace("console.error(name + ': ' + error.message);", "console.error(error.stack);")
+        assert source != TOOL_SOURCE
+    copy.write_text(source)
+    command = runner.format(copy=shlex.quote(str(copy)), outside=shlex.quote(str(outside)), program=PROGRAM)
+
+    _, state = verified(tmp_path, repo, {"suffix": probe("suffix", SUFFIX_BODY, runner=command)}, handed=None)
+
+    row = rows(state)["suffix"]
+    # The draft's own defect, reached with a copy of the program that is where the run used it.
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert ASSERTION in row["stderr_tail"]
+    assert "dependency_prerequisite" not in row
+
+
+def test_record_naming_only_a_missing_copy_elsewhere_stays_undecided(tmp_path):
+    repo = build_project(tmp_path / "repo", installed=False)
+    elsewhere = tmp_path / "never-installed"
+    check = probe("suffix", SUFFIX_BODY, runner=f"tools={shlex.quote(str(elsewhere))}; node \"$tools/{PROGRAM}\"")
+
+    _, state = verified(tmp_path, repo, {"suffix": check}, author=repair, handed=None)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert str(elsewhere / PROGRAM) in row["stderr_tail"]
+    assert row["dependency_prerequisite"]["launch"] == "unconfirmed"
+    assert row["dependency_prerequisite"]["value"] == PROGRAM
+
+
+@pytest.mark.parametrize("vendored", [False, True], ids=["undeclared-package", "tracked-dependency-directory"])
+def test_file_the_candidate_could_owe_stays_its_failure_through_a_directory_the_shell_supplies(tmp_path, vendored):
+    repo = build_project(tmp_path / "repo", installed=False)
+    program = PROGRAM
+    if vendored:
+        (repo / ".gitignore").write_text("")
+        install_tool(repo)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "Vendor the test tool")
+    else:
+        program = "node_modules/other-runner/bin/run.js"
+
+    def author(workdir: Path) -> None:
+        repair(workdir)
+        if vendored:
+            shutil.rmtree(workdir / "node_modules" / TOOL)
+
+    check = probe("suffix", SUFFIX_BODY, runner=CHECKOUT_SPELLINGS["pwd-variable"].format(program=program))
+    _, state = verified(tmp_path, repo, {"suffix": check}, author=author, handed=None)
+
+    row = rows(state)["suffix"]
+    assert (row["status"], row["exit_code"]) == ("failed", 1)
+    assert "dependency_prerequisite" not in row
+
+
 def test_package_the_original_workspace_installed_counts_after_the_candidate_dropped_its_declaration(tmp_path):
     repo = build_project(tmp_path / "repo")
     handed = Path(capture(repo, tmp_path)["input_dir"])

@@ -285,13 +285,24 @@ declares (a location in the npm lock file, a dependency of the root
 `package.json`, or a package of the captured manifest), for example
 `node node_modules/<package>/bin/cli.js`, and that file was missing when the
 check started and when it ended, where the candidate's ignore rules keep it out
-of the candidate's commits. Such a failure belongs to the
+of the candidate's commits. The same file written under a directory the shell
+supplies (`"$PWD/node_modules/..."`, `"$(pwd)/..."`, `"$dir/..."`) is decided by
+what the failed run printed, not by how the directory was spelled: when its
+output names the checkout's own copy of the file as an absolute path, the run
+looked for the program where it is missing, and the result carries the same
+witness. When the output names a copy that exists (a stack frame of a tool that
+ran from elsewhere), nothing is recorded. When it names no copy at all (the check
+discarded its output, for example), the witness carries `"launch":
+"unconfirmed"`: whether the tool started is undecided, so the failure is no
+evidence about the candidate either. Such a failure belongs to the
 environment and is not handed to the author as a candidate defect. A check that
 put the tool in place itself, and an executable the project's own root package
 has to provide, are not covered and stay candidate defects. So are a file of an
-undeclared package, a dependency location the project tracks, a path that
-resolves through an installed link into the project's own files, and a path
-written from another directory or through a variable such as `$PWD`.
+undeclared package, a dependency location the project tracks, and a path that
+resolves through an installed link into the project's own files. A tool that does
+run from a copy outside the checkout, reached through a directory the shell
+supplies, and prints no path of its own while the checkout lacks the package, is
+left undecided rather than reported as the candidate's failure.
 
 Package-manager and environment configuration (for example `.npmrc` and `.env`
 files) is excluded by name and is never read, hashed or copied. No network
