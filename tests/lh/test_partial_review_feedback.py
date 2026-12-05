@@ -807,6 +807,27 @@ async def test_npm_project_without_its_installed_tool_hands_nothing_to_the_autho
 
 @needs_node
 @pytest.mark.asyncio
+async def test_npm_first_draft_with_only_a_probe_script_is_shown_the_module_it_lacks(tmp_path):
+    from npm_project_support import REPAIRED as NPM_REPAIRED
+
+    probe_only = {"scripts/probe.js": "const { slugify } = require('../src/index.js');\nconsole.log(slugify('A b'));\n"}
+    run = await run_hosted(tmp_path, npm_script(first_files=probe_only, later_drafts=(NPM_REPAIRED,)))
+
+    assert_review_still_incomplete(run)
+    # The candidate itself lacks the module: every check fails on it, as candidate behavior.
+    assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 0, "reproduced": 3}
+    shown = public_failures(run.worker.author_prompts[1])
+    assert sorted(row["name"] for row in shown) == [check_of(1), check_of(2), check_of(3)]
+    assert all("Cannot find module '../src/words.js'" in row["stderr_tail"] for row in shown)
+    observed = run.feedback["rounds"][0]["observation"]["checks"]
+    assert all(entry["dependency_handoff"]["status"] == "materialized" for row in observed.values()
+               for entry in row["runs"])
+    assert run.delivered_words() == NPM_REPAIRED
+    assert run.collectable() == ["scripts/probe.js", "src/words.js"]
+
+
+@needs_node
+@pytest.mark.asyncio
 async def test_feedback_names_the_requirement_and_draft_wherever_the_contract_places_them(tmp_path):
     from npm_project_support import REPAIRED as NPM_REPAIRED
 

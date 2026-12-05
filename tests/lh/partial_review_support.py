@@ -308,6 +308,8 @@ class Script:
     project: Project = TEXTKIT
     # The draft file as the first implementation turn writes it.
     first_draft: str = DRAFT
+    # Files the first implementation turn writes instead of the draft and its companions.
+    first_files: dict[str, str] | None = None
     # What each later author turn writes, in order (None, or a turn past the end: no change).
     later_drafts: tuple[str | None, ...] = ()
     # Criteria whose check is generated and independently reviewed; ``branch`` always stays unavailable.
@@ -444,10 +446,14 @@ class ScriptedNative:
         turn = len(self.author_prompts)
         later = self.script.later_drafts
         words = self.script.first_draft if turn == 1 else later[turn - 2] if turn - 2 < len(later) else None
-        if words is not None:
-            for name, text in {**self.script.project.companions, self.script.project.draft_path: words}.items():
-                (workspace / name).parent.mkdir(parents=True, exist_ok=True)
-                (workspace / name).write_text(text)
+        files: dict[str, str] = {}
+        if turn == 1 and self.script.first_files is not None:
+            files = dict(self.script.first_files)
+        elif words is not None:
+            files = {**self.script.project.companions, self.script.project.draft_path: words}
+        for name, text in files.items():
+            (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / name).write_text(text)
         if turn > 1 and self.script.on_later_turn is not None:
             self.script.on_later_turn(turn)
         return self._reply(kwargs, "Implemented truncate_words.\nPACT_REVIEW_READY\n")
