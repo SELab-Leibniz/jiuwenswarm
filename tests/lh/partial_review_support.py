@@ -102,6 +102,8 @@ CRITERIA = {
     "gives an empty string.",
 }
 UNOBSERVABLE = "branch"
+# How a public verification turn that has to repair its rejected reply begins its instruction.
+REPAIR_TURN = "Repair the preceding artifact"
 
 
 def probe(body: str) -> str:
@@ -324,6 +326,8 @@ class Script:
     extra_checks: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Criteria whose check generation fails to execute: the native call raises a worker execution error.
     failing_generators: tuple[str, ...] = ()
+    # What a criterion's verification returns once a repair turn asked to repair its rejected reply.
+    repaired_checks: dict[str, str] = field(default_factory=dict)
     # Called inside a later author turn, after it wrote its files: (turn number) -> None.
     on_later_turn: Callable[[int], None] | None = None
     # Called right before the reply that closes the review incomplete.
@@ -403,6 +407,9 @@ class ScriptedNative:
         self._session: Path | None = None
         self._generator_failed: asyncio.Event | None = None
         self._failed_generators: set[str] = set()
+        # Criteria whose verification was asked to repair a rejected reply, and those repair prompts.
+        self._repaired: set[str] = set()
+        self.repair_prompts: list[tuple[str, str]] = []
 
     def _reply(self, kwargs: dict, final: str, *, read: list[str] | None = None):
         """One native reply; ``read`` names the public files its tool records searched and read."""
@@ -556,6 +563,13 @@ class ScriptedNative:
             await asyncio.wait_for(self._generator_failed.wait(), 60)
             await asyncio.sleep(0.2)
         first = script.checks.get(criterion, script.project.checks.get(criterion))
+        if REPAIR_TURN in prompt:
+            self.repair_prompts.append((stage, prompt))
+            if criterion in script.repaired_checks:
+                self._repaired.add(criterion)
+        if criterion in self._repaired:
+            # The repaired reply, and the review of it, carry the revised command.
+            first = script.repaired_checks[criterion]
         commands = [first, *script.extra_checks.get(criterion, ())]
         checks = [
             {

@@ -9,6 +9,10 @@ from .public_reference_evidence import direct_reference_failure
 # a project tool the verification checkout lacked, or copied dependencies that could not
 # be returned to the captured state. Either way the row says nothing about the candidate.
 _ENVIRONMENT_KINDS = frozenset({"project_tool", "dependency_integrity"})
+# What the wrapper records on a derived row as ``method_prerequisite``: the shell lacked an
+# option, a runtime tool or a temporary directory the command needs, or refused to read
+# the command at all. The method has to change before its row says anything.
+_METHOD_KINDS = frozenset({"shell_option", "tool_lookup", "temp_directory", "shell_syntax"})
 
 
 def recorded_environment(row):
@@ -77,7 +81,7 @@ def method_diagnosis(state):
         if derived and row.get("status") == "failed":
             if (
                 isinstance(witness, dict)
-                and witness.get("kind") in {"shell_option", "tool_lookup", "temp_directory"}
+                and witness.get("kind") in _METHOD_KINDS
                 and isinstance(witness.get("value"), str)
             ):
                 methods[row["name"]] = witness

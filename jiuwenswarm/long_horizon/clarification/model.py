@@ -2018,6 +2018,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         if validate is not None:
                             validate(value)
                         value.validate_generated_commands()
+                        value.validate_shell_reading()
                         unread_tests: list[str] = []
                         public_root = snapshot_workspace(self.snapshot)
                         for check in value.checks:

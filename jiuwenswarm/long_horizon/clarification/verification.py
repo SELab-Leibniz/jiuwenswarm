@@ -9,8 +9,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import shlex
+import subprocess
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -72,6 +74,56 @@ class PublicVerification(BaseModel):
             if "DSML" in check.command:
                 raise ValueError(f"check {check.id} contains tool-call markup instead of an executable command")
             _validate_literal_regex_setup(check.command)
+
+    def validate_shell_reading(self) -> None:
+        """Return a command no registration shell can read to its author, with that shell's own diagnostic.
+
+        Such a command stops before anything it asserts, the same way on every candidate. A
+        command one of them reads is left to execution, which records how it actually runs.
+        """
+        for check in self.checks:
+            diagnostic = _unreadable_command(check.command)
+            if diagnostic is not None:
+                # The repair turn quotes the first 600 characters: the guidance comes first.
+                raise ValueError(
+                    f"check {check.id} is not a command line a shell can read: it stops before any assertion on "
+                    "every candidate. Registered checks run as /bin/sh command lines, or under Bash when a shebang "
+                    "or a pipefail prologue declares Bash; start the program that runs a script for another runtime "
+                    "on the command line and give it the script, for example in a here-document. The shell "
+                    f"reported: {diagnostic[:200]}"
+                )
+
+
+# The shells a registered public check can run in: Core starts every command with /bin/sh -c,
+# and the suite hands a script that declares Bash to /bin/bash.
+_REGISTRATION_SHELLS = ("/bin/sh", "/bin/bash")
+# Reading a command without running it takes no time; this only bounds a stuck process.
+_SHELL_READ_SECONDS = 10
+
+
+def _unreadable_command(command: str) -> str | None:
+    """The first diagnostic when every available registration shell refuses to read ``command`` (``-n``).
+
+    Reading executes nothing. ``None`` when one of them reads it, or when no reading can be observed.
+    """
+    if os.name != "posix":
+        return None
+    environment = {key: value for key, value in os.environ.items() if key not in ("BASH_ENV", "ENV")}
+    diagnostics: list[str] = []
+    for shell in _REGISTRATION_SHELLS:
+        if not os.path.isfile(shell):
+            continue
+        try:
+            done = subprocess.run(
+                [shell, "-n", "-c", command], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                errors="replace", timeout=_SHELL_READ_SECONDS, env=environment, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if done.returncode == 0:
+            return None
+        diagnostics.append((done.stderr.strip().splitlines() or [f"{shell} exited {done.returncode}"])[0].strip())
+    return diagnostics[0][:500] if diagnostics else None
 
 
 _SHELL_COMMENT = re.compile(r"""'(?:[^']*)'|"(?:\\.|[^"\\])*"|\\.|(?P<comment>(?:^|(?<=[\s;|&]))\#.*$)""", re.MULTILINE)

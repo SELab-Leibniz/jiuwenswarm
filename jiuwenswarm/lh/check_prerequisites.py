@@ -31,6 +31,13 @@ declared package's files, a ``.bin`` entry) is no evidence about the candidate;
 results a tool keeps under the copied roots are put back too, but rewriting them
 leaves the check's failure to the candidate.
 
+Before a derived check starts, the shell that runs its command reads the same text
+without running it (``-n``). When it refuses the text and the check then fails with
+that status and that diagnostic, the result records the refusal as a method
+prerequisite (``shell_syntax``): the run stopped before anything it was written to
+assert, the same way on every candidate. Whatever the command starts later, and
+how that process ends, stays the check's own result.
+
 This file runs as ``python -I`` from Core's verification command: it imports
 nothing but the standard library.
 """
@@ -867,6 +874,79 @@ def _observed_shell(command, opened):
     return wrapped, (fd,)
 
 
+# Reading a command without running it takes the shell no time; this only bounds a stuck process.
+_READ_SECONDS = 10
+
+
+def _read_by(command):
+    """The shell that reads ``command`` when the runner starts it, and the text that shell reads.
+
+    Core's runner hands every command to ``/bin/sh -c``. The suite registers a script that
+    declares Bash as exactly ``exec <bash> [options] -c <script>``: that line always reads,
+    and the script is what Bash reads.
+    """
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return "/bin/sh", command
+    if (
+        len(words) in (4, 5)
+        and words[0] == "exec"
+        and os.path.isabs(words[1])
+        and os.path.basename(words[1]) == "bash"
+        and words[-2] == "-c"
+        and shlex.join(words) == command
+    ):
+        return words[1], words[-1]
+    return "/bin/sh", command
+
+
+def _unreadable(command, popen):
+    """What the shell that runs ``command`` reports when it only reads it (``-n``) and refuses it.
+
+    Reading executes nothing. ``None`` when the shell reads the text, or when its reading
+    could not be observed.
+    """
+    shell, text = _read_by(command)
+    try:
+        process = popen(
+            [shell, "-n", "-c", text], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        )
+    except OSError:
+        return None
+    try:
+        _, stderr = process.communicate(timeout=_READ_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        return None
+    lines = stderr.decode("utf-8", "replace").strip().splitlines()
+    if process.returncode == 0 or not lines:
+        return None
+    return {"shell": shell, "exit_code": process.returncode, "diagnostic": lines[0].strip()}
+
+
+def _shell_syntax(row, refused):
+    """The witness that a failed derived check ended where its shell stopped reading the command.
+
+    It holds when the run ended with the status the same shell gave the same text when it
+    only read it, and printed the same diagnostic: the run never reached what the command
+    was written to assert, and nothing in the candidate changes that text.
+    """
+    stderr = row.get("stderr_tail")
+    if (
+        refused is None
+        or row.get("source") != "derived"
+        or row.get("status") != "failed"
+        or type(row.get("exit_code")) is not int
+        or row["exit_code"] != refused["exit_code"]
+        or not isinstance(stderr, str)
+        or refused["diagnostic"] not in stderr
+    ):
+        return None
+    return {"kind": "shell_syntax", "value": refused["shell"], "diagnostic": refused["diagnostic"][:300]}
+
+
 def _record_completed_check(payload, manifest, index, observation):
     if (
         not isinstance(payload, dict)
@@ -955,6 +1035,8 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
     # and what was put back right before a derived check started.
     refused: dict[int, str] = {}
     at_start: dict[int, dict] = {}
+    # Derived checks whose command the shell that runs it refused to read.
+    unreadable: dict[int, dict] = {}
 
     def guarded(found: dict[str, list[str]]) -> dict:
         started = time.monotonic()
@@ -1030,6 +1112,9 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                         )
                     except OSError:
                         absent[index] = ([], [], [])
+                    found = _unreadable(args, original_popen)
+                    if found is not None:
+                        unreadable[index] = found
                     try:
                         args, descriptors = _observed_shell(args, observation)
                     except OSError:
@@ -1052,6 +1137,11 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
         if following != index:
             row = payload["results"][index]
             if row.get("source") == "derived":
+                if "method_prerequisite" not in row:
+                    # A command its shell cannot read fails the same way on every candidate.
+                    unread = _shell_syntax(row, unreadable.get(index))
+                    if unread is not None:
+                        row["method_prerequisite"] = unread
                 if handoff is not None:
                     row["dependency_handoff"] = handoff
                 missing: list[str] = []

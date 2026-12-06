@@ -316,8 +316,8 @@ def _run_result(row: dict[str, Any] | None, witnessed: bool) -> str:
         or not isinstance(code, int)
     ):
         # A recorded prerequisite failure (a runtime tool, a shell option, a
-        # temporary directory, a project tool missing from the checkout), or an
-        # error before the shell started.
+        # temporary directory, a command its shell cannot read, a project tool
+        # missing from the checkout), or an error before the shell started.
         return "environment"
     if row.get("status") == "passed" and code == 0:
         return "passed"

@@ -438,6 +438,47 @@ second draft was saved but not yet sealed, resume seals it and closes the marker
 without replaying the external call. With the default off, frozen input bytes
 are unchanged, including for old Works.
 
+## Public checks the shell cannot read
+
+Every registered public check is a command line. Core's check runner starts it
+with `/bin/sh -c`; the suite runs a command that declares Bash with a shebang or
+a `pipefail` prologue under `/bin/bash`. A script written for another runtime
+and handed to the shell as it is (JavaScript or Python source, for example)
+stops at the shell's syntax error on every candidate, before anything it
+asserts. Such a check is used neither for repair nor for choosing a draft:
+
+- Generation: every public verification synthesis (the generation and the
+  independent review of each criterion) has the shells a registration can
+  select read each command without running it (`-n`). A command that none of
+  them can read goes back to the same synthesis session as a validation error,
+  with the shell's own first diagnostic and the reminder to start the program
+  that runs such a script on the command line (for example from a
+  here-document). The ordinary repair turns are used; once they are spent the
+  criterion is not reviewed (`native_repair_exhausted`), the checks of the
+  criteria reviewed before it stay, and the criterion stays unverified.
+- Execution: before a derived check starts, the wrapper of Core's check runner
+  has the shell that runs it read the same text (`-n`). When the shell refuses
+  it and the check then fails with that status and that diagnostic, the result
+  records `method_prerequisite` `{"kind": "shell_syntax", "value": <shell>,
+  "diagnostic": ...}`. This covers a method registered by any path: a P1 or
+  benchmark role's `<pact-checks>`, or a checkpoint reviewed before this
+  version. Like the other method prerequisites the row is no evidence about the
+  candidate: the feedback stage classes it `environment` and neither hands it to
+  the author nor uses it to choose a draft; on the Worker route it goes to the
+  diagnostic review, which can revise or suspend the method, the unchanged
+  candidate is verified again under the revised method before the next Worker,
+  and when only such failures remain the run stops with
+  `public_check_method_unresolved`; the regression handoff leaves it out.
+- A command the shell reads keeps its own result, however the process it starts
+  ends: an assertion process that exits with status 2, the candidate's own
+  syntax error reported by an interpreter, an ordinary shell assertion and a
+  shell script that wraps an interpreter are judged as before. Nothing guesses a
+  language from output text or wraps a command in an interpreter. A script whose
+  every line happens to read as a shell command (only `import` and `assert`
+  statements, for example) fails with a command lookup, which the shell cannot
+  tell from a program the candidate was supposed to deliver: it stays a
+  candidate failure.
+
 ## Check feedback after an incomplete public review
 
 The legacy suite of a hosted run-json has its native plugin run a mandatory,
@@ -458,8 +499,9 @@ default the controller then runs a feedback stage:
   failing runs with the same symptom are `reproduced`; two failing runs with
   different symptoms are `inconsistent`; one passing and one failing run are
   `unreliable`; a missing prerequisite recorded by the check runner (a runtime
-  tool, a shell option, a temporary directory, a project dependency tool the
-  checkout lacks) or a command that never started is `environment`; a check
+  tool, a shell option, a temporary directory, a command its shell cannot
+  read, a project dependency tool the checkout lacks) or a command that never
+  started is `environment`; a check
   that did not get its runs before the deadline is `not_run`. A symptom is the
   exit code and both output streams, compared after exactly the text that is
   known to differ between runs of one failure is masked: the directory name of
