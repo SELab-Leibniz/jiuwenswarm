@@ -23,6 +23,7 @@ import shutil
 import time
 from pathlib import Path
 
+import npm_project_support
 import pytest
 from jiuwenswarm.pact_core.runtime import AcceptancePolicy
 
@@ -318,6 +319,106 @@ def test_a_check_that_removes_a_captured_file_and_then_fails_is_not_the_candidat
     assert removed["dependency_residue"]["removed"] == [f"node_modules/.bin/{TOOL}"]
     assert removed["dependency_prerequisite"]["kind"] == "dependency_integrity"
     assert stages(state)["remove"]["feedback"] == "environment"
+    assert found["suffix"]["status"] == "passed"
+
+
+# The installed tool also keeps its results under the dependency directory and writes them on
+# every run, as test runners that keep a cache in ``node_modules/.cache`` do.
+RESULTS = f"node_modules/.cache/{TOOL}/results.json"
+SUMMARY = "console.log(passed + ' passed, ' + failed + ' failed');\n"
+RUN_RESULTS = "JSON.stringify({ passed, failed }) + '\\n'"
+# Breaks the installed program so that it fails whatever it runs.
+BREAK = f"printf '#!/usr/bin/env node\\nprocess.exit(1)\\n' > {TOOL_FILE}\n"
+
+
+def _tool_that_keeps_its_results(monkeypatch, written: str) -> None:
+    """Install a tool that writes ``written`` (a JavaScript expression) to its results file after each run."""
+    source = npm_project_support.TOOL_SOURCE
+    assert SUMMARY in source
+    keep = (
+        f"const results = path.join(process.cwd(), '{RESULTS}');\n"
+        "require('fs').mkdirSync(path.dirname(results), { recursive: true });\n"
+        f"require('fs').writeFileSync(results, {written});\n"
+    )
+    monkeypatch.setattr(npm_project_support, "TOOL_SOURCE", source.replace(SUMMARY, SUMMARY + keep))
+
+
+def _captured_with_results(tmp_path: Path, held: str | None) -> tuple[Path, Path]:
+    """The draft project, its dependencies captured with ``held`` already in the results file (or no file)."""
+    repo = build_project(tmp_path / "repo")
+    if held is not None:
+        (repo / RESULTS).parent.mkdir(parents=True)
+        (repo / RESULTS).write_text(held)
+    captured = capture(repo, tmp_path)
+    assert captured["status"] == "ready"
+    handed = Path(captured["input_dir"])
+    manifest = json.loads((handed / "manifest.json").read_text())
+    assert (RESULTS in {entry["path"] for entry in manifest["entries"]}) is (held is not None)
+    return repo, handed
+
+
+@pytest.mark.parametrize(
+    ("held", "written"),
+    [
+        ('{"passed":3,"failed":0}\n', RUN_RESULTS),
+        ('{"schema":1}\n', "'{\"schema\":1}\\n'"),
+        (None, RUN_RESULTS),
+    ],
+    ids=["captured-older-results", "captured-same-bytes", "not-captured"],
+)
+def test_results_the_tool_keeps_beside_the_dependencies_leave_the_drafts_assertion_to_the_author(
+    tmp_path, monkeypatch, held, written
+):
+    _tool_that_keeps_its_results(monkeypatch, written)
+    repo, handed = _captured_with_results(tmp_path, held)
+    checks = {"unchanged": probe("unchanged", UNCHANGED), "suffix": probe("suffix", SUFFIX)}
+
+    _runtime, state = verified(tmp_path, repo, checks, handed=handed)
+
+    found = rows(state)
+    assert found["unchanged"]["status"] == "passed"
+    suffix = found["suffix"]
+    assert suffix["status"] == "failed" and "Expected values to be strictly equal" in suffix["stderr_tail"]
+    # Whether the run rewrote a captured results file or created one, it is recorded and put back ...
+    residue = suffix["dependency_residue"]
+    assert residue["restored"] is True
+    assert residue["added" if held is None else "changed"] == (["node_modules/.cache"] if held is None else [RESULTS])
+    # ... and the same assertion on the same draft is the candidate's failure in every stage.
+    assert "dependency_prerequisite" not in suffix
+    assert stages(state)["suffix"] == {
+        "feedback": "failed",
+        "p1_environment": False,
+        "p1_other_failures": True,
+        "carried_to_worker": True,
+    }
+
+
+def test_a_check_that_breaks_the_installed_tool_beside_its_results_is_not_the_candidate(tmp_path, monkeypatch):
+    _tool_that_keeps_its_results(monkeypatch, RUN_RESULTS)
+    repo, handed = _captured_with_results(tmp_path, '{"passed":3,"failed":0}\n')
+    # The tool passes the repaired draft and keeps its results; then the check breaks the tool and runs it again.
+    checks = {
+        "broken": probe("broken", SUFFIX) + "\n" + BREAK + f"{BIN} .checks/broken.test.js",
+        "suffix": probe("suffix", SUFFIX),
+    }
+
+    _runtime, state = verified(tmp_path, repo, checks, author=_repair, handed=handed)
+
+    found = rows(state)
+    broken = found["broken"]
+    assert broken["status"] == "failed"
+    assert broken["dependency_residue"]["changed"] == sorted([RESULTS, TOOL_FILE])
+    assert broken["dependency_residue"]["restored"] is True
+    # What the check changed of the installed tool decides its row, not the results it also rewrote.
+    assert broken["dependency_prerequisite"]["kind"] == "dependency_integrity"
+    assert broken["dependency_prerequisite"]["value"] == TOOL_FILE
+    assert stages(state)["broken"] == {
+        "feedback": "environment",
+        "p1_environment": True,
+        "p1_other_failures": False,
+        "carried_to_worker": False,
+    }
+    # The next check starts on the captured tool again and passes the repaired draft.
     assert found["suffix"]["status"] == "passed"
 
 

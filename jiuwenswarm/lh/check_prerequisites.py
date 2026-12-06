@@ -26,7 +26,10 @@ That copy stays what was captured for every derived check (``_DependencyGuard``)
 what one check changed, removed or added under the copied roots is recorded on
 its result and put back from the capture before the next derived check starts.
 A derived check that cannot get the captured dependencies is not run, and its
-result says why.
+result says why. One that failed after changing what an install put in place (a
+declared package's files, a ``.bin`` entry) is no evidence about the candidate;
+results a tool keeps under the copied roots are put back too, but rewriting them
+leaves the check's failure to the candidate.
 
 This file runs as ``python -I`` from Core's verification command: it imports
 nothing but the standard library.
@@ -644,6 +647,31 @@ def _tool_directories(manifest: dict | None) -> tuple[str, ...]:
     return tuple(sorted(directories))
 
 
+def _installed_entries(paths: list[str], packages: frozenset[str], directories: tuple[str, ...]) -> list[str]:
+    """The copied entries among ``paths`` that an install of the project's dependencies put in place.
+
+    A check runs the project's tools from what an install put in place: the files inside
+    the install location of a declared package and the ``.bin`` entries that start them.
+    Anything else under the copied roots, such as the results a test runner keeps there
+    between runs or a package manager's own records, is state the tools write while they
+    run. Without a declared package the two cannot be told apart, and every entry counts.
+    """
+    if not packages:
+        return list(paths)
+    installed = []
+    for path in paths:
+        if path in directories or path.rpartition("/")[0] in directories:
+            installed.append(path)
+            continue
+        # The entry itself or one of its directories is an install location.
+        location = path
+        while location and location not in packages:
+            location = location.rpartition("/")[0]
+        if location:
+            installed.append(path)
+    return installed
+
+
 def _missing_tools(root: str, names: list[str], directories: tuple[str, ...]) -> list[str]:
     """The names no ``.bin`` directory of the checkout provides; a dangling link provides nothing."""
     return [
@@ -1091,18 +1119,23 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                 if found is not None:
                     left_behind = guarded(found)
                     row["dependency_residue"] = left_behind
+                    # What the run changed of an install (a package's files, a .bin entry)
+                    # can have changed the tools it ran; results a tool rewrote elsewhere
+                    # under the copied roots are put back like any entry but do not decide
+                    # the row.
+                    installed = _installed_entries(found["changed"] + found["removed"], packages, tool_directories)
                     if (
                         row.get("source") == "derived"
                         and row.get("status") == "failed"
                         and type(row.get("exit_code")) is int
                         and "dependency_prerequisite" not in row
-                        and (found["changed"] or found["removed"])
+                        and installed
                     ):
                         # It failed on dependencies it had changed itself: that says
                         # nothing about the candidate.
                         row["dependency_prerequisite"] = {
                             "kind": "dependency_integrity",
-                            "value": (found["changed"] or found["removed"])[0][:300],
+                            "value": installed[0][:300],
                             "reason": "the check changed the captured dependencies while it ran",
                             "restored": left_behind["restored"],
                         }

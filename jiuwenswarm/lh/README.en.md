@@ -293,10 +293,15 @@ task owner's own commands keep their shared sequence and are restored from
 only before the first derived check. When the copy cannot be restored (for
 example because the capture no longer matches its manifest), later derived
 checks are not run: each fails with `dependency_prerequisite`
-(`dependency_integrity`). A derived check that changed or removed captured
-entries and then failed carries the same mark. A check that changed its
-dependencies and then passed keeps its result, recorded only by
-`dependency_residue`, for the review to judge the method.
+(`dependency_integrity`). A derived check that changed or removed what an
+install put in place (a file inside the install location of a declared
+package, or a `.bin` entry) and then failed carries the same mark. Other
+entries under the dependency roots, such as the results cache a test runner
+rewrites on every run, are recorded and restored the same way but do not
+decide the check: the same assertion failure goes back to the author whether
+that file was captured or not and whatever bytes the run wrote into it. A
+check that changed its dependencies and then passed keeps its result, recorded
+only by `dependency_residue`, for the review to judge the method.
 
 When a derived check fails and its command names, directly or through the
 package script it runs, an executable the project's dependencies provide (a
