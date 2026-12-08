@@ -159,15 +159,17 @@ def dispatch(argv: list[str], *, prog_base: str) -> int:
     :mod:`jiuwenswarm.pact.run_json`.
     """
     try:
-        flag, remaining = split_pact_flag(argv)
-    except UsageError as error:
-        print(str(error), file=sys.stderr)
-        return UsageError.exit_code
-    try:
-        source, rest = run_json.find_run_json(remaining)
+        source, rest = run_json.find_run_json(argv)
     except run_json.RunDocumentError as error:
         print(str(error), file=sys.stderr)
         return UsageError.exit_code
+    try:
+        flag, options = split_pact_flag(rest)
+    except UsageError as error:
+        if source is not None:
+            return run_json.reject(str(error))
+        print(str(error), file=sys.stderr)
+        return UsageError.exit_code
     if source is not None:
-        return run_json.execute(source, rest, flag=flag)
-    return main(remaining, prog=f"{prog_base} {flag}")
+        return run_json.execute(source, options, flag=flag)
+    return main(options, prog=f"{prog_base} {flag}")

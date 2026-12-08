@@ -220,6 +220,20 @@ def build_config(document: dict[str, Any], options: argparse.Namespace, *, flag:
     )
 
 
+def reject(message: str, *, stream: Any = None) -> int:
+    """Report a rejected invocation on the protocol, not only on stderr.
+
+    The platform's report reads the terminal line's ``error``; a trial that
+    fails because its ``JIUWENSWARM_EXTRA_ARGS`` was mistyped should say so
+    there rather than leaving an empty row and a stderr file.
+    """
+    ProtocolWriter(stream if stream is not None else sys.stdout,
+                   str(uuid.uuid4())).result(
+        status="failed", exit_code=2, output="",
+        error={"code": "INVALID_ARGUMENTS", "message": message}, usage={})
+    return 2
+
+
 def execute(source: str, pact_argv: list[str], *, flag: str, stream: Any = None,
             command: list[str] | None = None) -> int:
     """Run one platform trial under PACT and report it on the machine protocol."""

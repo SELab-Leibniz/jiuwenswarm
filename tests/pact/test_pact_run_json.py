@@ -463,3 +463,23 @@ def test_the_installed_runner_accepts_the_flag_beside_a_document(tmp_path, flag)
     assert result is not None, done.stdout[-2000:]
     assert result["error"]["code"] == "INVALID_INPUT"
     assert "not a Git repository" in result["error"]["message"]
+
+
+@pytest.mark.parametrize("extra, fragment", [
+    (["--pact", "--pact-rlar"], "mutually exclusive"),
+    (["--pact", "--lh"], "--lh"),
+])
+def test_a_mistyped_extra_args_is_reported_on_the_protocol(tmp_path, repo, extra, fragment):
+    """The field is typed into a web form, so its mistakes must reach the report."""
+    source = tmp_path / "jiuwenswarm_run.json"
+    source.write_text(json.dumps(platform_document(repo)))
+    done = subprocess.run(
+        [sys.executable, "-m", "jiuwenswarm.channels.process_cli.main",
+         "--run-json", str(source), *extra],
+        capture_output=True, text=True, timeout=300,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    result = read_result(done.stdout)
+    assert done.returncode == 2
+    assert result is not None, done.stdout[-1500:]
+    assert result["error"]["code"] == "INVALID_ARGUMENTS"
+    assert fragment in result["error"]["message"]
