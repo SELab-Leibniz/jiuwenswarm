@@ -1,0 +1,22 @@
+{
+  "additionalProperties": false,
+  "description": "What one round's review comes to: whether it is over, and what the actor is told.\n\nThe fields are what the reviewer is asked for -- the descriptions here are the whole of\nthe instruction, since they are what the backend is given as the shape to answer in.",
+  "properties": {
+    "done": {
+      "description": "True only if the task is completely and correctly done: everything asked for is implemented, it works, nothing was faked, stubbed or special-cased to pass, and there is no next step worth taking. False if there is anything at all left to do or to fix.",
+      "title": "Done",
+      "type": "boolean"
+    },
+    "notes": {
+      "description": "The review itself, written as a message to the coding agent: what is done, what is wrong or missing, and what to do next, citing specific files, lines and commands. It is passed on word for word and is all the agent will hear from you, so leave nothing to be inferred. When done is true, this is what the run finishes on: say what was built and how it was checked.",
+      "title": "Notes",
+      "type": "string"
+    }
+  },
+  "required": [
+    "done",
+    "notes"
+  ],
+  "title": "Review",
+  "type": "object"
+}

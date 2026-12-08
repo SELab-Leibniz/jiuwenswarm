@@ -1,0 +1,29 @@
+{
+  "repository": "https://github.com/humanfia/rlar-flow",
+  "commit": "7694ab04461549483ad244577e2217987a19a63b",
+  "license": "Apache-2.0",
+  "files": {
+    "rlar-init.py": {
+      "upstream_path": "rlar/__init__.py",
+      "sha256": "3e0ecb952626cb068ee790e3a573a154f9a88d923c17bc46ba907176ca9bc5fd",
+      "git_blob_sha1": "2f793288188bcf739f7f76c7075425ea52b2389c"
+    },
+    "review-notes.SKILL.md": {
+      "upstream_path": "rlar/skills/review-notes/SKILL.md",
+      "sha256": "91a5c680a4eec99c1636096ac0212ca4be84e9a74e5f2db1a87a2b8ff870af55",
+      "git_blob_sha1": "aefb61d8a51eb15c7789115a4a2ff100f973c8ec"
+    },
+    "LICENSE": {
+      "upstream_path": "LICENSE",
+      "sha256": "a0b6dd5508792b29e0eb6f0db5b361b470e91fd2cab3c613d7adf29658c5424f",
+      "git_blob_sha1": "0c4efd1e9c8dc82ed1003b37e7e83de13e12e4c3"
+    }
+  },
+  "derived": {
+    "prompt-texts.json": {
+      "sha256": "415a5ab991ae9e28db06e536d1cae3757366ceac08a32d8e4a5d545257647345",
+      "method": "AST literal extraction of REVIEW_PROMPT, SAID and Review.done/notes Field descriptions; text values unchanged."
+    }
+  },
+  "adapter_note": "The upstream source and skill are retained verbatim. Claude Code receives the skill text and the original concatenated review prompt with its JSON field descriptions. Output parsing tolerates unambiguous wrappers and unrelated fields; review criteria are unchanged."
+}
