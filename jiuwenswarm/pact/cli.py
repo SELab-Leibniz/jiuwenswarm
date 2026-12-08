@@ -24,6 +24,7 @@ from jiuwenswarm.pact.config import (
     ModelProfile,
     RunConfig,
 )
+from jiuwenswarm.pact import run_json
 from jiuwenswarm.pact.loop import run_pact
 from jiuwenswarm.pact.rlar import LEGACY_REVIEWER_MODE, RLAR_UPSTREAM_MODE
 
@@ -149,10 +150,24 @@ def main(argv: list[str] | None = None, *, prog: str = "jiuwenswarm --pact") -> 
 
 
 def dispatch(argv: list[str], *, prog_base: str) -> int:
-    """Shared entry for the two Process CLI pre-parser branches."""
+    """Shared entry for the two Process CLI pre-parser branches.
+
+    Two shapes reach here. A person types the flag with a task; the evaluation
+    platform appends it to ``--run-json DOC``, because its Harbor adapter builds
+    ``jiuwenswarm-run --run-json FILE $JIUWENSWARM_EXTRA_ARGS``. The second shape
+    speaks the machine protocol on stdout and is handled by
+    :mod:`jiuwenswarm.pact.run_json`.
+    """
     try:
         flag, remaining = split_pact_flag(argv)
     except UsageError as error:
         print(str(error), file=sys.stderr)
         return UsageError.exit_code
+    try:
+        source, rest = run_json.find_run_json(remaining)
+    except run_json.RunDocumentError as error:
+        print(str(error), file=sys.stderr)
+        return UsageError.exit_code
+    if source is not None:
+        return run_json.execute(source, rest, flag=flag)
     return main(remaining, prog=f"{prog_base} {flag}")

@@ -15,6 +15,7 @@ so a parse failure still leaves evidence that a review happened.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 import shutil
@@ -25,7 +26,12 @@ from typing import Any
 from jiuwenswarm.pact import rlar_upstream
 from jiuwenswarm.pact.artifacts import fingerprint_workspace, snapshot_workspace
 from jiuwenswarm.pact.child import ChildRun, run_child
-from jiuwenswarm.pact.config import REVIEWER_DENIED_TOOLS, RunConfig, child_environment
+from jiuwenswarm.pact.config import (
+    REVIEWER_DENIED_TOOLS,
+    RunConfig,
+    child_environment,
+    workspace_binding,
+)
 from jiuwenswarm.pact.rlar import (
     LEGACY_REVIEWER_MODE,
     RLAR_REVIEWER_MODE,
@@ -98,9 +104,11 @@ def _build_request(packet: dict, config: RunConfig, candidate: Path, manifest: d
         "type": "run",
         "model": profile.model_name,
         "permissions": reviewer_permissions(),
-        "workspace": {"cwd": str(candidate)},
+        "workspace": workspace_binding(candidate, template=config.workspace_template),
         "timeout_seconds": timeout,
     }
+    if config.child_max_turns is not None:
+        request["max_turns"] = config.child_max_turns
     if config.reviewer_mode == RLAR_UPSTREAM_MODE:
         pinned = rlar_upstream.load_pinned()
         task = rlar_upstream.effective_task(packet["original_request"],
@@ -172,11 +180,15 @@ def run_review(
     api_key: str,
     trial_deadline_unix: float,
     command: list[str] | None = None,
+    observer: Callable[[ChildRun], None] | None = None,
 ) -> dict:
     """Run one Reviewer attempt and return its validated-shape verdict.
 
     Raises :class:`ReviewError` when this attempt yields nothing usable. The
     caller records the attempt and decides whether a retry fits the budget.
+
+    ``observer`` is called with the finished child before anything is validated,
+    so an attempt that yields no usable verdict still reports what it spent.
     """
     attempt_dir = review_dir / f"attempt-{attempt_no:02d}"
     attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -196,9 +208,12 @@ def run_review(
         manifest = _prepare_candidate(workspace, scratch / "candidate", config)
         candidate = Path(manifest["workspace"])
         request = _build_request(packet, config, candidate, manifest, timeout=timeout)
-        env = child_environment(config.reviewer_profile(), api_key, role="reviewer")
+        env = child_environment(config.reviewer_profile(), api_key, role="reviewer",
+                                preserve_instance=config.preserve_instance)
         run = run_child(request, output_dir=attempt_dir / "child", env=env, timeout=timeout,
                         cwd=candidate, command=command)
+        if observer is not None:
+            observer(run)
 
         # Save output before any validation can fail: the file records that a
         # review happened, which is separate from whether it can control the loop.

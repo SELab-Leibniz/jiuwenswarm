@@ -15,6 +15,7 @@ each Reviewer runs with no session id and is therefore fresh.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -22,7 +23,12 @@ import time
 from typing import Any
 
 from jiuwenswarm.pact.child import PROCESS_CLEANUP_RESERVE_SECONDS, ChildError, run_child
-from jiuwenswarm.pact.config import RunConfig, child_environment, read_api_key
+from jiuwenswarm.pact.config import (
+    RunConfig,
+    child_environment,
+    resolve_api_key,
+    workspace_binding,
+)
 from jiuwenswarm.pact.controller import Controller, Decision
 from jiuwenswarm.pact.review_budget import REVIEW_MAX_ATTEMPTS
 from jiuwenswarm.pact.reviewer import ReviewError, run_review
@@ -77,6 +83,23 @@ def _accumulate(total: dict[str, Any], usage: dict[str, Any]) -> None:
             total[key] = total.get(key, 0) + value
 
 
+def _observer(usage: dict[str, Any], event_sink: Callable[[dict], None] | None,
+              *, role: str, round_no: int) -> Callable[[Any], None]:
+    """Count what a child spent and forward its events, whatever it returned.
+
+    Called before any validation, so a Reviewer attempt that yields no usable
+    verdict still appears in the run's token total.
+    """
+    def observe(run: Any) -> None:
+        _accumulate(usage, run.usage)
+        if event_sink is None:
+            return
+        for event in run.events:
+            event_sink({**event, "pact": {"role": role, "round": round_no}})
+
+    return observe
+
+
 def _worker_request(config: RunConfig, text: str, session_id: str | None, workspace: Path,
                     timeout: float) -> dict[str, Any]:
     """One worker turn.
@@ -90,9 +113,13 @@ def _worker_request(config: RunConfig, text: str, session_id: str | None, worksp
         "type": "run",
         "input": text,
         "model": config.profile.model_name,
-        "workspace": {"cwd": str(workspace)},
+        "workspace": workspace_binding(workspace, template=config.workspace_template),
         "timeout_seconds": timeout,
     }
+    if config.worker_mode:
+        request["mode"] = config.worker_mode
+    if config.child_max_turns is not None:
+        request["max_turns"] = config.child_max_turns
     if session_id is not None:
         request["session_id"] = session_id
     return request
@@ -105,12 +132,17 @@ def run_pact(
     run_dir: Path,
     config: RunConfig,
     command: list[str] | None = None,
+    event_sink: Callable[[dict], None] | None = None,
 ) -> LoopOutcome:
-    """Drive one PACT run to a receipt, a halt, or an exhausted budget."""
+    """Drive one PACT run to a receipt, a halt, or an exhausted budget.
+
+    ``event_sink`` receives every child event as it is collected, so a caller
+    speaking the machine protocol can forward the transcript.
+    """
     workspace = Path(workspace).resolve()
     run_dir = Path(run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
-    api_key = read_api_key(config.profile.key_file)
+    api_key = resolve_api_key(config.profile, allow_environment=config.preserve_instance)
 
     started = time.time()
     deadline = started + config.duration_seconds
@@ -149,7 +181,8 @@ def run_pact(
                 worker = run_child(
                     _worker_request(config, next_input, worker_session, workspace, remaining),
                     output_dir=round_dir / "worker",
-                    env=child_environment(config.profile, api_key, role="worker"),
+                    env=child_environment(config.profile, api_key, role="worker",
+                                          preserve_instance=config.preserve_instance),
                     timeout=remaining, cwd=workspace, command=command)
             except ChildError as error:
                 outcome = LoopOutcome(status="host_error", stop_reason=None, rounds=rounds,
@@ -157,7 +190,7 @@ def run_pact(
                                       usage=usage, error=str(error))
                 controller.finalize("worker_start_failed")
                 break
-            _accumulate(usage, worker.usage)
+            _observer(usage, event_sink, role="worker", round_no=rounds)(worker)
             returned = (worker.result or {}).get("session_id")
             if isinstance(returned, str) and returned:
                 worker_session = returned
@@ -172,7 +205,8 @@ def run_pact(
             if decision is None:
                 reviews += 1
                 decision = _review_once(controller, config, workspace, run_dir, api_key,
-                                        deadline, command, usage)
+                                        deadline, command, usage, event_sink=event_sink,
+                                        round_no=rounds)
             if decision.kind == "finish":
                 break
             if decision.kind == "halt":
@@ -203,7 +237,9 @@ def run_pact(
 
 def _review_once(controller: Controller, config: RunConfig, workspace: Path, run_dir: Path,
                  api_key: str, deadline: float,
-                 command: list[str] | None, usage: dict[str, Any]) -> Decision:
+                 command: list[str] | None, usage: dict[str, Any], *,
+                 event_sink: Callable[[dict], None] | None = None,
+                 round_no: int = 0) -> Decision:
     """Run the review for the open checkpoint, retrying once as the budget allows."""
     state = controller.read_state()
     review_id = state["last_review_id"]
@@ -216,7 +252,9 @@ def _review_once(controller: Controller, config: RunConfig, workspace: Path, run
         try:
             verdict = run_review(packet, config, workspace=workspace, review_dir=review_dir,
                                  attempt_no=attempt_no, api_key=api_key,
-                                 trial_deadline_unix=deadline, command=command)
+                                 trial_deadline_unix=deadline, command=command,
+                                 observer=_observer(usage, event_sink, role="reviewer",
+                                                    round_no=round_no))
             validated = controller.validate_verdict(verdict, packet)
         except (ReviewError, ChildError, ValueError) as error:
             last_error = f"{type(error).__name__}: {error}"

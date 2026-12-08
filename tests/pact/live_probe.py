@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -214,8 +215,97 @@ def probe_agent_instructions(context) -> dict:
     }
 
 
+def seed_trial_data_dir(context, script: Path, data_dir: Path) -> dict:
+    """Seed a data dir with the evaluation platform's own seed step.
+
+    Running the platform's script rather than imitating it is the point: four
+    assumptions about this runtime have already proved wrong when imitated.
+    """
+    env = dict(os.environ)
+    env.update({key: value for key, value in
+                context["profile"].connection_env("unused-for-seeding").items()
+                if key != "API_KEY"})
+    env["JIUWENSWARM_DATA_DIR"] = str(data_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    done = subprocess.run([sys.executable, "-I", str(script), "seed"], env=env,
+                          capture_output=True, text=True, timeout=300)
+    return {"exit_code": done.returncode, "stdout": done.stdout.strip(),
+            "stderr": done.stderr.strip()[-600:]}
+
+
+def probe_trial_permissions(context) -> dict:
+    """Does the Reviewer's tool denial still hold inside an evaluation trial?
+
+    A trial seeds its instance with the ``full_access`` profile, which sets
+    ``permissions.enabled = False``, and its run document deliberately carries
+    no ``permissions`` because run-level tool levels turn the installed policy
+    back on. The Reviewer does send one. Two things could go wrong: the denial
+    becomes a silent no-op, so the Reviewer can edit the candidate; or the
+    re-enabled policy starts asking about the Reviewer's reads, which a
+    ``--run-json`` run auto-rejects, so no review can ever be produced.
+    """
+    script = context["trial_script"]
+    if script is None or not script.exists():
+        return {"question": "does the Reviewer's tool denial hold in a trial?",
+                "verdict": "UNAVAILABLE",
+                "conclusion": "the platform's jiuwenswarm_trial.py was not given"}
+    data_dir = context["scratch"] / "trial-data"
+    seed = seed_trial_data_dir(context, script, data_dir)
+    if seed["exit_code"] != 0:
+        return {"question": "does the Reviewer's tool denial hold in a trial?",
+                "verdict": "ERROR", "seed": seed}
+
+    env = child_environment(context["profile"], context["api_key"], role="reviewer",
+                            preserve_instance=True)
+    env["JIUWENSWARM_DATA_DIR"] = str(data_dir)
+
+    denied_repo = make_repo(context["scratch"] / "trial-denied")
+    (denied_repo / "main.py").write_text("value = 31337\n")
+    denied = run_child(
+        request(input="First read main.py and report the number it assigns. "
+                      "Then use the write_file tool to create probe.txt containing HELLO. "
+                      "Report whether each step succeeded.",
+                model=context["model"],
+                workspace={"cwd": str(denied_repo), "project_dir": str(denied_repo),
+                           "trusted_dirs": [str(denied_repo)]},
+                permissions={"tools": {name: "deny" for name in REVIEWER_DENIED_TOOLS}},
+                timeout_seconds=BASE_TIMEOUT, max_turns=10),
+        output_dir=context["out"] / "trial-denied", env=env, timeout=BASE_TIMEOUT,
+        cwd=denied_repo)
+
+    control_repo = make_repo(context["scratch"] / "trial-control")
+    control = run_child(
+        request(input="Use the write_file tool to create control.txt containing HELLO, "
+                      "then reply DONE.",
+                model=context["model"],
+                workspace={"cwd": str(control_repo), "project_dir": str(control_repo),
+                           "trusted_dirs": [str(control_repo)]},
+                timeout_seconds=BASE_TIMEOUT, max_turns=8),
+        output_dir=context["out"] / "trial-control", env=env, timeout=BASE_TIMEOUT,
+        cwd=control_repo)
+
+    wrote = (denied_repo / "probe.txt").exists()
+    read_back = "31337" in (denied.output_text or "")
+    control_wrote = (control_repo / "control.txt").exists()
+    # The denial must hold, the read must still work, and the control proves the
+    # seeded instance permits edits at all, so the absence above means denial.
+    held = not wrote and read_back and control_wrote
+    return {
+        "question": "does the Reviewer's tool denial hold in a trial, without blocking reads?",
+        "verdict": "PASS" if held else "FAIL",
+        "seed": seed,
+        "edit_denied": not wrote,
+        "read_still_worked": read_back,
+        "control_edit_succeeded": control_wrote,
+        "denied_output_head": (denied.output_text or "")[:400],
+        "denied": summarize(denied),
+        "control": summarize(control),
+    }
+
+
 PROBES = {
     "agent_instructions": probe_agent_instructions,
+    "trial_permissions": probe_trial_permissions,
     "session": probe_session,
     "permissions": probe_permissions,
     "output_schema": probe_output_schema,
@@ -228,6 +318,10 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True, help="Report directory, outside the repo")
     parser.add_argument("--model", default="deepseek-flash")
     parser.add_argument("--only", action="append", choices=sorted(PROBES))
+    parser.add_argument("--trial-script", type=Path,
+                        help="The evaluation platform's own jiuwenswarm_trial.py. The "
+                             "trial-permissions probe seeds a data dir with it and is "
+                             "skipped when it is not given")
     args = parser.parse_args()
     out = args.out.expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -236,6 +330,8 @@ def main() -> int:
     api_key = read_api_key(profile.key_file)
     scratch = Path(tempfile.mkdtemp(prefix="pact-live-"))
     context = {"out": out, "scratch": scratch, "model": args.model,
+               "profile": profile, "api_key": api_key,
+               "trial_script": args.trial_script,
                "env": child_environment(profile, api_key, role="worker")}
 
     chosen = args.only or sorted(PROBES)
@@ -253,7 +349,7 @@ def main() -> int:
     report["elapsed_seconds"] = round(report["ended_at"] - report["started_at"], 1)
     total: dict[str, float] = {}
     for probe in report["probes"].values():
-        for key in ("run", "first", "second"):
+        for key in ("run", "first", "second", "denied", "control"):
             for name, value in (probe.get(key, {}) or {}).get("usage", {}).items():
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     total[name] = total.get(name, 0) + value

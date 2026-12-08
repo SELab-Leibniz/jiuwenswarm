@@ -66,6 +66,63 @@ def read_api_key(path: Path = DEFAULT_KEY_FILE) -> str:
     return key
 
 
+def resolve_api_key(profile: ModelProfile, *, allow_environment: bool = False) -> str:
+    """The key the children will use, preferring the surrounding environment.
+
+    A trial on the evaluation platform has no key file to read: its run shell
+    loads a private file, exports the value as ``API_KEY`` and deletes the file
+    before the runner starts. Reading a path there would fail the run before the
+    model is ever called, so in that mode the ambient value wins and the key
+    file is only the local fallback.
+    """
+    if allow_environment:
+        ambient = os.environ.get(API_KEY_ENV, "").strip()
+        if ambient:
+            return ambient
+    return read_api_key(profile.key_file)
+
+
+def ambient_profile(*, model_name: str | None = None, api_base: str | None = None) -> ModelProfile:
+    """The connection the surrounding environment already describes.
+
+    The evaluation platform chooses the endpoint and the model for the whole
+    campaign and exports them as ``API_BASE`` / ``MODEL_NAME`` /
+    ``MODEL_PROVIDER`` / ``ENDPOINT_PROFILE``. PACT must not silently substitute
+    its own defaults there, or the arm would be scored against another model.
+    An explicit argument still wins over the environment.
+    """
+    chosen: dict[str, Any] = {}
+    for key, env_name in (("api_base", API_BASE_ENV), ("model_name", MODEL_NAME_ENV),
+                          ("client_provider", MODEL_PROVIDER_ENV),
+                          ("endpoint_profile", ENDPOINT_PROFILE_ENV)):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            chosen[key] = value
+    if api_base:
+        chosen["api_base"] = api_base
+    if model_name:
+        chosen["model_name"] = model_name
+    return ModelProfile(**chosen)
+
+
+def workspace_binding(path: Path, *, template: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A run document's ``workspace``, rebound to ``path``.
+
+    The platform binds its repository three ways (``cwd``, ``project_dir``,
+    ``trusted_dirs``). The Reviewer needs the same shape for its disposable
+    copy, never the worker's repository, so the keys are copied and the paths
+    are not.
+    """
+    binding: dict[str, Any] = {"cwd": str(path)}
+    if not template:
+        return binding
+    if template.get("project_dir"):
+        binding["project_dir"] = str(path)
+    if template.get("trusted_dirs"):
+        binding["trusted_dirs"] = [str(path)]
+    return binding
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModelProfile:
     """One connection shared by the worker and the Reviewer."""
@@ -101,6 +158,17 @@ class RunConfig:
     reviewer_model_name: str | None = None
     max_rounds: int = 24
     keep_review_dirs: bool = False
+    # Keep the surrounding JiuwenSwarm instance instead of dropping it. A trial
+    # runs against a data dir its own seed step prepared (full access, file
+    # guard off); dropping that would send every child to an unseeded instance.
+    preserve_instance: bool = False
+    # The run document's turn limit, applied to every child.
+    child_max_turns: int | None = None
+    # The run document's agent mode, applied to the worker. The Reviewer keeps
+    # the default mode, because it must be able to inspect and run checks.
+    worker_mode: str | None = None
+    # Which workspace keys the run document bound; see ``workspace_binding``.
+    workspace_template: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         validate_reviewer_mode(self.reviewer_mode)
@@ -110,6 +178,8 @@ class RunConfig:
             raise ConfigError("duration_seconds must be positive")
         if self.max_rounds < 1:
             raise ConfigError("max_rounds must be at least 1")
+        if self.child_max_turns is not None and self.child_max_turns < 1:
+            raise ConfigError("child_max_turns must be at least 1")
 
     @property
     def is_rlar(self) -> bool:
@@ -126,16 +196,22 @@ class RunConfig:
         return replace(self.profile, model_name=self.reviewer_model_name)
 
 
-def child_environment(profile: ModelProfile, api_key: str, *, role: str) -> dict[str, str]:
+def child_environment(profile: ModelProfile, api_key: str, *, role: str,
+                      preserve_instance: bool = False) -> dict[str, str]:
     """Build a child environment carrying the connection and the recursion guard.
 
-    ``PACT_ROLE`` marks the child so it can never start its own PACT run. An
-    inherited instance or config directory is dropped, so the child resolves the
-    packaged configuration and nothing a surrounding shell set.
+    ``PACT_ROLE`` marks the child so it can never start its own PACT run. By
+    default an inherited instance or config directory is dropped, so the child
+    resolves the packaged configuration and nothing a surrounding shell set.
+
+    ``preserve_instance`` keeps both, for the one case where the surrounding
+    instance is the intended one: inside an evaluation trial, whose seed step
+    prepared that data dir with full access and the file guard off.
     """
     if role not in ("worker", "reviewer"):
         raise ConfigError("role must be worker or reviewer")
-    env = {k: v for k, v in os.environ.items() if k not in _INHERITED_OVERRIDES}
+    dropped: tuple[str, ...] = () if preserve_instance else _INHERITED_OVERRIDES
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
     env.update(profile.connection_env(api_key))
     env["PACT_ROLE"] = role
     return env
