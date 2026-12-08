@@ -732,6 +732,7 @@ async def run_hosted(
     job: tuple[str, ...] = HOSTED_JOB,
     invocations: int = 1,
     before_invocation: Callable[[int, Any], None] | None = None,
+    after_invocations: Callable[[Any, Any], Any] | None = None,
 ) -> HostedRun:
     """Run the task through the hosted run-json entry with a scripted model.
 
@@ -740,6 +741,9 @@ async def run_hosted(
     same Work, with the options the entry built, while the arena still exists;
     the entry then publishes what the last invocation selected.
     ``before_invocation(number, controller)`` is called before each run.
+    ``after_invocations(runtime, state)`` is called once the last one returned,
+    with Core's runtime and the Work it left, while the arena still exists; the
+    state it returns is the one the run reports.
     """
     from jiuwenswarm.channels.process_cli.machine_io import OneShotWriter
     from jiuwenswarm.lh import cli
@@ -804,9 +808,11 @@ async def run_hosted(
             reports.append(json.loads(outcome.selection.read_text()))
             dispatches.append(worker.calls[before:])
         # Core's ledger lives in the arena, which is removed when the entry returns.
-        captured["state"] = WorkRuntime(options.workdir, worktree_root=options.worktree_root).read_work(
-            outcome.work_id
-        )
+        runtime = WorkRuntime(options.workdir, worktree_root=options.worktree_root)
+        state = runtime.read_work(outcome.work_id)
+        if after_invocations is not None:
+            state = after_invocations(runtime, state)
+        captured["state"] = state
         return outcome
 
     cli.load_plugin, cli.run_controller = load_plugin, run_controller

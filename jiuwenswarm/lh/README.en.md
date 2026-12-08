@@ -531,8 +531,13 @@ default the controller then runs a feedback stage:
   one that ignores it. A proposal is admitted only for a criterion this review
   independently reviewed, only when the obligation it quotes is wording that
   criterion itself states, only as a command the registration path accepts,
-  and only when it is not a command already registered for that criterion; at
-  most one per criterion and four in all.
+  only when it stands on its own instead of running a test file of the
+  project, and only when it is not a command already registered for that
+  criterion; at most one per criterion and four in all. A registered command
+  is known in both of its forms -- as its review returned it and as the
+  registration path runs it, which differ when a script declares Bash and is
+  handed to `/bin/bash` -- so repeating it in either form is refused before an
+  audit is paid for.
 - Quoting the requirement and running are not what admit such a command: a
   command can cite the wording of a real obligation and assert the opposite of
   what it promises, and then it fails on every implementation that honors the
@@ -549,19 +554,30 @@ default the controller then runs a feedback stage:
 - An approved proposal becomes an ordinary derived check of its criterion and
   is observed like every other one: it reaches the author only by failing in
   every run, and a later draft still has to repair it without breaking a check
-  that passes. A refused proposal, a reply that proposes nothing, and an
-  observation that passes also leave the delivered draft and the stop as they
-  were. The question is asked once per Work -- a recorded answer, a repeated
-  recovery, an exhausted admission and a reply without new public evidence all
-  end the stage instead of asking again. An approved observation is carried
-  into a later invocation of the same Work and registered there again, and only
-  while the carried approval still binds its own command bytes.
+  that passes. It is registered under a name no generated method can carry:
+  one generated reply holds at most 100 checks, so a review publishes `check1`
+  to `check100` for a criterion, and an added observation is named
+  `suite-ac<ordinal>-check101` and up. A review that carries or publishes one
+  more method for that criterion later therefore registers it under its own
+  name with its own command, next to the observation. A refused proposal, a
+  reply that proposes nothing, and an observation that passes also leave the
+  delivered draft and the stop as they were. The question is asked once per
+  Work -- a recorded answer, a repeated recovery, an exhausted admission and a
+  reply without new public evidence all end the stage instead of asking again.
+  An approved observation is carried into a later invocation of the same Work
+  and registered there again, and only while the carried approval still binds
+  its own command bytes.
 - Only `reproduced` and `inconsistent` checks are handed to the original
   author, for one turn. The prompt keeps the whole original requirement and
-  says that the checks cover only part of the criteria. A `reproduced` failure
-  quotes the output of one run; an `inconsistent` one quotes every run and says
-  that none of them is known to be the cause. `unreliable` and `environment`
-  checks are named only and are no ground for a change.
+  says that the checks cover only part of the criteria. When the subset holds
+  an observation the coverage question added, the prompt names that check and
+  says of it only what was done: the side that wrote the other checks proposed
+  it after the review closed, and a side that did not propose it audited that
+  one command against the original requirement and returned it unchanged. A
+  `reproduced` failure quotes the output of one run; an `inconsistent` one
+  quotes every run and says that none of them is known to be the cause.
+  `unreliable` and `environment` checks are named only and are no ground for a
+  change.
 - The author's turn uses the ordinary implementation admission, the original
   absolute deadline and the ordinary candidate save, and ends early enough for
   its draft to be observed twice before that deadline. The admission marker is

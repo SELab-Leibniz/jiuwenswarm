@@ -15,9 +15,12 @@ against the public contract, and turns only what comes back into evidence:
 * the question is asked from the frozen baseline and the public contract, never
   from the candidate, so an answer cannot be fitted to the draft in hand;
 * a proposal is admitted only for a criterion this review actually reviewed,
-  only with wording the criterion itself states, only as a command no
-  registration shell refuses, and only when it is not a command already
-  registered for that criterion;
+  only with wording the criterion itself states, only as a command the
+  registration path accepts, only when it is not a command already registered
+  for that criterion -- as its review returned it or as the registration path
+  runs it -- and only when it stands on its own: an existing project test
+  file, which the generation path admits only after the same call proved it
+  read it, says nothing about the obligation in question;
 * quoting the requirement and running are not enough. A command may cite the
   wording of a real obligation and assert the opposite of what it promises; it
   then fails on every correct implementation and passes on one that ignores
@@ -84,7 +87,6 @@ STATUSES = frozenset(
         "not_approved",
         "not_admitted",
         "call_failed",
-        "answer_unusable",
         "registration_failed",
         "unavailable",
     }

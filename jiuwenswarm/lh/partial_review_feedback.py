@@ -26,13 +26,15 @@ frozen baseline, for an observation they do not make (see
 command: a command can cite a real obligation and assert the opposite of what
 it promises, failing on every correct draft. So a side that did not propose it
 audits exactly those bytes and that expected result against the original public
-requirement, and only an approved command is registered. It is then run like
-every other check of the subset: it hands a failure to the author only by
-failing in every run, and it decides nothing by being proposed. A proposal
-nobody approved leaves the draft and the evidence already observed as they
-were. Everything else about the review is unchanged -- it stays incomplete, an
-unreviewed criterion stays unverified, and no criterion of this task gains or
-loses a requirement.
+requirement, and only an approved command is registered. It is registered
+under a name no generated method of its criterion can carry, so the method a
+review publishes when it completes later keeps every name and command of its
+own. It is then run like every other check of the subset: it hands a failure to
+the author only by failing in every run, and it decides nothing by being
+proposed. A proposal nobody approved leaves the draft and the evidence already
+observed as they were. Everything else about the review is unchanged -- it
+stays incomplete, an unreviewed criterion stays unverified, and no criterion of
+this task gains or loses a requirement.
 
 A later draft replaces the saved one only when a check that failed in every
 run now passes and every check that passed keeps passing. In every other case
@@ -132,6 +134,9 @@ _CRITERION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _MAX_COUNT = 1_000_000
 # The Goal Contract bounds one criterion's text; a carriage may not exceed it.
 _MAX_CRITERION_CHARS = 2000
+# Checks one generated criterion reply may carry, so the ids a complete review
+# publishes for a criterion are ``check1`` .. ``check100``.
+MAX_GENERATED_CHECKS_PER_CRITERION = 100
 
 
 def _digest(value: object) -> str:
@@ -572,6 +577,21 @@ def feedback_prompt(
         f"Explicit constraints:\n{json.dumps(list(state.constraints), ensure_ascii=False)}",
         f"Public failures in every run:\n{json.dumps(quoted, ensure_ascii=False, indent=2)}",
     ]
+    coverage = marker.get("coverage") if isinstance(marker.get("coverage"), dict) else {}
+    added = [name for name in (coverage.get("registered") or ()) if name in checks]
+    if added:
+        # The subset is not all one kind of check any more; say which is which,
+        # and say of the added ones only what was actually done to them.
+        lines[2:2] = [
+            f"These of them were added after that review closed: {json.dumps(sorted(added), ensure_ascii=False)}. "
+            "The side that wrote the others proposed each of them from the original requirement and the unmodified "
+            "baseline, as entering an obligation of an already reviewed criterion that its earlier commands do not "
+            "enter. Each was then audited on its own against the original requirement, by a side that did not "
+            "propose it and cannot see your draft, and is registered only because that audit returned its command "
+            "unchanged, byte for byte. Judge such a check against the original requirement below like every other "
+            "one, and say so if it asserts something the requirement does not state instead of changing working "
+            "behavior for it.",
+        ]
     if follow is not None:
         lines[1:1] = [
             "Your previous revision in this checkout was not delivered. In repeated runs on it, these checks "
@@ -827,7 +847,9 @@ class _Stage:
         Only a criterion whose wording the carriage states can be re-checked:
         the obligation has to come from the contract the method was reviewed
         against, never from this stage. An observation this stage itself added
-        is not one of the commands the method wrote.
+        is not one of the commands the method wrote. A command the registration
+        path hands to another shell is listed as its review returned it and as
+        it is registered, so repeating it in either form is no new observation.
         """
         definitions = {row["name"]: row for row in state.checks}
         criteria: dict[str, str] = {}
@@ -839,7 +861,12 @@ class _Stage:
             if name not in self.names or check.get("supplied") or type(text) is not str or not text.strip():
                 continue
             criteria[criterion] = text
-            commands.setdefault(criterion, []).append(definitions[name]["command"])
+            known = commands.setdefault(criterion, [])
+            # Both forms of the same method: what the review returned, and what
+            # Core actually runs after the registration path chose its shell.
+            for form in (check["command"], definitions[name]["command"]):
+                if form not in known:
+                    known.append(form)
             runs = observation["checks"].get(name, {}).get("runs", ())
             passes[criterion] = passes.get(criterion, 0) + sum(1 for run in runs if run.get("result") == "passed")
         return criteria, commands, passes
@@ -934,7 +961,10 @@ class _Stage:
         reviews: list[dict[str, Any]] = []
         for row in accepted:
             ordinal = index_of[row["criterion_id"]]
-            number = 2
+            # Above every number a generated criterion reply can carry, so a
+            # review that completes later still registers its own checks under
+            # their own names.
+            number = MAX_GENERATED_CHECKS_PER_CRITERION + 1
             while f"ac{ordinal}-check{number}" in taken:
                 number += 1
             identity = f"ac{ordinal}-check{number}"

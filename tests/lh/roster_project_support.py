@@ -87,6 +87,13 @@ ALTERNATIVE = (
     '    return text + " " + more.format(n=left)\n'
 )
 
+# Wrong for a condition one registered command does enter: no names give a
+# placeholder instead of an empty string. The overflow defect stays as well.
+EMPTY_IS_A_DASH = IGNORES_TEMPLATE.replace(
+    '    if len(names) <= limit:\n        return ", ".join(names)\n',
+    '    if len(names) <= limit:\n        return ", ".join(names) or "-"\n',
+)
+
 CRITERIA = {
     "export": "`summarize` is defined in `rosterkit.summary` and exported from `rosterkit`.",
     "joined": "At most `limit` names are joined with `, ` and returned.",
@@ -117,6 +124,19 @@ CHECKS = {
         "assert summarize(['ada', 'bo', 'cy'], 2) == 'ada, bo and 1 more'\n"
     ),
 }
+
+# The same reviewed method of the overflow criterion, written the way a method
+# that declares Bash is written. The registration path hands such a script to
+# /bin/bash, so the command Core holds is not the bytes its review returned.
+OVERFLOW_DECLARING_BASH = "set -euo pipefail\n" + CHECKS["overflow"]
+# A second method a review of the overflow criterion could publish beside the
+# first one: the default overflow text for more than one name left out.
+OVERFLOW_SECOND_METHOD = probe(
+    "from rosterkit import summarize\n"
+    "assert summarize(['ada', 'bo', 'cy', 'di'], 2) == 'ada, bo and 2 more'\n"
+)
+# What a review that could observe the branch would publish for that criterion.
+BRANCH_METHOD = "test \"$(git rev-parse --abbrev-ref HEAD)\" != main"
 
 # The observation the public contract supports and the checks above do not
 # make: the overflow branch entered with a caller-supplied ``more``.
