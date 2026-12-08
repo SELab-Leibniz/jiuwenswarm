@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from jiuwenswarm.pact import rlar_upstream
 from jiuwenswarm.pact.child import run_child
 from jiuwenswarm.pact.config import (
+    DEFAULT_KEY_FILE,
     REVIEWER_DENIED_TOOLS,
     ModelProfile,
     child_environment,
@@ -322,11 +323,12 @@ def main() -> int:
                         help="The evaluation platform's own jiuwenswarm_trial.py. The "
                              "trial-permissions probe seeds a data dir with it and is "
                              "skipped when it is not given")
+    parser.add_argument("--api-key-file", type=Path, default=DEFAULT_KEY_FILE)
     args = parser.parse_args()
     out = args.out.expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    profile = ModelProfile(model_name=args.model)
+    profile = ModelProfile(model_name=args.model, key_file=args.api_key_file.expanduser())
     api_key = read_api_key(profile.key_file)
     scratch = Path(tempfile.mkdtemp(prefix="pact-live-"))
     context = {"out": out, "scratch": scratch, "model": args.model,
