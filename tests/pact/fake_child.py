@@ -72,6 +72,8 @@ def main() -> int:
               "usage": step.get("usage", {"total_tokens": 10})}
     if "output_json" in step:
         result["output_json"] = step["output_json"]
+    if "error" in step:
+        result["error"] = step["error"]
     emit(result)
     return exit_code
 

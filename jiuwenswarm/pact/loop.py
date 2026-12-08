@@ -127,6 +127,42 @@ def require_reviewer_templates(config: RunConfig) -> None:
             f"jiuwenswarm/pact/templates as package data.") from None
 
 
+def worker_failure_reason(run: Any) -> str:
+    """Why a worker turn failed, in one line a report can show.
+
+    Without this the run reports only that the turn failed, and the cause stays
+    buried in the forwarded event stream: a run that stopped because the model
+    endpoint answered 402 reads exactly like a run that stopped because the
+    repository was unusable. The reviewer never runs in either case, so this is
+    the only place the reason can reach the caller.
+    """
+    result = run.result if isinstance(run.result, dict) else {}
+    error = result.get("error")
+    if isinstance(error, dict) and (error.get("message") or error.get("code")):
+        code = str(error.get("code") or "CHILD_ERROR")
+        message = str(error.get("message") or "").strip()
+        return f"{code}: {message}"[:600] if message else code
+    for event in reversed(run.events):
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        kinds = {event.get("event_type"), payload.get("event_type")}
+        if "chat.error" in kinds:
+            text = str(payload.get("error") or event.get("error") or "").strip()
+            if text:
+                return text[:600]
+    if run.timed_out:
+        return "the worker child exceeded its timeout"
+    detail = ""
+    if run.output_dir is not None:
+        path = Path(run.output_dir) / "stderr.log"
+        if path.is_file():
+            lines = [line.strip() for line
+                     in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                     if line.strip()]
+            detail = lines[-1][:300] if lines else ""
+    return (f"the worker child exited {run.exit_code} without a usable result"
+            + (f": {detail}" if detail else ""))
+
+
 def _worker_request(config: RunConfig, text: str, session_id: str | None, workspace: Path,
                     timeout: float) -> dict[str, Any]:
     """One worker turn.
@@ -190,6 +226,7 @@ def run_pact(
     }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     worker_session: str | None = None  # created by omission on the first turn
+    failure: str | None = None  # why a worker turn failed, for the caller's report
     usage: dict[str, Any] = {}
     next_input = WORKER_PROTOCOL.format(task=task_text)
     rounds = reviews = 0
@@ -227,6 +264,7 @@ def run_pact(
             if not worker.succeeded:
                 # A failed worker turn is not a reviewable candidate.
                 controller.finalize("worker_turn_failed")
+                failure = worker_failure_reason(worker)
                 break
 
             decision, state = controller.open_review()
@@ -257,7 +295,8 @@ def run_pact(
         outcome = LoopOutcome(
             status="independently_reviewed" if receipt_valid else (state.get("stop_reason") or state["phase"]),
             stop_reason=state.get("stop_reason"), rounds=rounds, reviews=reviews,
-            receipt_valid=receipt_valid, reviewer_completion_notes=notes, usage=usage)
+            receipt_valid=receipt_valid, reviewer_completion_notes=notes, usage=usage,
+            error=failure)
     (run_dir / "result.json").write_text(
         json.dumps(outcome.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return outcome

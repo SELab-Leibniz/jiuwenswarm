@@ -483,3 +483,46 @@ def test_a_mistyped_extra_args_is_reported_on_the_protocol(tmp_path, repo, extra
     assert result is not None, done.stdout[-1500:]
     assert result["error"]["code"] == "INVALID_ARGUMENTS"
     assert fragment in result["error"]["message"]
+
+
+# ------------------------------------- the reason a worker turn failed
+
+# Verbatim shape of the event the runtime emitted when the model endpoint
+# answered 402 in deepswe_subset build 37: the reason the run stopped was only
+# ever visible here, never in the terminal result line.
+BALANCE_ERROR = {
+    "event_type": "chat.error",
+    "error": ("[181001] model call failed, reason: openAI API async stream error: "
+              "APIStatusError: Error code: 402 - {'error': {'message': "
+              "'Insufficient Balance', 'type': 'insufficient_balance_error'}}"),
+}
+
+
+def test_a_failed_worker_turn_reports_why_it_failed(trial):
+    code, out, _calls = trial([{"role": "worker", "exit_code": 1, "status": "failed",
+                                "events": [{"event_type": "chat.error",
+                                            "payload": BALANCE_ERROR}],
+                                "usage": {"model_calls": 0}}])
+    result = read_result(out)
+    assert code == 3
+    assert result["pact"]["status"] == "worker_turn_failed"
+    assert result["pact"]["reviews"] == 0
+    # The cause must travel in the result line, which is all a report shows.
+    assert "402" in result["error"]["message"]
+    assert "Insufficient Balance" in result["error"]["message"]
+
+
+def test_a_child_error_object_is_preferred_over_the_event_stream(trial):
+    code, out, _calls = trial([{"role": "worker", "exit_code": 2, "status": "failed",
+                                "output_json": None,
+                                "events": [{"event_type": "chat.error",
+                                            "payload": BALANCE_ERROR}],
+                                "error": {"code": "SESSION_NOT_FOUND",
+                                          "message": "no such session"}}])
+    message = read_result(out)["error"]["message"]
+    assert "SESSION_NOT_FOUND" in message and "no such session" in message
+
+
+def test_a_silent_child_failure_still_names_the_exit_code(trial):
+    code, out, _calls = trial([{"role": "worker", "exit_code": 7, "status": "failed"}])
+    assert "exited 7" in read_result(out)["error"]["message"]
