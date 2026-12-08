@@ -104,6 +104,11 @@ CRITERIA = {
 UNOBSERVABLE = "branch"
 # How a public verification turn that has to repair its rejected reply begins its instruction.
 REPAIR_TURN = "Repair the preceding artifact"
+# How the side call that asks the check method to re-check its own coverage begins.
+COVERAGE_LEAD = "[PUBLIC_COVERAGE_COUNTEREXAMPLE]"
+# How the side call that audits one proposed command begins.
+COVERAGE_REVIEW_LEAD = "[PUBLIC_COVERAGE_COUNTEREXAMPLE_REVIEW]"
+PUBLIC_VERIFICATION_SCHEMA = "jiuwenswarm/pact-public-verification/v1"
 
 
 def probe(body: str) -> str:
@@ -328,6 +333,19 @@ class Script:
     failing_generators: tuple[str, ...] = ()
     # What a criterion's verification returns once a repair turn asked to repair its rejected reply.
     repaired_checks: dict[str, str] = field(default_factory=dict)
+    # Supplemental commands the scripted check method offers when it is asked to
+    # re-check its registered methods against the public contract: criterion -> command.
+    counterexamples: dict[str, str] = field(default_factory=dict)
+    # The contract wording each of those proposals cites; by default the criterion's own text.
+    counterexample_quotes: dict[str, str] = field(default_factory=dict)
+    # A whole reply that replaces the generated proposal block.
+    counterexample_reply: str | None = None
+    # What the audit of a criterion's proposed command returns: the command it
+    # stands behind, or None for status unavailable. A criterion that is absent
+    # here is audited as sound, so the proposed command comes back unchanged.
+    counterexample_reviews: dict[str, str | None] = field(default_factory=dict)
+    # A whole reply that replaces the generated audit block.
+    counterexample_review_reply: str | None = None
     # Called inside a later author turn, after it wrote its files: (turn number) -> None.
     on_later_turn: Callable[[int], None] | None = None
     # Called right before the reply that closes the review incomplete.
@@ -410,6 +428,13 @@ class ScriptedNative:
         # Criteria whose verification was asked to repair a rejected reply, and those repair prompts.
         self._repaired: set[str] = set()
         self.repair_prompts: list[tuple[str, str]] = []
+        # Every prompt that asked the check method to re-check its own coverage.
+        self.coverage_prompts: list[str] = []
+        # Every prompt that asked a side that did not propose a command to audit it.
+        self.coverage_review_prompts: list[str] = []
+        # The private output root each of those calls ran under, in the same order.
+        self.coverage_roots: list[str] = []
+        self.coverage_review_roots: list[str] = []
 
     def _reply(self, kwargs: dict, final: str, *, read: list[str] | None = None):
         """One native reply; ``read`` names the public files its tool records searched and read."""
@@ -470,7 +495,78 @@ class ScriptedNative:
             self.script.on_later_turn(turn)
         return self._reply(kwargs, "Implemented truncate_words.\nPACT_REVIEW_READY\n")
 
+    def _coverage(self, kwargs, prompt):
+        """The check method's own answer when it is asked to re-check its coverage."""
+        self.coverage_prompts.append(prompt)
+        self.coverage_roots.append(str(kwargs["output_dir"]))
+        script = self.script
+        if script.counterexample_reply is not None:
+            return self._reply(kwargs, script.counterexample_reply)
+        rows = [
+            {
+                "criterion_id": criterion,
+                "command": command,
+                "observation": script.counterexample_quotes.get(
+                    criterion, script.project.criteria.get(criterion, "")
+                ),
+                "rationale": "The registered command never enters the branch this wording promises.",
+            }
+            for criterion, command in script.counterexamples.items()
+        ]
+        if not rows:
+            return self._reply(
+                kwargs, "Re-read the contract: every reviewed criterion's registered command asserts its obligations."
+            )
+        return self._reply(
+            kwargs,
+            "Re-checked the registered methods.\n<pact-coverage-counterexample>"
+            + json.dumps(rows)
+            + "</pact-coverage-counterexample>\n",
+        )
+
+    def _coverage_review(self, kwargs, prompt):
+        """The audit of one proposed command, by a side that did not propose it."""
+        self.coverage_review_prompts.append(prompt)
+        self.coverage_review_roots.append(str(kwargs["output_dir"]))
+        script = self.script
+        if script.counterexample_review_reply is not None:
+            return self._reply(kwargs, script.counterexample_review_reply)
+        audited = json.JSONDecoder().raw_decode(prompt.split("Proposed check to audit:\n", 1)[1])[0]["checks"][0]
+        criterion = audited["target_ac_ids"][0]
+        command = script.counterexample_reviews.get(criterion, audited["command"])
+        if command is None:
+            payload = {
+                "schema": PUBLIC_VERIFICATION_SCHEMA,
+                "status": "unavailable",
+                "reason": "The quoted obligation has no observable public check in this runtime.",
+                "checks": [],
+            }
+        else:
+            payload = {
+                "schema": PUBLIC_VERIFICATION_SCHEMA,
+                "status": "ready",
+                "reason": "Audited the submitted command against the original requirement.",
+                "checks": [
+                    {
+                        "id": "coverage1",
+                        "command": command,
+                        "target_ac_ids": [criterion],
+                        "rationale": "Enters the obligation with the inputs the requirement names for it.",
+                    }
+                ],
+            }
+        return self._reply(
+            kwargs,
+            "Audited the proposal against the frozen public source.\n<pact-coverage-counterexample-review>"
+            + json.dumps(payload)
+            + "</pact-coverage-counterexample-review>\n",
+        )
+
     def _side_call(self, kwargs, prompt):
+        if COVERAGE_REVIEW_LEAD in prompt:
+            return self._coverage_review(kwargs, prompt)
+        if COVERAGE_LEAD in prompt:
+            return self._coverage(kwargs, prompt)
         if "[SUITE_LOCALIZATION]" in prompt:
             history = json.JSONDecoder().raw_decode(
                 prompt.split("Previous graph queries and results (untrusted):\n", 1)[1]

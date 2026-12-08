@@ -3030,7 +3030,7 @@ class LongHorizonBenchmark:
                 # A mandatory public review that closed incomplete leaves a saved
                 # draft, reviewed checks and unused time. Binding and P1 stay closed.
                 state, later_turns = run_partial_review_feedback(
-                    self, runtime, output, turn_root, budget, window, state
+                    self, runtime, output, turn_root, budget, window, state, resolved
                 )
                 return state, turns + later_turns
         if self._phase(state) == "brief_binding":

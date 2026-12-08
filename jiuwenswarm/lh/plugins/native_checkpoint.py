@@ -1385,6 +1385,11 @@ class NativeStageRunner:
                         "command": check.command,
                         "criterion_index": index,
                         "criterion_id": criterion.id,
+                        # The wording this check was reviewed against. The Core
+                        # contract of a suite Work carries one synthesized
+                        # criterion, so the obligation a controller may hold a
+                        # method to is only here.
+                        "criterion_text": criterion.text,
                     }
                 )
         return tuple(checks)

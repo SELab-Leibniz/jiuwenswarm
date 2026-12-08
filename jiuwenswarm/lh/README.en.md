@@ -519,6 +519,43 @@ default the controller then runs a feedback stage:
   characters is compared from its first complete line when it has one; a cut
   single line is compared as it is. Raw output bytes need not be equal, and two
   different assertions that both exit with 1 are not the same failure.
+- The first observation in which every registered check passes on the draft
+  this invocation would deliver is the decision point of the subset, whether
+  that draft is the saved one or one a feedback turn repaired. There the side
+  that wrote those commands is asked once -- from the public contract and the
+  frozen baseline, never from the candidate -- whether a reviewed criterion
+  states an obligation none of its registered commands enters. A criterion can
+  name two conditions and promise what holds when they meet; a command that
+  enters the interface with one of them unsatisfied asserts the other case
+  instead and passes both on an implementation that honors the promise and on
+  one that ignores it. A proposal is admitted only for a criterion this review
+  independently reviewed, only when the obligation it quotes is wording that
+  criterion itself states, only as a command the registration path accepts,
+  and only when it is not a command already registered for that criterion; at
+  most one per criterion and four in all.
+- Quoting the requirement and running are not what admit such a command: a
+  command can cite the wording of a real obligation and assert the opposite of
+  what it promises, and then it fails on every implementation that honors the
+  promise. So each admitted proposal is audited by a side that did not propose
+  it -- its own stage, its own session, the frozen baseline, no candidate --
+  against the original requirement, under the instructions the independent
+  review of a generated public method is held to, and that audit returns the
+  command it stands behind. Only bytes it returned unchanged, as the
+  registration path reads them, are approved, and the approval is recorded
+  bound to exactly those bytes. An audit that corrects the command, finds the
+  obligation unobservable, answers unusably or cannot be made leaves the
+  registered subset, the delivered draft and the evidence already observed
+  exactly as they were, and nothing reaches the author.
+- An approved proposal becomes an ordinary derived check of its criterion and
+  is observed like every other one: it reaches the author only by failing in
+  every run, and a later draft still has to repair it without breaking a check
+  that passes. A refused proposal, a reply that proposes nothing, and an
+  observation that passes also leave the delivered draft and the stop as they
+  were. The question is asked once per Work -- a recorded answer, a repeated
+  recovery, an exhausted admission and a reply without new public evidence all
+  end the stage instead of asking again. An approved observation is carried
+  into a later invocation of the same Work and registered there again, and only
+  while the carried approval still binds its own command bytes.
 - Only `reproduced` and `inconsistent` checks are handed to the original
   author, for one turn. The prompt keeps the whole original requirement and
   says that the checks cover only part of the criteria. A `reproduced` failure
@@ -575,9 +612,11 @@ the private output directory and to `long_horizon.partial_review_feedback` in
 `selection.json`. When the stage ran, `lh.finished` gains a
 `partial_review_feedback` block of counts and closed labels only: `status`,
 `stop`, `reviewed_checks`, `rounds`, `rounds_selected`, `selected`
-(`first_draft` or `later_draft`) and the six class counts of the first and of
-the selected draft. It carries no check name, command, output, path or model
-text, and is omitted when the stage did not run.
+(`first_draft` or `later_draft`), the six class counts of the first and of the
+selected draft -- each over the subset that was registered when that draft was
+observed -- and `coverage_checks`: how many approved observations the coverage
+question added, present only when it added one. It carries no check name,
+command, output, path or model text, and is omitted when the stage did not run.
 
 `--no-partial-review-feedback` switches the stage off and keeps the earlier
 behavior. The opt-out is bound to the frozen input; with the default on, frozen

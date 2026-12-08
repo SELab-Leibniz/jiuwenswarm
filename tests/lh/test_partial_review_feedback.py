@@ -491,12 +491,14 @@ async def test_only_checkpoints_that_still_prove_themselves_yield_checks(tmp_pat
     await reviewer.generate_public_verification("full prompt", acceptance_criteria=criteria)
 
     rows = reviewer.reviewed_public_checks("full prompt", criteria)
+    # Each row names its criterion and the wording the method was reviewed against.
     assert rows == tuple(
         {
             "id": f"ac{index}-check1",
             "command": "python3 -m pytest tests/test_api.py",
             "criterion_index": index,
             "criterion_id": f"ac{index}",
+            "criterion_text": f"Criterion {index}",
         }
         for index in (1, 2, 3)
     )
