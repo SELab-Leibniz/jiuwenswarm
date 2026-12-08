@@ -22,8 +22,10 @@ from pathlib import Path
 import time
 from typing import Any
 
+from jiuwenswarm.pact import rlar, rlar_upstream
 from jiuwenswarm.pact.child import PROCESS_CLEANUP_RESERVE_SECONDS, ChildError, run_child
 from jiuwenswarm.pact.config import (
+    ConfigError,
     RunConfig,
     child_environment,
     resolve_api_key,
@@ -100,6 +102,31 @@ def _observer(usage: dict[str, Any], event_sink: Callable[[dict], None] | None,
     return observe
 
 
+def require_reviewer_templates(config: RunConfig) -> None:
+    """Fail before a worker round when the reviewer's templates are missing.
+
+    The RLAR prompts, schema and skill are data files rather than modules, so an
+    installed package whose ``package-data`` does not name them imports cleanly
+    and only fails at the first review. Checking here turns a wasted worker turn
+    and a host error into an immediate, legible configuration failure.
+    """
+    if not config.is_rlar:
+        return
+    directory = (rlar_upstream.TEMPLATE_DIR if config.uses_upstream_prompt
+                 else rlar.TEMPLATE_DIR)
+    try:
+        if config.uses_upstream_prompt:
+            rlar_upstream.load_pinned(directory)
+        else:
+            json.loads((directory / "prompt-texts.json").read_text(encoding="utf-8"))
+            (directory / "review-notes.SKILL.md").read_text(encoding="utf-8")
+    except OSError as error:
+        raise ConfigError(
+            f"the {config.reviewer_mode} reviewer templates are not installed under "
+            f"{directory}: {type(error).__name__}. A packaged build must ship "
+            f"jiuwenswarm/pact/templates as package data.") from None
+
+
 def _worker_request(config: RunConfig, text: str, session_id: str | None, workspace: Path,
                     timeout: float) -> dict[str, Any]:
     """One worker turn.
@@ -140,6 +167,7 @@ def run_pact(
     speaking the machine protocol can forward the transcript.
     """
     workspace = Path(workspace).resolve()
+    require_reviewer_templates(config)
     run_dir = Path(run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     api_key = resolve_api_key(config.profile, allow_environment=config.preserve_instance)

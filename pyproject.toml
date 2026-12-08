@@ -171,6 +171,9 @@ jiuwenswarm = [
     "channels/web/frontend/dist/**/*",
     "channels/web/frontend/dist/*",
     "agents/harness/common/rsi/harness_config.yaml",
+    # PACT 的 reviewer 提示与 schema 是运行期读取的数据文件
+    "pact/templates/**/*",
+    "pact/templates/*",
     # config / env 模板放在 resources 目录
     "resources/**/*",
     "resources/*",

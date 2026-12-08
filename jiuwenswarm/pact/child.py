@@ -94,9 +94,27 @@ def _stop_group(pgid: int, grace: float = 2.0) -> None:
         pass
 
 
+# The console script an installed runtime exposes next to its interpreter.
+PROCESS_CLI_SCRIPT = "jiuwenswarm-process"
+
+
 def process_cli_command() -> list[str]:
-    """Prefer the installed console script; fall back to the module."""
-    return [sys.executable, "-m", "jiuwenswarm.channels.process_cli.main"]
+    """Prefer the installed console script; fall back to the module.
+
+    This is not a cosmetic preference. ``python -m`` puts the child's working
+    directory first on ``sys.path``, and that directory is the repository under
+    test. A repository with a top-level module named like one the runtime
+    imports (``logging.py``, ``json.py``, ``queue.py``, ...) shadows it, and the
+    child dies during startup without ever reaching the model, so the worker
+    makes no edits and the run yields an empty candidate. The platform's own
+    invocation goes through the console script and is unaffected, which would
+    make the failure look like a PACT-only defect. ``-P`` gives the fallback the
+    same protection wherever the script is absent.
+    """
+    script = Path(sys.executable).with_name(PROCESS_CLI_SCRIPT)
+    if script.is_file() and os.access(script, os.X_OK):
+        return [str(script)]
+    return [sys.executable, "-P", "-m", "jiuwenswarm.channels.process_cli.main"]
 
 
 def run_child(
