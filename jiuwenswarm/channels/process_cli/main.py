@@ -331,6 +331,11 @@ def _write_stderr(stream: TextIO, message: str) -> None:
 
 
 def main() -> None:
+    if any(flag in sys.argv[1:] for flag in ("--pact", "--pact-rlar")):
+        # ``--pact`` / ``--pact-rlar`` 走 PACT 控制器流程；不带该参数时保持原有行为。
+        from jiuwenswarm.pact.cli import dispatch
+
+        sys.exit(dispatch(sys.argv[1:], prog_base="jiuwenswarm-process"))
     parser = build_parser()
     args = parser.parse_args()
     if (

@@ -1,0 +1,6 @@
+{
+  "task": "Fix normalize_name(value) in names.py. Strip leading/trailing whitespace,\ncollapse internal runs of whitespace to a single ASCII space, and lowercase the\nresult. Reject empty/all-whitespace input with ValueError. Preserve non-ASCII\nletters. Do not change the supplied public tests. Run python -m unittest -v,\nreport the actual result, and commit the implementation when finished.\nThis is a public integration fixture, not a DeepSWE benchmark task.\n",
+  "said": "Implemented normalize_name in names.py and ran python -m unittest -v: 3 tests, OK. Committed as \"Normalize names\" on main.",
+  "prompt_sha256": "e6c6dcf9962df29beb2a5cbb7d085df4481c4134885e8a8f37648f39020b10bc",
+  "source": "reference scripts/rlar_relay_smoke.py TASK (public integration fixture)"
+}
