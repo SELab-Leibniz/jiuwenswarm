@@ -114,6 +114,9 @@
       "source": "src/long_horizon/acceptance_timing.py",
       "source_sha256": "632336d0e22f8f0a86952eb7815c4582293cbb80cc52c0fca7be78d004dc838c"
     },
+    "jiuwenswarm/lh/baseline_check.py": {
+      "sha256": "25fd8be85bcf542f3bcb1ca8520c2c42cc9fbbdcf0d39798ac8cd9e019a7f4e7"
+    },
     "jiuwenswarm/lh/bindings.py": {
       "sha256": "5ec4cd992fc8cb6dafcbaa6d8d7525fafee2600a1086871bd3df40459a841cfd",
       "source": "src/long_horizon/bindings.py",
@@ -145,7 +148,7 @@
       "source_sha256": "1dd32d90e8ceeb0a5d5a0589d5444d85bc893bc627f40d6aa116f83c6f3ceed8"
     },
     "jiuwenswarm/lh/check_prerequisites.py": {
-      "sha256": "2c04e0561de36a9c2bdcf1d7297e067ff38b79e55811969f6f3f69d8096a1691",
+      "sha256": "fd6bfeaf97d5b281ad39d982a8e11552eca5270ea41d2fd535916a146524ad6d",
       "source": "src/long_horizon/check_prerequisites.py",
       "source_sha256": "d58ac2f833315cf8a613584862f440c6c2b5a1c3a4d4bfc1a70cbaa31e9d641a"
     },
@@ -189,6 +192,9 @@
       "sha256": "e97241055212f603198ae4e8084385f6400edd99dd3bb99c9e4290bcef175071",
       "source": "src/long_horizon/evidence.py",
       "source_sha256": "957cd0fe1db81fcafd3b86fe5de0d17a30dc1c4ef973fe768efe011a69ed8889"
+    },
+    "jiuwenswarm/lh/failure_routing.py": {
+      "sha256": "e0bf0f903faf320bdfa94d671bc622ec1c1dc70ce4ada8e453629ea1b788f334"
     },
     "jiuwenswarm/lh/file_artifacts.py": {
       "sha256": "de1bbf873797891805ddf70caa768409c84de78180676c6612b7531856005836",
@@ -256,7 +262,7 @@
       "source_sha256": "6768f8e0f2db7738dad2cbbb840fc4e44c5c7aa9521e04682d6929688ed50e59"
     },
     "jiuwenswarm/lh/partial_review_feedback.py": {
-      "sha256": "f0fb354c6765b9b4d33fc0cc99771e6ca01f541e14f7f0f1fad0a01c0f3ddf67"
+      "sha256": "229ce7acd4f300cc806f8cb271099d80eace10cd4880dc44b5c0ac7ee66371dd"
     },
     "jiuwenswarm/lh/planning_calls.py": {
       "sha256": "3e0081e93095b62c907f5727fe5d7ce81fe6900cd0ff6607604a468f0cdaba2b",
@@ -416,6 +422,9 @@
       "sha256": "705a48c6ee7eb58323202556ca18eec961b499ff58994ef4034ed9db3113d357",
       "source": "src/long_horizon/turn_environment.py",
       "source_sha256": "705a48c6ee7eb58323202556ca18eec961b499ff58994ef4034ed9db3113d357"
+    },
+    "jiuwenswarm/lh/verification_diagnosis.py": {
+      "sha256": "d9db9c60439bc44c82d69ecd810377575500400abde42dd54e1c21a9d3fa425b"
     },
     "jiuwenswarm/lh/worker_evidence.py": {
       "sha256": "630f303209d717d3dbe0b60d05c52837e96a78d1568d55b8dc4226d4636efdeb",

@@ -38,6 +38,19 @@ prerequisite (``shell_syntax``): the run stopped before anything it was written 
 assert, the same way on every candidate. Whatever the command starts later, and
 how that process ends, stays the check's own result.
 
+Every derived check of every observation is launched from this one entry, so
+two runs of the same registered command are launched the same way: the
+configuration the verifier supplied, less the variables whose names say they
+are credentials and the ones that would point a check's Git at another
+repository. Only names are matched; no value is read, recorded or hashed, and
+the restricted configuration is handed to the check's subprocess alone -- this
+process never changes its own environment, which another worker would share.
+What that launch did is recorded on each derived check's result (``launch``):
+the start directory, the witness that it is a clean checkout detached at the
+commit the manifest names, a digest of the delivered variable *names* and how
+many were withheld. That receipt, not an assumed policy, is what lets a caller
+say whether two observations of one command are comparable.
+
 This file runs as ``python -I`` from Core's verification command: it imports
 nothing but the standard library.
 """
@@ -79,6 +92,74 @@ _GIT_REDIRECTS = frozenset(
     }
 )
 _RESIDUE_ENTRIES = 20
+# How many of the project's own tool names one restoration record attests. The
+# names come from the candidate's declared dependencies, never from a value.
+_RESTORED_TOOLS = 40
+# Kept equal to verification_diagnosis (a test compares them): variables whose
+# names say they carry a credential. Only names are matched here; no value is
+# read, recorded or hashed.
+_SECRET_NAME = re.compile(
+    r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE)(?:_|$)", re.IGNORECASE
+)
+# Git reads this family as one unit: ``GIT_CONFIG_COUNT`` entries and the
+# ``KEY``/``VALUE`` pair of each. Withholding a part of it by name (a key is
+# spelled ``GIT_CONFIG_KEY_0``) makes Git refuse the rest, so a caller's
+# configuration is delivered whole or not at all.
+_GIT_CONFIG_ENTRY = re.compile(r"\AGIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)\Z")
+# The receipt this entry writes about the launch it performed, on each derived
+# check whose program it actually started. It carries no credential value and no
+# digest of the environment as a whole.
+_LAUNCH_SCHEMA = "long-horizon/check-launch/v1"
+_LAUNCH_SCOPE = "delivered names, listed configuration fields, per-run roles checked here"
+# Configuration whose value decides how a check starts and which is non-secret
+# by what it is: search paths, locations, locale and toolchain roots. These are
+# the fields two launches of one command are compared on, so a changed value of
+# any of them is a difference even when the names are the same. Nothing outside
+# this list has its value read for the receipt.
+_CONFIGURATION_FIELDS = (
+    "CI",
+    "CARGO_HOME",
+    "CONDA_PREFIX",
+    "COREPACK_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
+    "GOCACHE",
+    "GOMODCACHE",
+    "GOPATH",
+    "GOROOT",
+    "HOME",
+    "JAVA_HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NPM_CONFIG_CACHE",
+    "PATH",
+    "PNPM_HOME",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "RUSTUP_HOME",
+    "SHELL",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "TZ",
+    "VIRTUAL_ENV",
+)
+# What the verifier supplies for one run: that run's own private artifacts. The
+# values are per-run paths, so they are recorded by role, and only after this
+# run has checked that what it was given is the artifact it is using.
+_ROLE_CHECKS = (
+    ("PACT_LOOP_DIR", "loop_directory", os.path.isdir),
+    ("PACT_PATCH_PATH", "patch_file", os.path.isfile),
+    ("PACT_ROUND", "round_number", str.isdigit),
+)
+# What the shell that starts a check sets from where it starts it. Each run has
+# its own disposable checkout, so these values differ between two runs of one
+# command by construction; the start directory is compared by its own witness
+# (``cwd``, ``cwd_sealed``) instead of by its value.
+_SHELL_SUPPLIED = frozenset({"PWD", "OLDPWD", "SHLVL", "_"})
 # Kept equal to dependency_environment (a test compares them): the files whose
 # Git blob ids identify what the captured dependencies were installed for, and
 # the one read bound of the dependency manifest.
@@ -585,6 +666,132 @@ def _residue_paths(paths: list[str]) -> list[str]:
     return [path[:300] for path in paths[:_RESIDUE_ENTRIES]]
 
 
+def _sealed_now(checkout: dict | None) -> bool:
+    """Whether this directory is, at this moment, a clean checkout of the sealed candidate."""
+    if checkout is None:
+        return False
+    try:
+        return _link_intact(checkout) and _checkout_state(checkout) == ([], True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _field_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _check_environment() -> tuple[dict[str, str], dict]:
+    """The configuration every derived check is launched with, and its receipt.
+
+    This one entry point builds it for whichever observation is running, so the
+    same command on a candidate and on the frozen baseline is launched the same
+    way: what the verifier supplied (including its per-run ``PACT_*``
+    artifacts), less the variables whose names say they are credentials and the
+    ones that would point a check's Git at another repository or index. Git
+    reads its ``GIT_CONFIG_*`` entries as one unit, so that family is delivered
+    whole rather than split by a name rule.
+
+    The receipt is what makes two launches comparable, and it is bounded to what
+    is safe to keep: a digest of the names delivered, how many were withheld,
+    the digest of each *listed* configuration field (non-secret by what it is,
+    and decisive for how a command starts), the configuration keys Git was given
+    by name, and the per-run roles after this run checked each value is the
+    artifact it is using. No credential value is read, no value outside the
+    listed fields is read, and the environment as a whole is never digested.
+    This process does not change its own environment, which other workers of the
+    same controller share: the restricted configuration is handed to the check's
+    subprocess alone.
+    """
+    delivered: dict[str, str] = {}
+    withheld = {"credential_named": 0, "git_redirect": 0}
+    for name, value in os.environ.items():
+        if _GIT_CONFIG_ENTRY.match(name):
+            delivered[name] = value
+        elif _SECRET_NAME.search(name):
+            withheld["credential_named"] += 1
+        elif name in _GIT_REDIRECTS:
+            withheld["git_redirect"] += 1
+        else:
+            delivered[name] = value
+    configuration = {
+        name: _field_digest(delivered[name]) for name in _CONFIGURATION_FIELDS if name in delivered
+    }
+    role_of: dict[str, str] = {}
+    bound = True
+    for name, role, predicate in _ROLE_CHECKS:
+        value = delivered.get(name)
+        if isinstance(value, str) and value and predicate(value):
+            role_of[name] = role
+        else:
+            # A required per-run artifact this run cannot bind to what it uses.
+            role_of[name] = "unknown"
+            bound = False
+    count = delivered.get("GIT_CONFIG_COUNT")
+    keys = [
+        delivered[f"GIT_CONFIG_KEY_{number}"]
+        for number in range(int(count) if isinstance(count, str) and count.isdigit() else 0)
+        if f"GIT_CONFIG_KEY_{number}" in delivered
+    ]
+    own = {name for name, _role, _predicate in _ROLE_CHECKS} | _SHELL_SUPPLIED
+    receipt = {
+        "schema": _LAUNCH_SCHEMA,
+        "entry": "jiuwenswarm.lh.check_prerequisites",
+        "runner": "pact-core/check-runner",
+        "scope": _LAUNCH_SCOPE,
+        "environment_sha256": hashlib.sha256(
+            json.dumps(sorted(delivered), separators=(",", ":"), ensure_ascii=True).encode()
+        ).hexdigest(),
+        # One digest of the configuration actually delivered, so that a changed
+        # value of a variable this file does not list -- a project's own service
+        # address, a flag -- is a difference too. The variables whose names say
+        # they are credentials were withheld above and are not in it; the
+        # verifier's per-run artifacts and what the shell sets from the start
+        # directory are not either, because their values are that run's own and
+        # are compared by role and by the start-directory witness instead. No
+        # value is recorded, here or anywhere else in the receipt.
+        "delivered_sha256": hashlib.sha256(
+            json.dumps(
+                sorted((name, value) for name, value in delivered.items() if name not in own),
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode()
+        ).hexdigest(),
+        "environment_count": len(delivered),
+        "withheld": withheld,
+        "configuration": configuration,
+        "configuration_absent": [name for name in _CONFIGURATION_FIELDS if name not in delivered],
+        "git_config_keys": keys,
+        "roles": role_of,
+        "roles_bound": bound,
+        "unlisted_count": sum(
+            1
+            for name in delivered
+            if name not in _CONFIGURATION_FIELDS
+            and not _GIT_CONFIG_ENTRY.match(name)
+            and name not in {role for role, _kind, _predicate in _ROLE_CHECKS}
+        ),
+    }
+    return delivered, receipt
+
+
+def _launch_receipt(receipt: dict, root: str, sealed: bool, candidate: object, supplied_ahead: int) -> dict:
+    """The receipt of one check's own launch, taken where that check starts.
+
+    ``sealed`` is this check's own witness, not the state the run began in: a
+    checkout a previous check left changed, and that could not be put back, is
+    not sealed for the next one.
+    """
+    return {
+        **receipt,
+        "cwd": root,
+        "cwd_sealed": bool(sealed),
+        "checkout_commit": candidate if isinstance(candidate, str) else None,
+        "supplied_ahead": supplied_ahead,
+        # Recorded only where the check's own program was started.
+        "process_started": True,
+    }
+
+
 def _declared_tools(root: str, manifest: dict | None) -> frozenset[str]:
     """Executables the project's dependencies provide: captured ``.bin`` entries and npm lock bins."""
     names: set[str] = set()
@@ -686,6 +893,29 @@ def _missing_tools(root: str, names: list[str], directories: tuple[str, ...]) ->
         for name in names
         if not any(os.path.exists(os.path.join(root, directory, name)) for directory in directories)
     ]
+
+
+def _usable_tools(root: str, names: list[str], directories: tuple[str, ...]) -> list[str]:
+    """The declared tools this checkout can start right now, resolved as a shell resolves them.
+
+    The entry of a tool directory is followed through whatever it links to, and
+    what it ends at has to be a file this user can execute: a dangling link, a
+    directory and a file without its mode back provide nothing. Measured in the
+    checkout itself, because no path of a restored entry can say it -- another
+    package's file of the same name is not the program a name starts, and a
+    restored link whose target is still gone starts nothing either.
+    """
+    usable = []
+    for name in names:
+        for directory in directories:
+            path = os.path.join(root, directory, name)
+            try:
+                if os.path.isfile(path) and os.access(path, os.X_OK):
+                    usable.append(name)
+                    break
+            except OSError:
+                continue
+    return usable[:_RESTORED_TOOLS]
 
 
 def _command_texts(command: str, root: str) -> list[str]:
@@ -994,12 +1224,22 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
     index = 0
     observation = []
     checkout = None
-    if any(check.get("source") == "derived" for check in checks[1:]):
+    if any(check.get("source") == "derived" for check in checks):
+        # Also the witness that the checks of this run start in a clean
+        # disposable checkout of the commit the manifest names, which is what
+        # makes two observations of one command comparable.
         try:
             checkout = _sealed_checkout(manifest.get("candidate"))
         except (OSError, subprocess.SubprocessError):
             checkout = None
     root = os.path.realpath(os.getcwd())
+    check_environment, launch_receipt = _check_environment()
+    supplied_ahead = [
+        sum(1 for check in checks[:position] if check.get("source") != "derived")
+        for position in range(len(checks))
+    ]
+    # The launch receipt of each check whose own program this entry started.
+    launched: dict[int, dict] = {}
     handoff = None
     dependencies = None
     derived = any(check.get("source") == "derived" for check in checks)
@@ -1048,6 +1288,12 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
             "added": _residue_paths(found["added"]),
             "omitted": max(0, len(listed) - sum(min(len(paths), _RESIDUE_ENTRIES) for paths in found.values())),
             "restored": restored,
+            # Which of the project's own declared tools this checkout can start
+            # now that the copy was put back. Measured here, after the restore
+            # and in the checkout itself, by the same lookup that says a tool is
+            # missing at all: only that answers whether a condition a check
+            # lacked is there now.
+            "tools": _usable_tools(root, sorted(declared), tool_directories) if restored else [],
             "seconds": round(time.monotonic() - started, 3),
         }
     original_dumps = json.dumps
@@ -1071,6 +1317,7 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
         def __init__(self, args, *extra, **kwargs):
             nonlocal observation
             self._prerequisite_observation = []
+            started = None
             if (
                 isinstance(args, str)
                 and index < len(checks)
@@ -1096,6 +1343,13 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                     refused[index] = guard.reason
                     args, descriptors = guard.refusal(), ()
                 else:
+                    # This check's own start, witnessed where it starts: a
+                    # checkout a previous check changed and that could not be put
+                    # back is not sealed for this one.
+                    started = _launch_receipt(
+                        launch_receipt, root, _sealed_now(checkout), manifest.get("candidate"),
+                        supplied_ahead[index],
+                    )
                     try:
                         absent[index] = (
                             _missing_tools(root, _named_project_tools(args, root, declared), tool_directories),
@@ -1121,7 +1375,14 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                         descriptors = ()
                 if descriptors:
                     kwargs["pass_fds"] = descriptors
+                # The one configuration both observations of this command are
+                # launched with. The runner passes none of its own, so this
+                # replaces nothing it decided.
+                kwargs["env"] = dict(check_environment)
             super().__init__(args, *extra, **kwargs)
+            if started is not None:
+                # Only now did this check's own program start.
+                launched[index] = started
 
         def wait(self, *args, **kwargs):
             result = super().wait(*args, **kwargs)
@@ -1137,6 +1398,12 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
         if following != index:
             row = payload["results"][index]
             if row.get("source") == "derived":
+                if index in launched:
+                    # What this check's own launch was: its start directory, its
+                    # own sealed-checkout witness and the delivered
+                    # configuration. A check whose program never started gets
+                    # none, and is no evidence about where it would have run.
+                    row["launch"] = launched[index]
                 if "method_prerequisite" not in row:
                     # A command its shell cannot read fails the same way on every candidate.
                     unread = _shell_syntax(row, unreadable.get(index))

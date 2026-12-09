@@ -108,6 +108,8 @@ REPAIR_TURN = "Repair the preceding artifact"
 COVERAGE_LEAD = "[PUBLIC_COVERAGE_COUNTEREXAMPLE]"
 # How the side call that audits one proposed command begins.
 COVERAGE_REVIEW_LEAD = "[PUBLIC_COVERAGE_COUNTEREXAMPLE_REVIEW]"
+# How the side call that asks where one recorded public failure belongs begins.
+ROUTING_LEAD = "[PUBLIC_FAILURE_ROUTING]"
 PUBLIC_VERIFICATION_SCHEMA = "jiuwenswarm/pact-public-verification/v1"
 
 
@@ -346,6 +348,13 @@ class Script:
     counterexample_reviews: dict[str, str | None] = field(default_factory=dict)
     # A whole reply that replaces the generated audit block.
     counterexample_review_reply: str | None = None
+    # The route the scripted reviewer returns for one failing check when it is
+    # asked where that failure belongs: check name -> one of the product's
+    # routes. A check that is absent is read from the public contract the prompt
+    # carries (see ``_routing``), never from the name of the task or the check.
+    routes: dict[str, str] = field(default_factory=dict)
+    # A whole reply that replaces the generated routing block.
+    routing_reply: str | None = None
     # Called inside a later author turn, after it wrote its files: (turn number) -> None.
     on_later_turn: Callable[[int], None] | None = None
     # Called right before the reply that closes the review incomplete.
@@ -435,6 +444,10 @@ class ScriptedNative:
         # The private output root each of those calls ran under, in the same order.
         self.coverage_roots: list[str] = []
         self.coverage_review_roots: list[str] = []
+        # Every prompt that asked where a recorded public failure belongs, and
+        # the private output root of each of those calls.
+        self.routing_prompts: list[str] = []
+        self.routing_roots: list[str] = []
 
     def _reply(self, kwargs: dict, final: str, *, read: list[str] | None = None):
         """One native reply; ``read`` names the public files its tool records searched and read."""
@@ -562,7 +575,101 @@ class ScriptedNative:
             + "</pact-coverage-counterexample-review>\n",
         )
 
+    def _routing(self, kwargs, prompt):
+        """Where the scripted reviewer places each failure it is asked about.
+
+        Only what the question carries decides it: the wording of the check's
+        own criterion and the failure the runner recorded. When the criterion
+        promises the result the assertion expected, the failure is the
+        implementation's; when its wording says nothing about that result, the
+        command asserts more than the requirement states. The task, the
+        criterion id and the check name decide nothing here.
+        """
+        self.routing_prompts.append(prompt)
+        self.routing_roots.append(str(kwargs["output_dir"]))
+        if self.script.routing_reply is not None:
+            return self._reply(kwargs, self.script.routing_reply)
+        # The prompt carries guidance after the question's own JSON.
+        rows = json.JSONDecoder().raw_decode(prompt.split("Failing public checks:\n", 1)[1])[0]
+        contract = json.JSONDecoder().raw_decode(prompt.split("Original requirement:\n", 1)[1])[0]
+        requirement = str(contract.get("goal") or "")
+
+        def obligation(criterion: str) -> str:
+            """The requirement's own wording for this criterion, or the criterion's.
+
+            A reading cites the public requirement where it says the same thing;
+            a criterion generated from it is only a clue to it.
+            """
+            words = {word for word in re.findall(r"[\w`']+", criterion.casefold()) if len(word) > 3}
+            clauses = [piece.strip() for piece in re.split(r"(?<=[.;])\s+", requirement) if piece.strip()]
+            scored = sorted(
+                (
+                    (len(words & {w for w in re.findall(r"[\w`']+", clause.casefold()) if len(w) > 3}), clause)
+                    for clause in clauses
+                ),
+                key=lambda item: item[0],
+            )
+            best = scored[-1] if scored else (0, "")
+            return best[1] if best[0] >= 3 else criterion
+        answers = []
+        for row in rows:
+            observed = row.get("observed") or {}
+            recorded = " ".join(
+                str(observed.get(key))
+                for key in ("first_cause", "observed_difference", "final_summary")
+                if observed.get(key)
+            )
+            criterion = row["criterion"]
+            # The result the run expected, as the recorded failure spells it.
+            expected = re.findall(r"!==? (['\"])(.*?)\1", recorded)
+            promised = [word for _quote, word in expected if word and word in criterion]
+            comparison = row.get("comparison") or {}
+            baseline = comparison.get("baseline") or {}
+            # The project before this work ran this very assertion and failed it
+            # the same way: the behaviour the check demands is one the project
+            # never had, so the wording decides whether it is owed at all. A
+            # baseline that could not reach the assertion, or that satisfied it,
+            # says nothing against the check.
+            same_assertion = bool(baseline.get("assertion_executed")) and baseline.get(
+                "observed_difference"
+            ) == observed.get("observed_difference")
+            route = self.script.routes.get(row["check"]) or (
+                "check_beyond_requirement" if same_assertion and not promised else "author_defect"
+            )
+            # A whole clause of the public requirement: the one that names the
+            # promised result when the criterion names it, and otherwise the
+            # requirement's own wording for this criterion.
+            clauses = [line.strip() for line in re.split(r"(?<=[.;])\s+", criterion) if line.strip()]
+            quoted = next((line for line in clauses if promised and promised[0] in line), None)
+            if quoted is None:
+                quoted = obligation(criterion)
+            answers.append(
+                {
+                    "check": row["check"],
+                    "route": route,
+                    "requirement": quoted,
+                    "observation": observed.get("observed_difference") or observed.get("first_cause") or recorded,
+                    "suggestion": (
+                        "Make the implementation return what the quoted wording promises."
+                        if route == "author_defect"
+                        else "Narrow this check to what the quoted wording states."
+                    ),
+                    "rationale": (
+                        "The quoted wording promises this result for these inputs."
+                        if promised
+                        else "The quoted wording does not state the result this command asserts."
+                    ),
+                }
+            )
+        return self._reply(
+            kwargs,
+            "Read the failing public checks against the original requirement.\n"
+            "<pact-public-failure-routing>" + json.dumps(answers) + "</pact-public-failure-routing>\n",
+        )
+
     def _side_call(self, kwargs, prompt):
+        if ROUTING_LEAD in prompt:
+            return self._routing(kwargs, prompt)
         if COVERAGE_REVIEW_LEAD in prompt:
             return self._coverage_review(kwargs, prompt)
         if COVERAGE_LEAD in prompt:

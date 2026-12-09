@@ -519,6 +519,152 @@ default the controller then runs a feedback stage:
   characters is compared from its first complete line when it has one; a cut
   single line is compared as it is. Raw output bytes need not be equal, and two
   different assertions that both exit with 1 are not the same failure.
+- Every run also records, in the private receipt, the command itself (as a safe
+  digest), its workspace-relative cwd semantics, whether a process started,
+  whether the framework started, whether collection completed, how many tests
+  and assertions actually executed, the exit code, a redacted first cause and
+  final summary, and a verified reference with locators for the bounded full
+  private logs. The public projection and the model see counts and closed labels
+  only. A stage is recorded only when the output names it, a prerequisite
+  witness proves the command did not start, or the command is an inline
+  assertion program whose exit status is the assertion result; everything else
+  is `unknown`. A test runner that exits zero after collecting no tests,
+  skipping every test or executing no assertion is `unknown`, never `passed`;
+  starting a shell is not starting the tests. A runner is recognized by the
+  words of the command or by the report the run itself printed (`Ran N tests`,
+  `collected N items`, TAP counts), so a runner an inline program started is
+  read by the counts it reported too: all-skipped and no tests are `unknown`
+  there as well, and so is a report of tests whose bodies the program leaves
+  empty.
+- The record keeps three different facts apart: that the command ran and with
+  which status, that a framework reported on tests, and that this check measured
+  a behavior at all (`verification_observed`). A zero status is `passed` only
+  where the third one holds. When the command carries its whole program (a
+  heredoc, `-c`, `-e`), that program is read as the program it is: an `assert`
+  among the statements it runs through, or a comparison it makes its own exit
+  status (`sys.exit(0 if ... else 1)`, `if ...: sys.exit(2)`), is a check this
+  run had to execute, while the word in a comment, in a string it prints, in a
+  function nobody called or under a condition that only guards an assertion is
+  not. A program this module cannot read -- another runtime's, one whose
+  `assert` the interpreter compiles out, text the shell rewrites first -- counts
+  only where its own status is a comparison it computes. A command that just
+  ran a program of the checkout, or that only wrote output, measured nothing
+  that can be pointed at and is `unknown`. A `test -f`, a comparison, a compile
+  or build, and a tool asked for nothing but its own identity still prove by
+  their own exit status the operation they were written to check. Which of
+  those a command is, is read from the words the step whose status the shell
+  returns actually runs -- its program and the sub-commands and flags that
+  program needs -- and never from text a word carries: `printf "gcc --version"`
+  runs no compiler. A comparison the shell itself made answers with zero when
+  its condition holds and with one when it does not, and that one is this
+  check's failure; any other status is that program not making the comparison
+  at all, which is no assertion result. Such a command prints its operands only
+  if it was written to, and none are invented here: the record states that the
+  comparison returned one and that nothing was shown. A row recorded without
+  its command is read as it always was. Receipts written before these fields
+  existed are still read with their original classes.
+- A check that did not pass (`failed`, `environment`, `unknown`) has the *same*
+  registered command run once more on the frozen baseline: this Work's sealed
+  initialization checkpoint, checked out by Core's own `verification_worktree`
+  in the original workspace repository -- after Git itself confirms that
+  commit's tree is the one the stage record froze -- and executed by
+  `pact_core.verification.run_verification`. That is the same entry, the same
+  kind of disposable detached checkout and the same controlled `PACT_*`
+  artifacts the candidate had. The manifest reuses the candidate manifest's own
+  `checks` array, byte for byte and in its order, so every upstream supplied
+  check and every other registered method stays ahead of the compared one on
+  both sides; the command line reuses the candidate's own observed `command`
+  with only the private manifest path and its digest replaced, so interpreter,
+  wrapper, runner and captured dependency argument are the same words.
+- Whether the two are comparable is read from their own receipts, never
+  asserted: the digests of the registered definitions and of the command words,
+  the receipt the shared runner entry writes as it launches each check (that
+  check's own start directory, the witness that it is a clean checkout detached
+  at its manifest's commit, the digest of the delivered variable names and of
+  the delivered configuration, the counts of credential-named variables and Git
+  redirects withheld by name, and the per-run `PACT_*` artifacts after each side
+  checked them against what it uses), and each side's own captured dependency
+  binding and hand-over state. A check whose program never started has no
+  receipt, and neither another check's receipt nor the state the run began in
+  stands in for it; two sides that could not read the capture are not
+  equivalent. Any difference is recorded as `not_comparable` and `unknown`, and
+  no attribution is made. The shared runner entry delivers one restricted
+  configuration to the check subprocesses of both sides (credential-named
+  variables and the variables that would point a check's Git at another
+  repository are withheld by name, and `GIT_CONFIG_*` is delivered whole); it
+  changes nothing in its own process, so other workers of the same controller
+  are unaffected.
+- The comparison answers one question: did this version change a behaviour? A
+  baseline that reaches real tests while the candidate fails before them
+  (import, compile, framework startup) is an empirically proven startup
+  regression, and its evidence is handed to the author. A baseline that passes
+  while the candidate reaches and fails its own assertion is a witnessed change
+  of behaviour -- which may be exactly what the task asked for, so a reading
+  decides where it goes. Both sides stopping before the tests with the same
+  symptom, or both showing the same existing assertion failure, are the method
+  or the environment.
+- The facts a run collects do not say whether the assertion that failed is an
+  obligation of the public requirement. So between Core's result rows and the
+  author's turn, the stage asks the Work's own read-only review role -- through
+  the existing side call, its admission and its budget -- one batched question
+  about every real assertion failure of this candidate. The reading sees the
+  original task and the explicit constraints, the wording of each failing
+  check's own criterion, the exact command, a bounded redacted excerpt of the
+  failure (including the expected and actual values as the run printed them),
+  and the existing comparison with its comparability. A reply may only pick a
+  route from a closed set (`author_defect`, `check_beyond_requirement`,
+  `insufficient_evidence`, `not_observed`), must quote the obligation as a whole
+  clause of the public text (the original task or an explicit constraint; a
+  criterion derived from the requirement is a clue to it and on its own
+  authorizes no change of the product), and must quote the observation from that
+  check's own recorded output. No judgement, a timeout, a quote no run produced,
+  a route of another shape, a reply about another check and a failure beyond the
+  batch are refused row by row: the recorded red light is kept as it is,
+  attributed to no one -- never a pass, and never a reason to send a draft back.
+  A reply can neither invent a run fact, nor rewrite the requirement, nor
+  declare acceptance. One question is cached against its evidence, so a
+  re-entry and the passage of time ask nothing again.
+- `author_defect` hands the failure to the author with the exact reproduction
+  command and the recorded expected and actual output, also when the frozen
+  baseline fails the same way, is missing, or could not be related.
+  `check_beyond_requirement` takes it off that route and records the method as
+  pending a fix (public count `method_pending`): the command stays registered,
+  the draft stays unverified, and the author is never asked to accommodate a
+  check. A failure where nothing was tested at all -- a missing Chromium, a
+  missing project tool -- is not sent to a reading, and no model's guess makes
+  the author change business code for it.
+- When every check is blocked without executable test or assertion evidence, the
+  stage stops with `verification_blocked` and the public counts keep
+  `environment`/`unknown`/`method_pending`/`not_run`; the candidate is never
+  called verified. A subset of passing checks keeps its partial coverage and the
+  blocked checks are still reported. A real `reproduced`/`inconsistent` failure
+  takes priority and is handed to the author, while the blocked checks stay
+  listed as inconclusive. The same candidate, commands and environment/evidence
+  are not diagnosed again merely because time passed or the Work was re-entered.
+- Only when a check's own runs show that the condition it lacked was put back --
+  the same check recording, in that run or a later one, that the controller's
+  captured dependency copy was restored -- are the same reviewed commands
+  observed once more, and then they are executed exactly once. Another check's
+  restoration is not evidence about this one. The attempt is recorded as
+  consumed before it runs, so an interruption, a re-entry and another look never
+  repeat it; an attempt refused for budget or a stop consumes nothing and stays
+  available to a later invocation. The new observation is kept only when it
+  decided a check the first one could not; otherwise it is recorded as
+  `unchanged` and the stage reports that verification is blocked.
+- A restoration has to be of the same thing. A witness that names a path of the
+  capture is repaired by that same path being put back. A witness that names a
+  tool is repaired by what the restoring run itself resolved in the checkout:
+  after putting the copy back it looks the project's declared tools up the way
+  the shell does -- the entry of a `.bin` directory, through whatever it links
+  to, ending at a file that exists and can be executed -- and records the names
+  it can start (`tools`). No path is read as that fact: `alpha-helper`, an
+  `alpha.txt` kept elsewhere, another file of the tool's own package (its
+  `package.json`, its `README.md`, its sources), another package's
+  `bin/alpha.js` and a restored link whose target is still gone all leave the
+  name as unstartable as it was. A record without the paths it put back, or
+  without that measurement, is not a restoration of the condition at all.
+  A file a check added is no entry of the capture: deleting it at cleanup put
+  nothing back, so those are only counted and are never evidence of a repair.
 - The first observation in which every registered check passes on the draft
   this invocation would deliver is the decision point of the subset, whether
   that draft is the saved one or one a feedback turn repaired. There the side

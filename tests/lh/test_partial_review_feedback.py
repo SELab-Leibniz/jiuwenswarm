@@ -46,7 +46,10 @@ from test_unchanged_draft_retry import plugin as generic_plugin
 from test_unchanged_draft_retry import trial
 
 REVIEW_REASON = "public_evidence_unavailable"
-ALL_PASSED = {"passed": 3, "reproduced": 0, "inconsistent": 0, "unreliable": 0, "environment": 0, "not_run": 0}
+ALL_PASSED = {
+    "passed": 3, "reproduced": 0, "inconsistent": 0, "unreliable": 0, "environment": 0, "unknown": 0,
+    "method_pending": 0, "not_run": 0,
+}
 SUFFIX_FAILS = {**ALL_PASSED, "passed": 2, "reproduced": 1}
 SUFFIX_CHECK = "suite-ac3-check1"
 # The same behavior as REGRESSED in other bytes: a turn that proposes the same fix again.
@@ -108,6 +111,17 @@ async def test_reproduced_failure_reaches_the_caller_as_a_repaired_patch(tmp_pat
         "selected": "later_draft",
         "first_draft": SUFFIX_FAILS,
         "selected_draft": ALL_PASSED,
+        # One failure was read against the public requirement, and it was the
+        # product's. The reading's quotes stay in the private record.
+        "failure_routing": {
+            "schema": "long-horizon/public-failure-routing/v1",
+            "status": "answered",
+            "asked": 1,
+            "routes": {
+                "author_defect": 1, "check_beyond_requirement": 0, "insufficient_evidence": 0, "not_observed": 0,
+            },
+            "refused": 0,
+        },
     }
     # The checks are this Work's own reviewed ones, registered like those of a complete review.
     assert [(row["name"], row["source"], row["disposition"]) for row in run.state.checks] == [
@@ -315,11 +329,282 @@ async def test_intermittent_and_missing_tool_results_never_reach_the_author(tmp_
     assert_review_still_incomplete(run)
     assert len(run.worker.author_prompts) == 1
     assert run.delivered_words() == SUFFIX_REPAIRED
-    assert summary(run)["stop"] == "no_repeated_failure"
+    assert summary(run)["stop"] == "verification_blocked"
     assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 1, "unreliable": 1, "environment": 1}
     checks = run.feedback["selected"]["observation"]["checks"]
     assert [entry["result"] for entry in checks[check_of(2)]["runs"]] == ["failed", "passed"]
     assert checks[check_of(1)]["runs"][0]["method_prerequisite"] == {"kind": "tool_lookup", "value": missing}
+
+
+# -- what a run actually reached, and what the baseline shows -----------------
+
+STARTUP_CHECK = probe(
+    "import unittest\n"
+    "class Slug(unittest.TestCase):\n"
+    "    def test_slug(self):\n"
+    "        from textkit import slugify\n"
+    "        self.assertEqual(slugify('A B'), 'a-b')\n"
+    "unittest.main(argv=['x'])\n"
+)
+ZERO_TESTS_CHECK = probe(
+    "import unittest\n"
+    "unittest.main(argv=['x'])\n"
+)
+SKIPPED_TESTS_CHECK = probe(
+    "import unittest\n"
+    "class Skipped(unittest.TestCase):\n"
+    "    @unittest.skip('not relevant here')\n"
+    "    def test_skipped(self):\n"
+    "        pass\n"
+    "unittest.main(argv=['x'])\n"
+)
+PREEXISTING_FAILURE_CHECK = "python3 -c \"assert False, 'pre-existing failure'\""
+# The same empty run, through a runner the command names itself.
+DECLARED_EMPTY_CHECK = (
+    "mkdir -p .checks && cat > .checks/test_nothing.py <<'CASE'\n"
+    "# the file this check runs has no test at all\n"
+    "CASE\npython3 -m unittest discover -s .checks -p 'test_*.py'"
+)
+NOTHING_ASSERTED_CHECK = probe("import textkit\nprint('nothing asserted')\n")
+# A fixture token of the shape a credential has, written in the check itself; no
+# real credential is used anywhere in these tests.
+FIXTURE_TOKEN = "sk-" + "fixture" + "0123456789abcdef"
+SECRET_CHECK = probe(
+    "import os\n"
+    f"print('the project printed {FIXTURE_TOKEN} while it worked')\n"
+    "assert 'SAMPLE_API_TOKEN' not in os.environ, 'a credential-named variable reached the check'\n"
+    "from textkit import truncate_words\n"
+    "assert truncate_words('one two three', 1, suffix=' [more]') == 'one [more]', 'the suffix was ignored'\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_startup_regression_is_attributed_to_the_candidate_and_repaired(tmp_path):
+    # The frozen baseline enters the real test; the candidate breaks the import
+    # that test needs. This is the candidate's startup regression, not the
+    # baseline's new-feature red, and it must reach the author.
+    script = Script(
+        first_files={"textkit/__init__.py": "raise ImportError('candidate import broken')\n"},
+        later_drafts=(COMPLETE,),
+        checks={"export": STARTUP_CHECK},
+    )
+    run = await run_hosted(tmp_path, script)
+
+    assert_review_still_incomplete(run)
+    assert len(run.worker.author_prompts) == 2
+    assert run.delivered_words() == COMPLETE
+    assert (summary(run)["stop"], summary(run)["rounds_selected"]) == ("all_reviewed_checks_passed", 1)
+    assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 0, "reproduced": 3}
+    (shown,) = [row for row in public_failures(run.worker.author_prompts[1]) if row["name"] == check_of(1)]
+    assert shown["baseline"]["attribution"] == "candidate_startup"
+    assert shown["evidence"]["assertion_executed"] is False
+    assert "startup regression" in run.worker.author_prompts[1]
+    turn = run.feedback["rounds"][0]
+    assert turn["decision"] == "later_draft_selected"
+
+
+@pytest.mark.parametrize(
+    ("command", "reported", "executed", "skipped"),
+    [
+        # A runner the command names, a runner the inline program starts, and a
+        # program that compares nothing at all.
+        (DECLARED_EMPTY_CHECK, 0, 0, 0),
+        (ZERO_TESTS_CHECK, 0, 0, 0),
+        (SKIPPED_TESTS_CHECK, 1, 0, 1),
+        (NOTHING_ASSERTED_CHECK, None, None, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_run_without_an_executed_assertion_is_unverified_not_passed(
+    tmp_path, command, reported, executed, skipped
+):
+    # Exit status zero with no test, with only a skipped test, or from a program
+    # that asserted nothing is no evidence that an assertion held; the draft is
+    # unverified, not approved.
+    run = await run_hosted(tmp_path, Script(reviewed=("export",), checks={"export": command}))
+
+    assert_review_still_incomplete(run, reviewed=1)
+    assert len(run.worker.author_prompts) == 1
+    assert summary(run)["stop"] == "verification_blocked"
+    assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 0, "unknown": 1}
+    evidence = run.feedback["selected"]["observation"]["checks"][check_of(1)]["runs"][0]["evidence"]
+    assert evidence["empty"] is True
+    assert evidence["assertion_executed"] is False
+    # A skipped test was reported and executed nothing; the others reported none.
+    assert (evidence.get("tests_reported"), evidence.get("tests_executed"), evidence.get("tests_skipped")) == (
+        reported, executed, skipped,
+    )
+    assert evidence["test_evidence"] is bool(reported)
+
+
+@pytest.mark.asyncio
+async def test_a_failure_the_frozen_baseline_has_too_is_not_handed_to_the_author(tmp_path):
+    # The same command fails the same assertion on the frozen baseline. Nothing
+    # here is a behavior this candidate changed, and the reading places it on
+    # the method, so the author is asked for nothing and the draft is not called
+    # verified either.
+    run = await run_hosted(
+        tmp_path, Script(reviewed=("export",), checks={"export": PREEXISTING_FAILURE_CHECK})
+    )
+
+    assert_review_still_incomplete(run, reviewed=1)
+    assert len(run.worker.author_prompts) == 1
+    assert run.delivered_words() == DRAFT
+    assert summary(run)["stop"] == "verification_blocked"
+    assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 0, "method_pending": 1}
+    row = run.feedback["selected"]["observation"]["checks"][check_of(1)]
+    assert row["class"] == "method_pending" and row["observed_class"] == "reproduced"
+    assert row["routing"]["route"] == "check_beyond_requirement"
+    (comparison,) = {run_["diagnosis"]["reason"] for run_ in row["runs"]}
+    assert comparison == "new_requirement_assertion_failed"
+    assert all(run_["diagnosis"]["baseline_passed"] is False for run_ in row["runs"])
+
+
+def test_an_existing_public_checks_old_assertion_failure_is_not_the_candidates():
+    # Provenance, not the name of a check, decides whether a failure both sides
+    # have is an unmet new requirement or a failure the project already had.
+    from jiuwenswarm.lh import verification_diagnosis as diagnosis
+
+    row = {
+        "status": "failed",
+        "exit_code": 1,
+        "stdout_tail": "",
+        "stderr_tail": "AssertionError: pre-existing failure\n",
+    }
+    evidence = diagnosis.evidence(row, PREEXISTING_FAILURE_CHECK)
+    equivalent = {
+        "command_equal": True, "cwd_equal": True, "environment_equal": True,
+        "runner_equal": True, "dependency_equal": True,
+    }
+    supplied = diagnosis.compare(
+        row, evidence, row, evidence, command=PREEXISTING_FAILURE_CHECK,
+        provenance="existing_public", **equivalent,
+    )
+    assert (supplied["attribution"], supplied["reason"]) == (
+        "preexisting", "the_baseline_has_the_same_assertion_failure",
+    )
+    assert feedback._run_result(row, False, command=PREEXISTING_FAILURE_CHECK, baseline=supplied) == "environment"
+    derived = diagnosis.compare(
+        row, evidence, row, evidence, command=PREEXISTING_FAILURE_CHECK,
+        provenance="new_requirement", **equivalent,
+    )
+    assert derived["attribution"] == "candidate_assertion"
+    assert feedback._run_result(row, False, command=PREEXISTING_FAILURE_CHECK, baseline=derived) == "failed"
+    # Without a provenance the comparison attributes nothing, and the run's own
+    # assertion failure still reaches the author.
+    silent = diagnosis.compare(
+        row, evidence, row, evidence, command=PREEXISTING_FAILURE_CHECK, **equivalent,
+    )
+    assert (silent["attribution"], silent["reason"]) == (
+        "unknown", "same_assertion_but_check_provenance_unknown",
+    )
+    assert feedback._run_result(row, False, command=PREEXISTING_FAILURE_CHECK, baseline=silent) == "failed"
+
+
+def test_a_missing_deliverable_stays_the_candidates_when_the_baseline_lacks_it_too():
+    # Both sides stop before the tests because a file of the tree under test is
+    # not there. The project never had it, which is what a new requirement looks
+    # like: the run's own evidence decides, and no prerequisite witness says the
+    # environment or the method was at fault.
+    from jiuwenswarm.lh import verification_diagnosis as diagnosis
+
+    command = "node scripts/probe.js"
+    row = {
+        "status": "failed",
+        "exit_code": 1,
+        "stdout_tail": "",
+        "stderr_tail": "Error: Cannot find module '../src/words.js'\n",
+    }
+    evidence = diagnosis.evidence(row, command)
+    comparison = diagnosis.compare(
+        row, evidence, row, evidence, command=command, command_equal=True, cwd_equal=True,
+        environment_equal=True, runner_equal=True, dependency_equal=True,
+    )
+    assert comparison["reason"] == "both_stopped_before_tests_at_the_same_symptom"
+    assert feedback._run_result(row, False, command=command, baseline=comparison) == "failed"
+    # The same symptom with the shared runner's witness that a project tool is
+    # missing is the environment, on both sides.
+    witnessed = {**row, "dependency_prerequisite": {"kind": "project_tool", "value": "tinytest"}}
+    assert feedback._run_result(witnessed, False, command=command, baseline=comparison) == "environment"
+
+
+@pytest.mark.asyncio
+async def test_the_same_blocked_evidence_is_not_diagnosed_again_by_reentry(tmp_path):
+    script = Script(reviewed=("export",), checks={"export": ZERO_TESTS_CHECK})
+    run = await run_hosted(tmp_path, script, invocations=2)
+
+    assert len(run.worker.author_prompts) == 1
+    first = run.reports[0]["long_horizon"]["partial_review_feedback"]
+    second = run.finished["partial_review_feedback"]
+    assert first["stop"] == second["stop"] == "verification_blocked"
+    assert second["selected"] == "first_draft" and second["rounds"] == 0
+    # The second invocation starts no public verification: same candidate, same
+    # command and same captured environment are not new evidence.
+    assert not any(stage.startswith("public-verification") for stage in run.dispatches[1])
+
+
+@pytest.mark.asyncio
+async def test_a_secret_in_check_output_never_reaches_the_author_or_public_report(tmp_path, monkeypatch):
+    # A variable whose name says it is a credential is not delivered to a check
+    # at all -- the check asserts that itself -- and a token-shaped value the
+    # project's own output carries is redacted everywhere it is quoted.
+    environment_secret = "sk-" + "neverdelivered" + "9876543210"
+    monkeypatch.setenv("SAMPLE_API_TOKEN", environment_secret)
+    run = await run_hosted(
+        tmp_path, Script(reviewed=("export",), checks={"export": SECRET_CHECK}, later_drafts=(SUFFIX_REPAIRED,))
+    )
+
+    assert len(run.worker.author_prompts) == 2
+    assert run.delivered_words() == SUFFIX_REPAIRED
+    # The author is handed the real failure: the suffix, not the token.
+    assert "the suffix was ignored" in run.worker.author_prompts[1]
+    for text in (run.worker.author_prompts[1], json.dumps(run.finished), json.dumps(run.feedback)):
+        assert FIXTURE_TOKEN not in text and environment_secret not in text
+    assert "<redacted>" in run.worker.author_prompts[1]
+    (shown,) = public_failures(run.worker.author_prompts[1])
+    assert "<redacted>" in shown["stdout_tail"] and FIXTURE_TOKEN not in shown["stdout_tail"]
+
+
+def test_evidence_names_the_stage_and_the_first_cause_it_can_prove():
+    from jiuwenswarm.lh import verification_diagnosis as diagnosis
+
+    import_failure = diagnosis.evidence(
+        {
+            "status": "failed",
+            "exit_code": 1,
+            "stdout_tail": "",
+            "stderr_tail": "Traceback (most recent call last):\nModuleNotFoundError: No module named 'textkit'\n",
+        },
+        "python3 -m unittest discover",
+    )
+    # The unit test runner never started; the import failure is the first cause.
+    assert import_failure["test_evidence"] is False
+    assert "ModuleNotFoundError" in import_failure["first_cause"]
+    assert import_failure["assertion_executed"] is False
+
+    assertion = diagnosis.evidence(
+        {"status": "failed", "exit_code": 1, "stdout_tail": "",
+         "stderr_tail": "Traceback (most recent call last):\nAssertionError: kept 3 of 2 words\n"},
+        "python3 -c 'assert False'",
+    )
+    assert assertion["stage"] == "assertions" and assertion["assertion_executed"] is True
+    assert "AssertionError" in assertion["first_cause"]
+
+
+def test_a_baseline_comparison_that_cannot_be_equivalent_is_unknown():
+    from jiuwenswarm.lh import verification_diagnosis as diagnosis
+
+    row = {"status": "failed", "exit_code": 1, "stdout_tail": "", "stderr_tail": "AssertionError: x"}
+    evidence = diagnosis.evidence(row, "python3 -c 'assert False'")
+    for arguments in (
+        {"command_equal": False, "cwd_equal": True, "environment_equal": True, "runner_equal": True},
+        {"command_equal": True, "cwd_equal": False, "environment_equal": True, "runner_equal": True},
+        {"command_equal": True, "cwd_equal": True, "environment_equal": False, "runner_equal": True},
+        {"command_equal": True, "cwd_equal": True, "environment_equal": True, "runner_equal": False},
+    ):
+        comparison = diagnosis.compare(row, evidence, row, evidence, command="x", **arguments)
+        assert comparison["comparable"] is False
+        assert comparison["attribution"] == "unknown"
 
 
 # -- the original deadline --------------------------------------------------------
@@ -650,6 +935,30 @@ def test_terminal_block_carries_counts_and_closed_labels_only():
     for malformed in (None, [], {**block, "schema": "other"}, {**block, "rounds": -1}, {**block, "rounds": True},
                       {**block, "rounds_selected": 2}, {**block, "selected": "newest"}, {**block, "status": "done"}):
         assert feedback.sanitize_projection(malformed) is None
+    # A receipt written before the unverified and method classes existed is
+    # still read, with nothing in those classes.
+    older = {label: value for label, value in SUFFIX_FAILS.items() if label not in ("unknown", "method_pending")}
+    kept = feedback.sanitize_projection({**block, "first_draft": older, "selected_draft": older})
+    assert kept["first_draft"] == kept["selected_draft"] == SUFFIX_FAILS
+    # A routing summary is counts and closed labels; anything else is dropped.
+    from jiuwenswarm.lh import failure_routing as routing
+
+    reading = {
+        "schema": routing.SCHEMA,
+        "status": "answered",
+        "asked": 1,
+        "routes": {label: 0 for label in sorted(routing.ROUTES)} | {"author_defect": 1},
+        "refused": 0,
+    }
+    assert feedback.sanitize_projection({**block, "failure_routing": reading})["failure_routing"] == reading
+    for broken in ({**reading, "status": "green"}, {**reading, "asked": "1"},
+                   {**reading, "routes": {"author_defect": 1}}, {**reading, "schema": "other"},
+                   {**reading, "routes": {label: 0 for label in sorted(routing.ROUTES)} | {"author_defect": "1"}},
+                   {**reading, "refused": -1}):
+        assert "failure_routing" not in feedback.sanitize_projection({**block, "failure_routing": broken})
+    # Text nobody whitelisted is dropped, and the counts stay.
+    quoting = {**reading, "quote": "AssertionError: 'news' != 'NEWS'"}
+    assert feedback.sanitize_projection({**block, "failure_routing": quoting})["failure_routing"] == reading
 
 
 def gate_controller(**changes):
@@ -813,7 +1122,7 @@ async def test_npm_project_without_its_installed_tool_hands_nothing_to_the_autho
     assert_review_still_incomplete(run)
     assert len(run.worker.author_prompts) == 1
     assert run.delivered_words() == NPM_DRAFT
-    assert summary(run)["stop"] == "no_repeated_failure"
+    assert summary(run)["stop"] == "verification_blocked"
     assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 0, "environment": 3}
     checks = run.feedback["selected"]["observation"]["checks"]
     witness = checks[SUFFIX_CHECK]["runs"][0]["dependency_prerequisite"]
@@ -989,7 +1298,7 @@ async def test_npm_tool_started_by_its_program_path_without_an_install_hands_not
     assert_review_still_incomplete(run)
     assert len(run.worker.author_prompts) == 1
     assert run.delivered_words() == NPM_DRAFT
-    assert summary(run)["stop"] == "no_repeated_failure"
+    assert summary(run)["stop"] == "verification_blocked"
     assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 0, "environment": 3}
     observed = run.feedback["selected"]["observation"]["checks"]
     for row in observed.values():
@@ -1026,7 +1335,7 @@ async def test_npm_tool_started_from_the_checkout_directory_without_an_install_h
     assert_review_still_incomplete(run)
     assert len(run.worker.author_prompts) == 1
     assert run.delivered_words() == NPM_DRAFT
-    assert summary(run)["stop"] == "no_repeated_failure"
+    assert summary(run)["stop"] == "verification_blocked"
     assert summary(run)["first_draft"] == {**ALL_PASSED, "passed": 0, "environment": 3}
     observed = run.feedback["selected"]["observation"]["checks"]
     for row in observed.values():

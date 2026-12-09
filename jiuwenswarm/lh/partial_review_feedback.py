@@ -64,6 +64,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 import uuid
 from pathlib import Path
@@ -76,6 +77,8 @@ from jiuwenswarm.pact_core.runtime import RuntimeContractError, RuntimeStateErro
 from jiuwenswarm.pact_core.runtime.export import verify_export
 from jiuwenswarm.pact_core.runtime.types import CandidateRef
 
+from . import baseline_check
+from . import verification_diagnosis as diagnosis
 from .budget_boundary import BudgetedAdapter
 from .dependency_environment import DependencyIntegrityError, dependency_scope_for
 from .method_routing import method_diagnosis
@@ -93,19 +96,31 @@ MAX_QUOTED_FAILURES = 6
 OUTPUT_TAIL_CHARS = 3000
 
 # What the runs of one check on one candidate showed:
-#   passed        every run passed
+#   passed        every run passed with executable assertion evidence
 #   reproduced    every run failed, and failed the same way
 #   inconsistent  every run failed, but not the same way
 #   unreliable    passing and failing runs of the same candidate
 #   environment   a prerequisite of the command was missing, or it never started
+#   unknown       the run left no evidence that a test or an assertion executed
+#   method_pending the command fails every run and asserts more than the
+#                  requirement states: the method is what has to change
 #   not_run       the observation ended before the check had its runs
-CHECK_CLASSES = ("passed", "reproduced", "inconsistent", "unreliable", "environment", "not_run")
+CHECK_CLASSES = (
+    "passed", "reproduced", "inconsistent", "unreliable", "environment", "unknown", "method_pending", "not_run",
+)
+# Classes no receipt written before them carries; an older one stays readable.
+_ADDED_CLASSES = ("unknown", "method_pending")
+# Paths of the captured dependencies one restoration record names.
+_RESTORED_ENTRIES = 20
 # The command fails on this candidate every time: the two classes an author's turn can act on.
 REPEATED_FAILURES = ("reproduced", "inconsistent")
+# No draft can be called verified while one of these remains.
+UNVERIFIED_CLASSES = ("environment", "unknown", "method_pending", "not_run", "unreliable")
 STOPS = frozenset(
     {
         "all_reviewed_checks_passed",
         "no_repeated_failure",
+        "verification_blocked",
         "observation_unavailable",
         "registration_unavailable",
         "not_repaired",
@@ -399,32 +414,53 @@ def symptom(row: dict[str, Any], run_id: str) -> str:
     )
 
 
-def _run_result(row: dict[str, Any] | None, witnessed: bool) -> str:
+def _run_result(
+    row: dict[str, Any] | None, witnessed: bool, *, command: str = "",
+    baseline: dict[str, Any] | None = None,
+) -> str:
     if row is None:
         return "not_run"
-    code = row.get("exit_code")
-    if (
-        witnessed
-        or isinstance(row.get("dependency_prerequisite"), dict)
-        or code is None
-        or isinstance(code, bool)
-        or not isinstance(code, int)
-    ):
-        # A recorded prerequisite failure (a runtime tool, a shell option, a
-        # temporary directory, a command its shell cannot read, a project tool
-        # missing from the checkout), or an error before the shell started.
+    if witnessed or isinstance(row.get("method_prerequisite"), dict):
+        # A command its shell could not read, or one that never started.
         return "environment"
-    if row.get("status") == "passed" and code == 0:
-        return "passed"
-    if row.get("status") == "failed" and code != 0:
+    parked = diagnosis.evidence(row, command)
+    result = diagnosis.result_for(row, command)
+    attribution = baseline.get("attribution") if isinstance(baseline, dict) else None
+    if attribution in ("candidate_startup", "candidate_assertion") and result != "passed":
+        # The same command reached tests on the frozen baseline and does not on
+        # this candidate, or the candidate reached its own assertion and failed.
         return "failed"
-    return "environment"
+    if attribution in ("method", "environment", "preexisting") and result == "failed":
+        if attribution != "preexisting" and parked.get("startup_evidence") and parked.get("prerequisite") is None:
+            # Both sides stopped before the tests for the same reason, and this
+            # run's own evidence says what stopped it is in the tree under test:
+            # a file the candidate was to deliver and did not, or one its own
+            # code cannot load. A frozen baseline that never had that file is
+            # not evidence that the environment or the method is at fault; a
+            # missing project tool or an unreadable command is a different row,
+            # and the shared runner entry witnesses those as prerequisites.
+            return "failed"
+        # Both sides stopped before the tests, or the baseline has the same old
+        # assertion failure: this is not the candidate's behavior to repair.
+        return "environment"
+    if attribution == "unknown" and result in ("failed", "unknown"):
+        # Without an equivalent baseline, a run that reached its own assertion
+        # and failed is still evidence about this candidate: the author is
+        # handed it without waiting for a baseline that could not be related.
+        # A row with no executed assertion stays unverified.
+        return "unknown" if result == "unknown" else "failed"
+    if result == "failed" and not parked.get("test_evidence") and parked.get("stage") in ("shell", "unknown"):
+        # A shell status alone is no evidence that a test or an assertion ran.
+        return "unknown"
+    return result
 
 
 def _classify(runs: list[dict[str, Any]], required: int) -> str:
     results = [run["result"] for run in runs]
     if any(result == "environment" for result in results):
         return "environment"
+    if any(result == "unknown" for result in results):
+        return "unknown"
     if len(results) < required or any(result == "not_run" for result in results):
         return "not_run"
     if all(result == "passed" for result in results):
@@ -446,6 +482,192 @@ def counts(observation: dict[str, Any] | None) -> dict[str, int]:
             if label in value:
                 value[label] += 1
     return value
+
+
+def _relative(value: object) -> str:
+    text = str(value or "").strip().replace("\\", "/")
+    return text[2:] if text.startswith("./") else text
+
+
+def restores(entry: object, wanted: object) -> str | None:
+    """How a restored capture entry is the very file a witness names, or ``None``.
+
+    Only the path itself. A witness that names a file of the capture is repaired
+    by that file being put back under that name, and by nothing that merely
+    reads like it: ``alpha-helper``, a log named ``alpha.txt`` kept elsewhere, a
+    file a check added, another file of the tool's own package, and another
+    package's ``bin/alpha.js`` are all different files. Whether the *tool* a
+    witness names can be started now is not a question a path answers at all:
+    the run that put the copy back resolves the name in the checkout and records
+    what it found, and ``repaired_prerequisites`` reads that record.
+    """
+    path, name = _relative(entry), _relative(wanted)
+    if not path or not name:
+        return None
+    return "same_path" if path == name else None
+
+
+def restoration_record(value: dict[str, Any]) -> dict[str, Any]:
+    """One hand-over record of the captured dependencies, as this stage keeps it.
+
+    Only the capture's own entries that were put back are listed -- what a check
+    changed and what it removed. A file a check added is not an entry of the
+    capture: the cleanup deletes it, which restores nothing, so those are only
+    counted. The paths are checkout-relative, bounded, and carry no content.
+
+    ``tools`` is what the run itself resolved in the checkout after putting the
+    copy back: the project's own declared tools it can start now. Nothing here
+    is inferred from a path; a record written without that measurement attests
+    no tool.
+    """
+    return {
+        "restored": value.get("restored"),
+        "removed_extras": len(value.get("added") or ()),
+        "entries": [
+            str(path)[:300] for field in ("changed", "removed") for path in (value.get(field) or ())
+        ][:_RESTORED_ENTRIES],
+        "tools": [str(name)[:100] for name in (value.get("tools") or ())][:_RESTORED_ENTRIES],
+    }
+
+
+def repaired_prerequisites(observation: dict[str, Any] | None) -> list[list[Any]]:
+    """Checks whose own missing condition this observation itself put back.
+
+    The shared runner entry records, on each check's own result, what it did
+    with the dependencies the controller captured for this Work: the copy it
+    restored before that check started (``dependency_restored_before_start``),
+    what that check left behind (``dependency_residue``) and whether its
+    hand-over materialized. A check that was not run, or ran without the
+    project's tools, has a missing condition; a record that the capture was put
+    back is evidence that the condition is there now.
+
+    Three things have to hold, or nothing is retried:
+
+    * the records are the same check's own: another check's restoration says
+      nothing about this one;
+    * the restoration put the very thing this check lacked back in reach. For a
+      witness that names a file of the capture, that is the same path restored.
+      For one that names a tool, it is that run's own measurement in the
+      checkout -- the name resolved to a program it can start (``tools``) -- and
+      never a path that reads like the tool: another file of its package,
+      another package's file of the same name and a log named after it leave the
+      name as unstartable as it was;
+    * the restoration came after the failure. What a check left behind is put
+      back when it ends, so its own run counts for that; a copy put back before
+      a run started was already in place for that run, and only a *later* run's
+      record of it is evidence of anything new.
+
+    Only checks with no executable verdict are listed: a repeated failure is the
+    author's to repair and is never traded for another observation.
+    """
+    checks = (observation or {}).get("checks")
+    if not isinstance(checks, dict):
+        return []
+    found: list[list[Any]] = []
+    for name in sorted(checks):
+        row = checks[name]
+        if not isinstance(row, dict) or row.get("class") not in ("environment", "unknown"):
+            continue
+        runs = [run for run in row.get("runs", ()) if isinstance(run, dict)]
+        missing = next(
+            (
+                run
+                for run in runs
+                if isinstance(run.get("dependency_prerequisite"), dict)
+                and run["dependency_prerequisite"].get("kind")
+                in ("dependency_integrity", "project_tool")
+            ),
+            None,
+        )
+        if missing is None:
+            continue
+        witness = missing["dependency_prerequisite"]
+        wanted = [
+            str(value)
+            for value in [witness.get("value"), *(witness.get("tools") or ())]
+            if isinstance(value, str) and value.strip()
+        ]
+        number = missing.get("run") if isinstance(missing.get("run"), int) else 0
+        if not wanted or not number:
+            # Without the name of what was missing, or of the run that lacked
+            # it, no restoration can be shown to be about this check.
+            continue
+        repaired: list[list[Any]] = []
+        for run in runs:
+            if not isinstance(run.get("run"), int):
+                continue
+            # Its own run's residue is put back after it ended; a restoration
+            # before a start has to be a later run's.
+            for key, first in (("dependency_residue", number), ("dependency_restored_before_start", number + 1)):
+                record = run.get(key)
+                if run["run"] < first or not isinstance(record, dict) or record.get("restored") is not True:
+                    continue
+                # What the restoring run itself resolved in the checkout: the
+                # tool this check lacked can be started there now.
+                attested = {str(tool) for tool in (record.get("tools") or ())}
+                for item in wanted:
+                    if item in attested:
+                        repaired.append([key, run["run"], item, "tool_executable"])
+                for path in record.get("entries") or ():
+                    rules = [restores(path, item) for item in wanted]
+                    rule = next((item for item in rules if item is not None), None)
+                    if rule is not None:
+                        repaired.append([key, run["run"], str(path)[:300], rule])
+        if repaired:
+            found.append([name, str(row.get("class")), str(witness.get("kind")), number, repaired[0]])
+    return found
+
+
+def _changed_existing_behavior(row: dict[str, Any] | None) -> str | None:
+    """What a comparison proved about a behaviour the Work started with.
+
+    Only a run establishes it: the same registered command on the frozen
+    baseline was satisfied, this candidate does not satisfy it, and the two runs
+    were equivalent. ``"startup"`` when the candidate stopped before its tests,
+    ``"behavior"`` when it reached its own assertion, ``None`` when nothing of
+    the kind was shown.
+
+    A difference of this kind witnesses that the candidate changed something --
+    not that the change is wrong. A requirement may well ask for it. So it is an
+    obligation a reading may cite, and on its own it decides only the case where
+    nothing was tested at all: a command the project satisfied before and that
+    now stops before its tests is a startup regression, and no reading of a
+    requirement is needed to see that the candidate has to build and start.
+    """
+    if not isinstance(row, dict):
+        return None
+    for run in row.get("runs", ()):
+        found = run.get("diagnosis") if isinstance(run, dict) else None
+        if (
+            isinstance(found, dict)
+            and found.get("comparable") is True
+            and found.get("baseline_passed") is True
+            and found.get("attribution") in ("candidate_startup", "candidate_assertion")
+        ):
+            return "startup" if found["attribution"] == "candidate_startup" else "behavior"
+    return None
+
+
+def _improved(before: dict[str, int], after: dict[str, int]) -> bool:
+    """Whether a second observation decided a check the first one could not.
+
+    A decided check is one with an executable verdict: it passed, or it failed
+    in every run. Time, a re-entry or the same evidence again decide nothing.
+    """
+    def decided(tally: dict[str, int]) -> int:
+        return tally["passed"] + sum(tally[label] for label in REPEATED_FAILURES)
+
+    return decided(after) > decided(before)
+
+
+def _environment_key(runtime: Any) -> str:
+    """The controlled launch and captured dependency binding of one observation.
+
+    This is not a hash of the controller's process environment: it names the
+    Core launch contract and the captured dependency manifest, so a re-entry
+    with a different capture is not mistaken for the same evidence.
+    """
+    return baseline_check.execution_key(getattr(runtime, "verification_dependency_input", None))
 
 
 def decide(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
@@ -523,7 +745,13 @@ def feedback_prompt(
     definitions = {row["name"]: row for row in state.checks}
 
     def named(name: str) -> dict[str, Any]:
-        return {"name": name, "command": definitions.get(name, {}).get("command")}
+        # The command exactly as it is registered, with credential-shaped text
+        # removed: what the author is handed is what the record keeps.
+        command = definitions.get(name, {}).get("command")
+        return {
+            "name": name,
+            "command": diagnosis.redact(command) if isinstance(command, str) else command,
+        }
 
     failing = [name for name, row in checks.items() if row.get("class") in REPEATED_FAILURES]
     passed = [name for name, row in checks.items() if row.get("class") == "passed"]
@@ -531,12 +759,44 @@ def feedback_prompt(
     quoted, unquoted = [], []
     for name in failing:
         runs = checks[name].get("runs", [])
-        shown = [
-            {key: run.get(key) for key in ("run", "exit_code", "stdout_tail", "stderr_tail")}
+        observed = [
+            {key: run.get(key) for key in ("run", "exit_code", "stdout_tail", "stderr_tail", "evidence", "diagnosis")}
             for run in runs
             if "stdout_tail" in run
         ]
-        if not shown:
+        evidence = next(
+            (
+                {
+                    key: run.get("evidence", {}).get(key)
+                    for key in (
+                        "stage", "framework_started", "collection", "tests_reported",
+                        "tests_executed", "tests_skipped", "assertion_executed", "first_cause",
+                        "final_summary", "observed_difference", "cwd_sealed",
+                    )
+                }
+                for run in runs
+                if isinstance(run.get("evidence"), dict)
+            ),
+            None,
+        )
+        comparison = next(
+            (
+                {
+                    key: run.get("diagnosis", {}).get(key)
+                    for key in ("attribution", "reason", "comparable", "baseline_tree")
+                }
+                for run in runs
+                if isinstance(run.get("diagnosis"), dict)
+            ),
+            None,
+        )
+        reading = checks[name].get("routing") if isinstance(checks[name].get("routing"), dict) else None
+        read_as = (
+            {key: reading.get(key) for key in ("route", "requirement", "suggestion") if reading.get(key)}
+            if reading is not None
+            else None
+        )
+        if not observed:
             unquoted.append(named(name))
         elif checks[name].get("class") == "reproduced":
             # The runs agree, so one of them speaks for all.
@@ -544,7 +804,10 @@ def feedback_prompt(
                 {
                     **named(name),
                     "observed": f"the same failure in each of {len(runs)} runs",
-                    **{key: shown[-1][key] for key in ("exit_code", "stdout_tail", "stderr_tail")},
+                    **{key: observed[-1][key] for key in ("exit_code", "stdout_tail", "stderr_tail")},
+                    **({"evidence": evidence} if evidence is not None else {}),
+                    **({"baseline": comparison} if comparison is not None else {}),
+                    **({"read_as": read_as} if read_as else {}),
                 }
             )
         else:
@@ -553,7 +816,9 @@ def feedback_prompt(
                     **named(name),
                     "observed": f"a failure in each of {len(runs)} runs, but not the same one: every run is "
                     "quoted and none of them is known to be the cause",
-                    "runs": shown,
+                    "runs": observed,
+                    **({"baseline": comparison} if comparison is not None else {}),
+                    **({"read_as": read_as} if read_as else {}),
                 }
             )
     lines = [
@@ -562,12 +827,18 @@ def feedback_prompt(
         f"registered checks below cover only {review.get('reviewed_count')} of {review.get('required_count')} "
         "criteria. They were generated from the unmodified baseline and independently reviewed, and each ran "
         f"{observation.get('runs_required')} times on your saved draft.",
+        "A failure below is attributed by running exactly the same command on the frozen baseline in an equivalent "
+        "isolated workspace. A check that reached its tests on the baseline and fails before them here is a startup "
+        "regression in your draft. A check that reached its own assertion and failed is a product failure even when "
+        "the feature is new and the baseline is red. A check that failed before its tests on both sides, or shows "
+        "the same existing assertion failure on both, is a method or environment problem and is not a reason to "
+        "change behavior. A check with no evidence that a test or an assertion executed is unverified, not passed.",
         "Repair every public failure listed below and rerun its command in this checkout until it passes on "
         "repeated runs. Keep every check that passes passing. Where the runs of one command did not fail the "
         "same way, all of them are quoted: do not take one of them for the cause, and establish what the command "
         "does in this checkout before you change behavior for it. A check listed as not conclusive passed in one "
-        "run and failed in another, or could not be executed here: investigate it, and do not change behavior on "
-        "its account alone.",
+        "run and failed in another, could not establish that its tests ran, or could not be executed here: "
+        "investigate it, and do not change behavior on its account alone.",
         "The original requirement below stays authoritative and complete. Criteria without a registered check "
         "are still required and still unverified: do not narrow the implementation to these checks, do not "
         "edit or remove a check, and do not weaken the task. Behavior that is already correct needs no change. "
@@ -636,6 +907,11 @@ class _Stage:
         self.names: list[str] = []
         self.scope = ""
         self.marker: dict[str, Any] | None = None
+        # The same command on the frozen baseline, once per candidate tree.
+        self._baseline: dict[str, dict[str, Any]] = {}
+        self._baseline_tree: str | None = None
+        self._baseline_scope: str | None = None
+        self._baseline_status: str | None = None
 
     # -- records -------------------------------------------------------
 
@@ -720,18 +996,163 @@ class _Stage:
                 rows[row["name"]] = row
         return rows
 
-    def _observe(self, state: Any, *, confirm_passes: bool) -> tuple[Any, dict[str, Any]]:
+    @staticmethod
+    def _normalized_tails(row: dict[str, Any], root: str) -> dict[str, Any]:
+        """A copy of the row whose workspace paths are the same placeholder on both sides."""
+        value = dict(row)
+        for key in ("stdout_tail", "stderr_tail"):
+            text = value.get(key)
+            if isinstance(text, str) and root:
+                value[key] = text.replace(root, "<workspace>")
+        return value
+
+    @staticmethod
+    def _definition_changed(row: dict[str, Any]) -> bool:
+        """Whether a run ended because the check's own definition files differ here.
+
+        Core's runner stops before such a command without an exit status.  On
+        the frozen baseline it means the file that defines the check is not the
+        one it was registered for, so the two runs are not the same method.
+        """
+        return row.get("exit_code") is None and "definition_changed" in str(row.get("stderr_tail") or "")
+
+    def _baseline_for(
+        self, state: Any, verification: Any, rows: dict[str, dict], needed: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        """Run the same registered checks once on the frozen baseline checkpoint.
+
+        Only a candidate row that did not pass needs attribution.  The baseline
+        is this Work's sealed initialization checkpoint, checked out by Core's
+        own verification worktree in the original workspace repository and run
+        through Core's verification entry with the candidate's own observed
+        command and the candidate manifest's own ``checks`` array, in its order:
+        every upstream supplied check and every other registered method stays
+        ahead of the compared one on both sides.
+
+        Both sides are then identified from their own receipts -- the registered
+        definitions, the command words, the shared runner entry's start-directory
+        witness and delivered-configuration digest, the program bytes and the
+        captured dependency binding.  A missing checkpoint, an unreadable
+        candidate observation, a changed definition file or any difference in
+        those facts is recorded as not comparable instead of being treated as a
+        product failure.
+        """
+        tree = state.candidate.tree
+        if self._baseline_tree != tree or self._baseline_scope != self.scope:
+            self._baseline, self._baseline_tree, self._baseline_status = {}, tree, None
+            self._baseline_scope = self.scope
+        pending = [name for name in needed if name in rows and name not in self._baseline]
+        if not pending:
+            return {name: self._baseline[name] for name in needed if name in self._baseline}
+        definitions = {row["name"]: row for row in state.checks}
+
+        def unavailable(reason: str) -> dict[str, dict[str, Any]]:
+            for name in pending:
+                self._baseline[name] = {
+                    "comparable": False,
+                    "attribution": "unknown",
+                    "reason": reason,
+                }
+            self._baseline_status = "unavailable"
+            return {name: self._baseline[name] for name in needed if name in self._baseline}
+
+        record = self.controller._stages(state).get("s0")
+        checkpoint = record.get("candidate_checkpoint") if isinstance(record, dict) else None
+        frozen = record.get("candidate_tree") if isinstance(record, dict) else None
+        if not isinstance(checkpoint, str) or not isinstance(frozen, str):
+            return unavailable("baseline_checkpoint_unavailable")
+        selected = [definitions[name] for name in pending if name in definitions]
+        dependency = getattr(self.runtime, "verification_dependency_input", None)
+        try:
+            candidate = baseline_check.candidate_observation(verification, selected, dependency)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            return unavailable(str(exc)[:200] or "candidate_observation_unavailable")
+        destination = self.output / "baseline-checks" / uuid.uuid4().hex
+        try:
+            observed = baseline_check.run(
+                workspace=Path(self.runtime.workspace),
+                worktree_root=getattr(self.runtime, "worktree_root", None),
+                baseline_commit=checkpoint,
+                expected_tree=frozen,
+                candidate=candidate,
+                dependency_input=dependency,
+                destination=destination,
+                deadline=self._deadline(),
+            )
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            observed = {"status": "unavailable", "reason": f"baseline_run_failed: {type(exc).__name__}"}
+        self._baseline_status = observed.get("status")
+        for definition in selected:
+            name = definition["name"]
+            baseline_row = (observed.get("rows") or {}).get(name)
+            if not isinstance(baseline_row, dict):
+                self._baseline[name] = {
+                    "comparable": False,
+                    "attribution": "unknown",
+                    "reason": observed.get("reason") or "baseline_unavailable",
+                }
+                continue
+            if self._definition_changed(baseline_row):
+                self._baseline[name] = {
+                    "comparable": False,
+                    "attribution": "unknown",
+                    "reason": "baseline_check_definition_changed",
+                }
+                continue
+            # This check's own identity on each side, and its own start
+            # directory as the entry that launched it recorded it.
+            mine = baseline_check.check_identity(candidate, name)
+            theirs = baseline_check.check_identity(observed.get("identity"), name)
+            equivalent = diagnosis.comparison_inputs_equal(mine, theirs)
+            candidate_row = self._normalized_tails(rows[name], baseline_check.started_in(rows[name]))
+            baseline_row = self._normalized_tails(baseline_row, baseline_check.started_in(baseline_row))
+            comparison = diagnosis.compare(
+                candidate_row,
+                diagnosis.evidence(candidate_row, definition["command"]),
+                baseline_row,
+                diagnosis.evidence(baseline_row, definition["command"]),
+                command=definition["command"],
+                command_equal=equivalent["command"],
+                cwd_equal=equivalent["cwd"],
+                environment_equal=equivalent["environment"],
+                runner_equal=equivalent["runner"],
+                dependency_equal=equivalent["dependency"],
+                provenance=diagnosis.check_provenance(definitions.get(name)),
+                run_id="",
+            )
+            comparison["baseline_tree"] = frozen
+            comparison["baseline_checkpoint"] = checkpoint
+            comparison["candidate_identity_sha256"] = _digest(mine)
+            comparison["baseline_identity_sha256"] = _digest(theirs)
+            logs = (observed.get("logs") or {}).get(name)
+            comparison["evidence_ref"] = {
+                "check": name,
+                "result": observed.get("result"),
+                "verification": observed.get("verification"),
+                **({"logs": logs} if isinstance(logs, dict) else {}),
+                "candidate_logs": (candidate.get("logs") or {}).get(name),
+            }
+            self._baseline[name] = comparison
+        return {name: self._baseline[name] for name in needed if name in self._baseline}
+
+    def _observe(self, state: Any, *, confirm_passes: bool, executions: int | None = None) -> tuple[Any, dict[str, Any]]:
         """Run the registered reviewed checks on the current candidate with Core's verifier.
 
         The first run decides whether a second is needed, except after a
-        feedback turn, where a pass also has to be seen twice.
+        feedback turn, where a pass also has to be seen twice. ``executions``
+        bounds how often the registered commands may be run here: one repaired
+        condition buys exactly one more execution of them, not another pair.
         """
         controller, budget = self.controller, self.budget
         per_check: dict[str, list[dict[str, Any]]] = {name: [] for name in self.names}
+        row_of: dict[tuple[str, int], dict[str, Any]] = {}
+        meta_of: dict[tuple[str, int], Any] = {}
+        run_id_of: dict[int, str] = {}
         runs: list[dict[str, Any]] = []
         required = 1
         unavailable: str | None = None
         number = 0
+        last_methods: dict[str, Any] = {}
         while number < required:
             number += 1
             deadline = self._deadline()
@@ -749,7 +1170,10 @@ class _Stage:
                 break
             methods, _ = method_diagnosis(state)
             rows = self._rows(state)
+            definitions = {row["name"]: row for row in state.checks}
+            command_of = {name: definitions.get(name, {}).get("command", "") for name in self.names}
             run_id = Path(str(verification.artifact)).parent.name
+            run_id_of[number] = run_id
             runs.append(
                 {
                     "run": number,
@@ -758,18 +1182,37 @@ class _Stage:
                     "duration_seconds": round(max(0.0, finished - started), 3),
                 }
             )
+            last_methods = methods
             for name in self.names:
                 row = rows.get(name)
-                entry: dict[str, Any] = {"run": number, "result": _run_result(row, name in methods)}
+                command = command_of[name]
+                observed_result = _run_result(row, name in methods, command=command)
+                entry: dict[str, Any] = {
+                    "run": number,
+                    "result": observed_result,
+                    # What this run showed on its own, kept whatever a
+                    # comparison or a reading later says about it.
+                    "observed_result": observed_result,
+                }
                 if row is not None:
                     entry["exit_code"] = row.get("exit_code")
                     entry["output_sha256"] = _digest([row.get("stdout_tail"), row.get("stderr_tail")])
-                    if entry["result"] == "failed":
-                        entry["symptom_sha256"] = symptom(row, run_id)
-                        entry["stdout_tail"] = _tail(row.get("stdout_tail"))
-                        entry["stderr_tail"] = _tail(row.get("stderr_tail"))
+                    observed = diagnosis.evidence(row, command)
+                    # The command as it was registered, and where the entry that
+                    # launched it says it ran, so a reader of this record can go
+                    # back to the exact run.
+                    observed["command"] = diagnosis.redact(command)
+                    observed["command_sha256"] = _digest(command)
+                    launch = row.get("launch") if isinstance(row.get("launch"), dict) else None
+                    if launch is not None:
+                        observed["cwd"] = launch.get("cwd")
+                        observed["cwd_sealed"] = launch.get("cwd_sealed")
+                        observed["environment_sha256"] = launch.get("environment_sha256")
+                    entry["evidence"] = observed
                     if isinstance(row.get("duration_seconds"), (int, float)):
                         entry["duration_seconds"] = round(float(row["duration_seconds"]), 3)
+                    row_of[(name, number)] = row
+                    meta_of[(name, number)] = verification
                 if name in methods:
                     entry["method_prerequisite"] = methods[name]
                 if row is not None and isinstance(row.get("dependency_prerequisite"), dict):
@@ -778,19 +1221,111 @@ class _Stage:
                     entry["dependency_handoff"] = {
                         key: row["dependency_handoff"].get(key) for key in ("status", "reason", "roots")
                     }
+                for key in ("dependency_restored_before_start", "dependency_residue"):
+                    # What the shared runner entry put back of the captured
+                    # dependencies, which is the only evidence this stage has
+                    # that a missing condition of a command was repaired.
+                    value = row.get(key) if row is not None else None
+                    if isinstance(value, dict):
+                        entry[key] = restoration_record(value)
                 per_check[name].append(entry)
             if verification.status not in ("passed", "failed"):
                 # A run that was cut short says nothing a second run could confirm.
                 unavailable = "observation_unavailable"
                 break
             first_run_all_passed = all(entries[0]["result"] == "passed" for entries in per_check.values())
-            if number == 1 and (confirm_passes or not first_run_all_passed):
+            if number == 1 and (confirm_passes or not first_run_all_passed) and executions is None:
                 required = OBSERVATION_RUNS
+        # The baseline is diagnostic and must not perturb a command that keeps
+        # state outside its checkout, so it runs after every candidate run.
+        diagnose_rows: dict[str, dict[str, Any]] = {}
+        diagnose_verification = None
+        for name in self.names:
+            if any(entry["result"] == "passed" for entry in per_check[name]):
+                # A check that passed once already executed on this candidate.
+                # Its runs disagree, which is what the record says; a baseline
+                # cannot make a passing run and a failing one one result.
+                continue
+            for entry in per_check[name]:
+                if entry["result"] != "passed" and (name, entry["run"]) in row_of:
+                    diagnose_rows[name] = row_of[(name, entry["run"])]
+                    # Identify the baseline from the same run whose row is
+                    # compared, not from whichever run happened last.
+                    diagnose_verification = meta_of.get((name, entry["run"]))
+                    break
+        needed = list(diagnose_rows)
+        baselines: dict[str, dict[str, Any]] = {}
+        if needed and diagnose_verification is not None:
+            baselines = self._baseline_for(state, diagnose_verification, diagnose_rows, needed)
+        for name in self.names:
+            command = next(
+                (row["command"] for row in state.checks if row["name"] == name),
+                "",
+            )
+            baseline = baselines.get(name)
+            mixed = any(entry["result"] == "passed" for entry in per_check[name])
+            for entry in per_check[name]:
+                run_number = entry["run"]
+                row = row_of.get((name, run_number))
+                verification = meta_of.get((name, run_number))
+                if entry["result"] != "passed" and not mixed:
+                    entry["result"] = _run_result(
+                        row, name in last_methods, command=command, baseline=baseline
+                    )
+                if baseline is not None:
+                    entry["diagnosis"] = baseline
+                    entry["attribution"] = baseline.get("attribution")
+                # The run's own red light, before any comparison was related to
+                # it: what this check did here stays readable either way. A run
+                # whose own evidence could not attribute its failure is kept
+                # too when the comparison did -- that output is exactly what the
+                # author is handed for it.
+                if row is not None and "failed" in (entry.get("observed_result"), entry.get("result")):
+                    entry["symptom_sha256"] = symptom(row, run_id_of.get(run_number, ""))
+                    entry["stdout_tail"] = _tail(diagnosis.redact(row.get("stdout_tail")))
+                    entry["stderr_tail"] = _tail(diagnosis.redact(row.get("stderr_tail")))
+                    index = next(
+                        (
+                            position
+                            for position, result_row in enumerate(
+                                (verification.check_results if verification is not None else None) or (), 1
+                            )
+                            if isinstance(result_row, dict) and result_row.get("name") == name
+                        ),
+                        None,
+                    )
+                    entry["evidence_ref"] = {
+                        "verification": str(verification.artifact) if verification is not None else "",
+                        **(
+                            {
+                                "stdout": f"check-{index:03d}-stdout.log",
+                                "stderr": f"check-{index:03d}-stderr.log",
+                            }
+                            if index is not None
+                            else {}
+                        ),
+                    }
         checks = {}
         quoted = 0
         for name in self.names:
             entries = per_check[name]
             label = _classify(entries, required)
+            # The class the runs alone give this check, which no comparison and
+            # no reading rewrites.
+            observed_label = _classify(
+                [
+                    {
+                        "result": entry.get("observed_result", entry["result"]),
+                        # Two runs are the same failure only by their symptom,
+                        # here as well: without it every repeated failure would
+                        # read as one, and runs that failed differently would
+                        # lose what tells them apart.
+                        "symptom_sha256": entry.get("symptom_sha256"),
+                    }
+                    for entry in entries
+                ],
+                required,
+            )
             # The record keeps the output an author's turn may quote: one run
             # of a failure that repeated itself, every run of one that did not.
             kept: list[dict[str, Any]] = []
@@ -801,7 +1336,7 @@ class _Stage:
                 if not any(entry is row for row in kept):
                     entry.pop("stdout_tail", None)
                     entry.pop("stderr_tail", None)
-            checks[name] = {"class": label, "runs": entries}
+            checks[name] = {"class": label, "observed_class": observed_label, "runs": entries}
         observation = {
             "candidate_tree": state.candidate.tree,
             "candidate_checkpoint": state.candidate.checkpoint,
@@ -813,6 +1348,14 @@ class _Stage:
         }
         if unavailable is not None:
             observation["unavailable"] = unavailable
+        if self._baseline_status is not None:
+            observation["baseline"] = {
+                "status": self._baseline_status,
+                "tree": self._baseline_tree,
+                # A baseline that could not be established is never a pass.
+                **({"not_comparable": True} if self._baseline_status != "completed" else {}),
+            }
+        observation["environment_sha256"] = _environment_key(self.runtime)
         return state, observation
 
     # -- one question to the side that wrote the checks ---------------------
@@ -1009,6 +1552,199 @@ class _Stage:
         self._describe(state, marker)
         return self._persist(state, marker), True
 
+    # -- where one recorded failure belongs --------------------------------
+
+    def _routing_inputs(self, state: Any) -> tuple[dict[str, Any], dict[str, str], dict[str, str]]:
+        """The registered definitions, the carried criterion wording and their checks."""
+        definitions = {row["name"]: row for row in state.checks}
+        criteria: dict[str, str] = {}
+        criterion_of: dict[str, str] = {}
+        for check in self.checks:
+            name = "suite-" + check["id"]
+            text = check.get("criterion_text")
+            if name not in self.names or type(text) is not str or not text.strip():
+                continue
+            criteria[check["criterion_id"]] = text
+            criterion_of[name] = check["criterion_id"]
+        return definitions, criteria, criterion_of
+
+    def _route(self, state: Any, marker: dict[str, Any], observation: dict[str, Any]) -> Any:
+        """Ask once where this candidate's real failures belong, and apply the answer.
+
+        The facts are already recorded and stay as they are. What a run cannot
+        say is whether the assertion that failed is an obligation of the public
+        requirement, so the Work's own read-only review side is asked -- through
+        the existing side call, its admission and its budget, from the public
+        contract and the frozen baseline. Only a failure that executed an
+        assertion is asked about: nothing that was never observed can become a
+        change of the product on a reading.
+
+        One question covers every such failure of this candidate, and its record
+        is kept with the evidence it was asked about, so the same facts are never
+        asked about twice and a reply cannot be collected a second time. A
+        missing, late, unusable or ungrounded answer leaves the recorded failure
+        exactly where the program's own evidence put it; it is never a pass.
+        """
+        from . import coverage_counterexample as counterexample
+        from . import failure_routing as routing
+
+        definitions, criteria, criterion_of = self._routing_inputs(state)
+        rows, deferred = routing.askable(observation, definitions, criteria, criterion_of)
+        if not rows and not deferred:
+            return state
+        evidence = _digest(
+            [
+                observation.get("candidate_tree"),
+                self.scope,
+                [[row["check"], row["observed"]] for row in rows],
+                deferred,
+            ]
+        )
+        records = marker.setdefault("routing", [])
+        found = next(
+            (item for item in records if isinstance(item, dict) and item.get("evidence_sha256") == evidence),
+            None,
+        )
+        if found is None:
+            question = routing.prompt(state.contract, state.constraints, rows)
+            digest = _digest(question)
+            refusal, deadline = self._coverage_admission(observation) if rows else ("not_asked", 0.0)
+            if refusal is not None:
+                found = routing.record(
+                    status="not_admitted" if rows else "not_asked", asked=rows, routes={}, refusals=[],
+                    prompt_sha256=digest, deferred=deferred, failure=refusal,
+                )
+            else:
+                text, failure = counterexample.ask(
+                    self.controller, self.output, self.budget, state, self.resolved, question, deadline,
+                    stage=routing.STAGE,
+                )
+                if failure is not None:
+                    found = routing.record(
+                        status=failure, asked=rows, routes={}, refusals=[], prompt_sha256=digest,
+                        deferred=deferred, failure=failure,
+                    )
+                else:
+                    kept, refusals = routing.decisions(
+                        text, rows, routing.grounds(state.contract, state.constraints)
+                    )
+                    found = routing.record(
+                        status="answered" if kept else "no_usable_answer",
+                        asked=rows, routes=kept, refusals=refusals, prompt_sha256=digest, deferred=deferred,
+                    )
+            found = {
+                **found,
+                "candidate_tree": observation.get("candidate_tree"),
+                "check_scope": observation.get("check_scope"),
+                "evidence_sha256": evidence,
+            }
+            records.append(found)
+            state = self._persist(state, marker)
+        self._apply_routes(observation, found)
+        pending = [
+            row
+            for row in routing.pending_methods(found)
+            if (observation.get("checks") or {}).get(row["check"], {}).get("class") == "method_pending"
+        ]
+        if pending:
+            # The methods this Work has to fix, named with the obligation they
+            # were read against. They are not passes and not failures of the
+            # product, and the stage never asks the author to accommodate them.
+            marker["method_pending"] = pending
+        first = marker.get("first_draft")
+        if isinstance(first, dict) and first.get("candidate_tree") == observation.get("candidate_tree"):
+            # The public counts of this draft say where its failures went, so a
+            # reader of the summary is not told a repair was handed over when it
+            # was not. What the runs showed stays in the record either way.
+            first["counts"] = counts(observation)
+        return state
+
+    @staticmethod
+    def _apply_routes(observation: dict[str, Any], record: dict[str, Any]) -> None:
+        """Put each read failure where the reading placed it, keeping its red light.
+
+        The runs, their exit status and their output are untouched: a check that
+        failed in every run still did, and its record says so. What a reading
+        decides is who the failure is for, and only a route this stage could
+        establish decides anything:
+
+        * ``author_defect``: the requirement promises what the run asserted, so
+          the failure is handed to the author exactly as it was recorded -- also
+          when the frozen baseline fails the same way or no comparison was
+          possible. The obligation has to be the original task, an explicit
+          constraint, or a behaviour of the project a run established (see
+          below): a criterion generated from the requirement is a clue to it,
+          and on its own it authorizes no change of the product;
+        * ``check_beyond_requirement``: the method is what has to change. The
+          command stays registered and the draft stays unverified; the author is
+          not asked to accommodate a check;
+        * every other outcome -- no judgement, a reply about another check, a
+          quote that is in neither the requirement nor the recorded output, a
+          route of another shape, a failure beyond this batch: the red light is
+          kept and attributed to no one. It is never a pass, and never a reason
+          to send a draft back for repair.
+
+        A comparison that shows the same registered command was satisfied before
+        this Work started and is not satisfied now witnesses that the candidate
+        changed a behaviour -- not that the change is wrong, since a requirement
+        may ask for exactly that. So it is an obligation a reading may rely on,
+        and it decides on its own only where nothing was tested at all: a
+        command the project started before and cannot start now is a startup
+        regression, and no reading is needed to see that a candidate has to
+        build and start.
+        """
+        checks = observation.get("checks") or {}
+        routes = {
+            str(row.get("check")): row
+            for row in record.get("routes") or ()
+            if isinstance(row, dict) and isinstance(row.get("check"), str)
+        }
+        read = [str(row.get("check")) for row in record.get("asked") or () if isinstance(row, dict)]
+        for name in read + [str(item) for item in record.get("deferred") or ()]:
+            check = checks.get(name)
+            if not isinstance(check, dict):
+                continue
+            row = routes.get(name)
+            route = row.get("route") if row is not None else None
+            origin = row.get("requirement_source") if row is not None else None
+            changed = _changed_existing_behavior(check)
+            check["routing"] = {
+                "route": route,
+                "status": record.get("status"),
+                "changed_existing_behavior": changed,
+                **(
+                    {
+                        key: row.get(key)
+                        for key in ("criterion_id", "requirement", "requirement_source", "observation",
+                                    "suggestion", "rationale", "command_sha256")
+                    }
+                    if row is not None
+                    else {"reason": "no_established_route"}
+                ),
+            }
+            if route == "check_beyond_requirement":
+                check["class"] = "method_pending"
+            elif route == "author_defect" and (origin == "original_task" or changed is not None):
+                # The runs decide how it is handed over, not the comparison that
+                # could not relate them.
+                check["class"] = check.get("observed_class") or check.get("class")
+            elif changed == "startup":
+                # Nothing was tested: the project started this command before
+                # and cannot start it now. A reading of the requirement is not
+                # what establishes that a candidate has to build and start.
+                check["routing"]["reason"] = "startup_regression_proved_by_the_baseline"
+                check["class"] = check.get("observed_class") or check.get("class")
+            else:
+                if route == "author_defect":
+                    check["routing"]["reason"] = "derived_criterion_authorizes_no_product_change"
+                # A reading that established nothing leaves the check where the
+                # runs and the comparison already put it: a row the program
+                # itself attributed to the environment or never ran keeps that
+                # class, and only a failure of this candidate that no reading
+                # could place becomes unattributed.
+                prior = check.get("class")
+                check["class"] = prior if prior in ("environment", "not_run") else "unknown"
+
     def _refresh_first(self, marker: dict[str, Any], state: Any, observation: dict[str, Any]) -> None:
         """Keep the first draft's counts over the subset that answered for it.
 
@@ -1126,6 +1862,76 @@ class _Stage:
         if turn_deadline - budget.clock() < minimum:
             return "insufficient_time", deadline
         return None, turn_deadline
+
+    def _environment_retest(
+        self, state: Any, marker: dict[str, Any], observation: dict[str, Any],
+    ) -> tuple[Any, bool]:
+        """Run the same reviewed commands once more, only after a repaired condition.
+
+        A check that was not run, or ran without the project's captured tools,
+        has no verdict this stage may act on. Nothing about that changes by
+        looking again -- unless the run itself put the missing condition back
+        (``repaired_prerequisites``). Then exactly the same registered commands,
+        with their original definitions, assertions and review chain, are
+        observed once more, and the new observation is kept only when it decided
+        a check the first one could not.
+
+        Every other case is reported, not retried: no repaired condition, no
+        time to prepare one safely, the same evidence again, and a re-entry of
+        an invocation that already had its retest. The record says which, so a
+        reader can tell an unverified check from a repaired one, and the generic
+        path that confirms a failure twice never turns this into a second
+        diagnosis of the same evidence.
+        """
+        repaired = repaired_prerequisites(observation)
+        recovery: dict[str, Any] = {
+            "candidate_tree": observation.get("candidate_tree"),
+            "check_scope": observation.get("check_scope"),
+            "environment_sha256": observation.get("environment_sha256"),
+            "before": counts(observation),
+            "repaired": repaired,
+            "evidence_sha256": _digest([self.scope, repaired]),
+            # An attempt that actually ran the commands again. A refusal spends
+            # nothing and leaves the evidence for a later invocation.
+            "consumed": False,
+        }
+        recorded = marker.get("environment_recovery")
+        if isinstance(recorded, dict) and recorded.get("consumed") is True:
+            # These commands were already run again for this evidence. Time, a
+            # re-entry and another look buy nothing, and the receipt of the one
+            # attempt that ran stays what it was; only the count of later
+            # requests for it grows.
+            asked = recorded.get("later_requests")
+            marker["environment_recovery"] = {
+                **recorded, "later_requests": (asked if isinstance(asked, int) else 0) + 1,
+            }
+            return state, False
+        if not repaired:
+            marker["environment_recovery"] = {**recovery, "status": "not_attempted", "reason": "no_repaired_condition"}
+            return state, False
+        stop = self.budget.stop_reason(self._deadline())
+        if self.controller._abort.is_set() or stop is not None:
+            marker["environment_recovery"] = {
+                **recovery, "status": "not_attempted", "reason": stop or "invocation_stopped",
+            }
+            return state, False
+        # Recorded as consumed before it runs: an interrupted retest is never
+        # replayed, and the one re-run of these commands is spent here.
+        marker["environment_recovery"] = {**recovery, "status": "attempted", "consumed": True}
+        state = self._persist(state, marker)
+        state, retested = self._observe(state, confirm_passes=False, executions=1)
+        after = counts(retested)
+        recovery.update(after=after, consumed=True)
+        if retested.get("unavailable"):
+            marker["environment_recovery"] = {**recovery, "status": "unavailable", "reason": retested["unavailable"]}
+            return state, False
+        if not _improved(recovery["before"], after):
+            marker["environment_recovery"] = {**recovery, "status": "unchanged"}
+            return state, False
+        marker["environment_recovery"] = {**recovery, "status": "retested"}
+        marker["selected"] = self._selected(state, retested)
+        self._refresh_first(marker, state, retested)
+        return self._persist(state, marker), True
 
     def _round(
         self, state: Any, marker: dict[str, Any], basis: str, observation: dict[str, Any], deadline: float,
@@ -1331,6 +2137,19 @@ class _Stage:
             raise RuntimeStateError(
                 "not_auto_resumable: partial-review feedback of an earlier invocation was not settled"
             )
+        blocked = marker.get("blocked")
+        if (
+            selected is not None
+            and isinstance(blocked, dict)
+            and blocked.get("candidate_tree") == state.candidate.tree
+            and blocked.get("check_scope") == self.scope
+            and blocked.get("environment_sha256") == _environment_key(self.runtime)
+            and not any(counts(selected["observation"])[label] for label in REPEATED_FAILURES)
+        ):
+            # The same candidate, commands and captured environment were already
+            # observed and left no executable test evidence.  Time or a re-entry
+            # alone is no new evidence and buys no second diagnosis.
+            return self._finish(state, marker, "verification_blocked"), turns
         if (
             selected is None
             or selected["observation"].get("check_scope") != self.scope
@@ -1353,6 +2172,9 @@ class _Stage:
             observation = selected["observation"] if follow is None else follow["observation"]
             if observation.get("unavailable"):
                 return self._finish(state, marker, "observation_unavailable"), turns
+            # Between the runs Core recorded and the author's turn: where each
+            # real failure belongs, read once from the public requirement.
+            state = self._route(state, marker, observation)
             tally = counts(observation)
             if not any(tally[label] for label in REPEATED_FAILURES):
                 if follow is None and marker.get("coverage") is None and tally["passed"] == len(self.names):
@@ -1373,7 +2195,19 @@ class _Stage:
                         self._refresh_first(marker, state, observation)
                         state = self._persist(state, marker)
                     continue
-                stop = "all_reviewed_checks_passed" if tally["passed"] == len(self.names) else "no_repeated_failure"
+                stop = (
+                    "all_reviewed_checks_passed"
+                    if tally["passed"] == len(self.names)
+                    else "verification_blocked"
+                    if any(tally[label] for label in UNVERIFIED_CLASSES)
+                    else "no_repeated_failure"
+                )
+                if stop == "verification_blocked" and follow is None:
+                    # A command whose missing condition this run repaired gets
+                    # exactly one more observation of the same definitions.
+                    state, retested = self._environment_retest(state, marker, observation)
+                    if retested:
+                        continue
                 return self._finish(state, marker, stop), turns
             failures = sorted(
                 # A failure that repeats itself is identified by what it
@@ -1453,6 +2287,20 @@ class _Stage:
     def _finish(self, state: Any, marker: dict[str, Any], stop: str) -> Any:
         marker["status"] = "finished"
         marker["stop"] = stop if stop in STOPS else "unknown"
+        if marker["stop"] == "verification_blocked":
+            selected = marker.get("selected") if isinstance(marker.get("selected"), dict) else {}
+            observation = selected.get("observation") if isinstance(selected.get("observation"), dict) else {}
+            recovery = marker.get("environment_recovery")
+            marker["blocked"] = {
+                "candidate_tree": selected.get("candidate_tree"),
+                "check_scope": observation.get("check_scope"),
+                "environment_sha256": observation.get("environment_sha256"),
+                "counts": counts(observation),
+                # Whether a repaired condition already bought this evidence one
+                # more observation, so a re-entry does not buy another.
+                "recovery": recovery.get("status") if isinstance(recovery, dict) else None,
+                "baseline": observation.get("baseline"),
+            }
         if self.controller._progress(state).get("partial_review_feedback") != marker:
             # A resumed invocation that finds nothing new to do records nothing new.
             marker["finished_at"] = self.budget.clock()
@@ -1549,6 +2397,10 @@ def projection(marker: dict[str, Any] | None) -> dict[str, Any] | None:
     checks = marker.get("checks")
     coverage = marker.get("coverage") if isinstance(marker.get("coverage"), dict) else {}
     added = coverage.get("registered")
+    from . import failure_routing
+
+    readings = [row for row in marker.get("routing", []) if isinstance(row, dict)]
+    routed = failure_routing.summary(readings[-1]) if readings else None
     return {
         "schema": PROJECTION_SCHEMA,
         "status": marker.get("status"),
@@ -1561,6 +2413,9 @@ def projection(marker: dict[str, Any] | None) -> dict[str, Any] | None:
         "selected": "later_draft" if chosen else "first_draft",
         # Only a question that actually added an observation is reported.
         **({"coverage_checks": len(added)} if isinstance(added, list) and added else {}),
+        # How many failures a reading was asked about and where they went; the
+        # quotes, commands and output of that reading stay in the private record.
+        **({"failure_routing": routed} if routed is not None else {}),
     }
 
 
@@ -1579,6 +2434,10 @@ def sanitize_projection(value: Any) -> dict[str, Any] | None:
         for label in CHECK_CLASSES:
             number = count(raw.get(label))
             if number is None:
+                if label in _ADDED_CLASSES and label not in raw:
+                    # A receipt written before this class existed stays readable.
+                    result[label] = 0
+                    continue
                 return None
             result[label] = number
         return result
@@ -1609,7 +2468,35 @@ def sanitize_projection(value: Any) -> dict[str, Any] | None:
     added = count(value.get("coverage_checks"))
     if added:
         result["coverage_checks"] = added
+    routed = _sanitized_routing(value.get("failure_routing"), count)
+    if routed is not None:
+        result["failure_routing"] = routed
     return result
+
+
+def _sanitized_routing(value: Any, count: Any) -> dict[str, Any] | None:
+    """The routing summary of the terminal block: closed labels and counts only."""
+    from . import failure_routing
+
+    if type(value) is not dict or value.get("schema") != failure_routing.SCHEMA:
+        return None
+    status, asked = value.get("status"), count(value.get("asked"))
+    refused, routes = count(value.get("refused")), value.get("routes")
+    if status not in failure_routing.STATUSES or asked is None or refused is None or type(routes) is not dict:
+        return None
+    tally: dict[str, int] = {}
+    for label in sorted(failure_routing.ROUTES):
+        number = count(routes.get(label))
+        if number is None:
+            return None
+        tally[label] = number
+    return {
+        "schema": failure_routing.SCHEMA,
+        "status": status,
+        "asked": asked,
+        "routes": tally,
+        "refused": refused,
+    }
 
 
 def _stage_fault(controller: Any, runtime: Any, output: Path, stage: _Stage, state: Any, exc: Exception) -> Any:

@@ -524,8 +524,10 @@ async def test_a_check_this_environment_cannot_run_is_never_handed_on_and_ends_t
     assert kept[environment_check]["runs"][0]["method_prerequisite"] == {
         "kind": "tool_lookup", "value": seen["missing_tool"],
     }
-    # What is left can only be settled by the environment: no further turn.
-    assert (seen["stop"], seen["rounds_ran"], seen["rounds_selected"]) == ("no_repeated_failure", 2, 1)
+    # What is left can only be settled by the environment: no further turn, and
+    # the terminal label says the delivered draft is not fully verified. The
+    # three repaired checks keep their coverage in the counts beside it.
+    assert (seen["stop"], seen["rounds_ran"], seen["rounds_selected"]) == ("verification_blocked", 2, 1)
     assert seen["selected_draft"] == {**ALL_PASSED, "environment": 1}
     assert seen["delivered"] == "repaired"
 

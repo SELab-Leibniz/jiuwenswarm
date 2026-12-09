@@ -723,7 +723,8 @@ async def test_an_observation_that_cannot_run_here_is_a_method_fault(tmp_path, m
     assert coverage(run)["registered"] == [COUNTEREXAMPLE_CHECK]
     runs = run.feedback["selected"]["observation"]["checks"][COUNTEREXAMPLE_CHECK]["runs"]
     assert runs[0]["method_prerequisite"] == {"kind": "tool_lookup", "value": missing}
-    assert summary(run)["stop"] == "no_repeated_failure"
+    # The added observation ran nowhere, so the stage reports it as unverified.
+    assert summary(run)["stop"] == "verification_blocked"
 
 
 # -- what the parser and the record admit, without a run ----------------------

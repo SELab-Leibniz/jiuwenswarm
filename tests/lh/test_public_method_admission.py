@@ -102,8 +102,9 @@ async def test_an_unreadable_method_that_reaches_execution_is_a_method_fault(tmp
     assert run.feedback["selected"]["observation"]["checks"][SUFFIX_CHECK]["class"] == "environment"
     assert {entry["method_prerequisite"]["kind"] for entry in runs} == {"shell_syntax"}
     # No turn is spent on it, and it does not decide which draft is delivered.
+    # Nothing verified this draft either, which is what the terminal label says.
     assert len(run.worker.author_prompts) == 1
-    assert stage(run)["stop"] == "no_repeated_failure"
+    assert stage(run)["stop"] == "verification_blocked"
     assert run.delivered_words() == first
 
 
