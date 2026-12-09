@@ -20,6 +20,8 @@ from jiuwenswarm.pact_core.runtime.types import AcceptanceReceipt, CandidateRef
 _MAX_REPORTED_PATHS = 20
 _READ_TIMEOUT = 30.0
 _GITLINK = b"160000"
+# `git apply --include/--exclude` match a wildmatch pattern, not a literal path.
+_PATTERN_CHARACTERS = frozenset(b"*?[]\\")
 
 
 def git_env() -> dict[str, str]:
@@ -128,14 +130,88 @@ def _checked_out_as(
     return digest.hexdigest() == working
 
 
-def _matches(live: Path, core: Path, tree: str, remaining: Callable[[], float | None]) -> bool:
-    expected = {}
+def _tree_entries(
+    core: Path, tree: str, remaining: Callable[[], float | None]
+) -> dict[bytes, tuple[bytes, bytes]] | None:
+    """Map each path of ``tree`` to its ``(mode, blob id)``, or None if not all blobs."""
+    entries: dict[bytes, tuple[bytes, bytes]] = {}
     for entry in _git(core, core, "ls-tree", "-rz", tree, remaining=remaining).split(b"\0")[:-1]:
         metadata, name = entry.split(b"\t", 1)
         mode, kind, oid = metadata.split()
         if kind != b"blob":
+            return None
+        entries[name] = (mode, oid)
+    return entries
+
+
+def _entry_matches(
+    live: Path,
+    core: Path,
+    name: bytes,
+    mode: bytes,
+    oid: bytes,
+    remaining: Callable[[], float | None],
+) -> bool:
+    """Tell whether the caller's own path already holds exactly this tree entry.
+
+    Compares type, bytes and executable bit, and accepts the one further form
+    Git converts a blob into on checkout. A symbolic link is compared by its
+    own target string; no link is followed, in the path or at the leaf. The
+    file's metadata is read again after its bytes, so a file that changed while
+    it was read counts as a difference.
+
+    Args:
+        live: The caller workspace.
+        core: The private repository that holds the blob.
+        name: Path of the entry below the workspace.
+        mode: Mode the tree records for that path.
+        oid: Id of the blob the tree records for that path.
+        remaining: Returns the timeout for the next step.
+
+    Returns:
+        True when the caller's file is already that entry.
+    """
+    path = live / Path(os.fsdecode(name))
+    if path.parent.resolve() != path.parent:
+        return False
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if stat.S_ISLNK(info.st_mode) and mode == b"120000":
+        data = os.fsencode(os.readlink(path))
+        digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", f"blob {len(data)}\0".encode() + data)
+    elif stat.S_ISREG(info.st_mode) and mode == (b"100755" if info.st_mode & stat.S_IXUSR else b"100644"):
+        digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", f"blob {info.st_size}\0".encode())
+        with open(path, "rb", opener=_open_blob) as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                return False
+            while chunk := stream.read(1024 * 1024):
+                remaining()
+                digest.update(chunk)
+    else:
+        return False
+    current = path.lstat()
+    if (
+        not os.path.samestat(info, current)
+        or info.st_ctime_ns != current.st_ctime_ns
+        or info.st_mode != current.st_mode
+    ):
+        return False
+    if digest.hexdigest().encode() != oid:
+        # The tree holds what `git add` stored. A file Git converts on the
+        # way out is accepted in exactly one more form: its checkout.
+        if not stat.S_ISREG(info.st_mode) or not _checked_out_as(
+            live, core, name, oid, digest.hexdigest(), remaining
+        ):
             return False
-        expected[name] = mode, oid
+    return True
+
+
+def _matches(live: Path, core: Path, tree: str, remaining: Callable[[], float | None]) -> bool:
+    expected = _tree_entries(core, tree, remaining)
+    if expected is None:
+        return False
 
     # Use indexes only for discovery. Read all expected files even if
     # newly ignored. The S0 copy explicitly excludes .pact control directories.
@@ -149,11 +225,15 @@ def _matches(live: Path, core: Path, tree: str, remaining: Callable[[], float | 
         relative = Path(os.fsdecode(name))
         if ".pact" in relative.parts:
             continue
+        if name in expected:
+            if not _entry_matches(live, core, name, *expected[name], remaining=remaining):
+                return False
+            continue
         path = live / relative
         if path.parent.resolve() != path.parent:
             # The baseline index can still list descendants of a directory that
             # the accepted tree replaced with a symlink. Never follow that link.
-            if name not in expected and any(
+            if any(
                 expected.get(os.fsencode(parent), (None,))[0] == b"120000" for parent in relative.parents
             ):
                 continue
@@ -161,50 +241,87 @@ def _matches(live: Path, core: Path, tree: str, remaining: Callable[[], float | 
         try:
             info = path.lstat()
         except (FileNotFoundError, NotADirectoryError):
-            if name in expected:
-                return False
             continue
-        if name not in expected:
-            # The S0 copy records a submodule checkout as the files in it; the
-            # caller index names the checkout with one gitlink, which is no
-            # file. Skip that name only when Git compared the files below it
-            # and did not report the directory itself.
-            if stat.S_ISDIR(info.st_mode) and (
-                not os.path.lexists(path / ".git")
-                or (name in gitlinks and name not in listed and name + b"/" not in listed)
-            ):
-                continue
-            return False
-        mode, oid = expected[name]
-        if stat.S_ISLNK(info.st_mode) and mode == b"120000":
-            data = os.fsencode(os.readlink(path))
-            digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", f"blob {len(data)}\0".encode() + data)
-        elif stat.S_ISREG(info.st_mode) and mode == (b"100755" if info.st_mode & stat.S_IXUSR else b"100644"):
-            digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", f"blob {info.st_size}\0".encode())
-            with open(path, "rb", opener=_open_blob) as stream:
-                if not os.path.samestat(info, os.fstat(stream.fileno())):
-                    return False
-                while chunk := stream.read(1024 * 1024):
-                    remaining()
-                    digest.update(chunk)
-        else:
-            return False
-        current = path.lstat()
-        if (
-            not os.path.samestat(info, current)
-            or info.st_ctime_ns != current.st_ctime_ns
-            or info.st_mode != current.st_mode
+        # The S0 copy records a submodule checkout as the files in it; the
+        # caller index names the checkout with one gitlink, which is no
+        # file. Skip that name only when Git compared the files below it
+        # and did not report the directory itself.
+        if stat.S_ISDIR(info.st_mode) and (
+            not os.path.lexists(path / ".git")
+            or (name in gitlinks and name not in listed and name + b"/" not in listed)
         ):
-            return False
-        if digest.hexdigest().encode() != oid:
-            # The tree holds what `git add` stored. A file Git converts on the
-            # way out is accepted in exactly one more form: its checkout.
-            if not stat.S_ISREG(info.st_mode) or not _checked_out_as(
-                live, core, name, oid, digest.hexdigest(), remaining
-            ):
-                return False
+            continue
+        return False
     remaining()
     return True
+
+
+def _moved_paths(core: Path, baseline: str, tree: str, remaining: Callable[[], float | None]) -> set[bytes]:
+    """Both sides of every rename or copy the candidate patch can carry.
+
+    The patch is one ``git diff`` of the same two trees in the same repository,
+    so it represents these paths as a pair. Skipping one side of a pair would
+    drop the other side with it, which is why neither side can be kept back.
+    """
+    fields = _git(core, core, "diff", "--name-status", "-z", baseline, tree, remaining=remaining)
+    records = fields.split(b"\0")[:-1]
+    moved: set[bytes] = set()
+    index = 0
+    while index < len(records):
+        if records[index][:1] in {b"R", b"C"}:
+            moved.update(records[index + 1 : index + 3])
+            index += 3
+        else:
+            index += 2
+    return moved
+
+
+def _satisfied_additions(
+    live: Path,
+    core: Path,
+    baseline: str,
+    tree: str,
+    remaining: Callable[[], float | None],
+) -> list[bytes]:
+    """Name the files the candidate adds that the caller already holds as they are.
+
+    Git refuses the whole patch when any file it creates is already present,
+    and reports the same line whether that file is the one the candidate adds
+    or an unrelated file of the same name. So the decision is taken here from
+    the bytes on both sides, under the same comparison the final whole-tree
+    review uses: only a path that review would accept unchanged is named, and
+    nothing is decided from a path's name, suffix or directory.
+
+    Args:
+        live: The caller workspace.
+        core: The private repository holding both trees.
+        baseline: The S0 tree the caller was found to match.
+        tree: The candidate tree being published.
+        remaining: Returns the timeout for the next step.
+
+    Returns:
+        Paths whose caller file already is the candidate's entry, in tree order.
+    """
+    entries = _tree_entries(core, tree, remaining)
+    if entries is None:
+        return []
+    added = _git(
+        core, core, "diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", baseline, tree,
+        remaining=remaining,
+    ).split(b"\0")[:-1]
+    moved = _moved_paths(core, baseline, tree, remaining)
+    satisfied = []
+    for name in added:
+        remaining()
+        if name not in entries or name in moved or _PATTERN_CHARACTERS & set(name):
+            # `git apply --exclude` reads a wildmatch pattern, so a path that
+            # can be read as one is left to the patch rather than guessed at.
+            continue
+        if ".pact" in Path(os.fsdecode(name)).parts:
+            continue
+        if _entry_matches(live, core, name, *entries[name], remaining=remaining):
+            satisfied.append(name)
+    return satisfied
 
 
 def _path_summary(changed: list[bytes]) -> tuple[str, int]:
@@ -384,17 +501,41 @@ def apply_candidate(
     apply_started = False
     apply_completed = False
     try:
-        _git(
-            core,
-            live,
-            "apply",
-            "--check",
-            "--binary",
-            "--whitespace=nowarn",
-            "-",
-            data=patch,
-            remaining=remaining,
-        )
+        kept: list[str] = []
+        try:
+            _git(
+                core,
+                live,
+                "apply",
+                "--check",
+                "--binary",
+                "--whitespace=nowarn",
+                "-",
+                data=patch,
+                remaining=remaining,
+            )
+        except subprocess.CalledProcessError:
+            # One refused file refuses the whole patch, so a file the candidate
+            # adds that the caller already holds in exactly that form is kept
+            # as it is instead of being written again. Every other path stays
+            # on the patch's own checked write, and the whole published tree is
+            # still reviewed below.
+            satisfied = _satisfied_additions(live, core, baseline, tree, remaining)
+            if not satisfied:
+                raise
+            kept = [f"--exclude={os.fsdecode(name)}" for name in satisfied]
+            _git(
+                core,
+                live,
+                "apply",
+                "--check",
+                "--binary",
+                "--whitespace=nowarn",
+                *kept,
+                "-",
+                data=patch,
+                remaining=remaining,
+            )
         # Sample the real budget once, immediately before the only writing step.
         write_timeout = remaining(cap=None)
         apply_started = True
@@ -404,6 +545,7 @@ def apply_candidate(
             "apply",
             "--binary",
             "--whitespace=nowarn",
+            *kept,
             "-",
             data=patch,
             remaining=lambda: write_timeout,

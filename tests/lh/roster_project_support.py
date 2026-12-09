@@ -125,6 +125,25 @@ CHECKS = {
     ),
 }
 
+# The clause of the original task that promises the overflow text, word for
+# word. A criterion the review left without any method has no reviewed wording
+# of its own, so an obligation of it has to be quoted from the requirement
+# itself, as a whole clause: this is that clause.
+OVERFLOW_TASK_CLAUSE = (
+    "The overflow text is `more` with `{n}` replaced by how many names were left out, and a caller-supplied "
+    "`more` is what the overflow text uses instead of the default."
+)
+assert OVERFLOW_TASK_CLAUSE in TASK
+# The same obligation in other words: nothing the requirement or a constraint
+# states, however true it may be of the task.
+RESTATED_OVERFLOW = "A caller's own overflow template has to be honoured by the result."
+assert RESTATED_OVERFLOW not in TASK
+# A whole clause of the task about the work itself, not about the delivered
+# package: the obligation of the criterion no check in a candidate checkout can
+# observe.
+BRANCH_TASK_CLAUSE = "IMPORTANT: Please work on this in a new branch from main and commit everything when you are done."
+assert BRANCH_TASK_CLAUSE in TASK
+
 # The same reviewed method of the overflow criterion, written the way a method
 # that declares Bash is written. The registration path hands such a script to
 # /bin/bash, so the command Core holds is not the bytes its review returned.

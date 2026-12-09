@@ -327,6 +327,12 @@ class Script:
     later_drafts: tuple[str | None, ...] = ()
     # Criteria whose check is generated and independently reviewed; ``branch`` always stays unavailable.
     reviewed: tuple[str, ...] = ("export", "unchanged", "suffix")
+    # Criteria the contract states whose own review returns no usable method at
+    # all (status unavailable, no check), like the delivery criterion. They are
+    # part of the requirement and stay unverified; the review closes incomplete.
+    without_method: tuple[str, ...] = ()
+    # The reason each of those reviews gives for having no public check.
+    without_method_reasons: dict[str, str] = field(default_factory=dict)
     # Replacement check commands per criterion.
     checks: dict[str, str] = field(default_factory=dict)
     # Further independent checks a criterion's verification returns after its first one.
@@ -364,7 +370,7 @@ class Script:
 
     @property
     def criteria(self) -> list[str]:
-        names = list(self.reviewed)
+        names = [*self.reviewed, *self.without_method]
         names.insert(len(names) if self.unobservable_at is None else self.unobservable_at, UNOBSERVABLE)
         return names
 
@@ -728,18 +734,25 @@ class ScriptedNative:
         stage, script = kwargs["stage"], self.script
         if stage.endswith("-investigation"):
             return self._reply(kwargs, "Inspected the public package.", read=script.project.public_files)
-        if criterion == UNOBSERVABLE:
+        if criterion == UNOBSERVABLE or criterion in script.without_method:
             # Close the review only after every other criterion left its reviewed checkpoint.
             waited_until = time.monotonic() + 120
             expected = len([name for name in script.reviewed if name not in script.failing_generators])
             while self._reviewed_rows(output) < expected:
                 assert time.monotonic() < waited_until, "the other criteria were never reviewed"
                 await asyncio.sleep(0.02)
-            if script.on_review_closing is not None:
+            if criterion == UNOBSERVABLE and script.on_review_closing is not None:
                 script.on_review_closing()
             reason = (
                 "Registered checks run in a detached candidate checkout: no branch ref or reflog is supplied, "
                 "so the branch the commits were made on cannot be observed."
+                if criterion == UNOBSERVABLE
+                else script.without_method_reasons.get(
+                    criterion,
+                    "No generated method of this criterion survived its independent review: each proposal "
+                    "asserted an internal helper the requirement does not name, so this criterion has no "
+                    "public check.",
+                )
             )
             return self._reply(
                 kwargs,

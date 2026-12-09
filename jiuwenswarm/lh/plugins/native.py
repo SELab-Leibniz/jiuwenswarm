@@ -532,6 +532,24 @@ class NativeClarification(SideCalls):
         except (PlanningCheckpointError, OSError, ValueError, TypeError):
             return ()
 
+    @staticmethod
+    def _unavailable_public_criteria(runner: Any, prompt: str, criteria: tuple) -> tuple[dict[str, Any], ...]:
+        """Read the criteria this review left without any public method; never raise.
+
+        The rows are this Work's own durable records of a closed evidence gap:
+        the original requirement of each criterion and the reason its own
+        review gave. Reading them makes no native call and verifies nothing,
+        and a missing reader or an unreadable store yields no row instead of
+        changing how the review closes.
+        """
+        reader = getattr(runner, "unavailable_public_criteria", None)
+        if not callable(reader):
+            return ()
+        try:
+            return tuple(reader(prompt, criteria))
+        except (PlanningCheckpointError, OSError, ValueError, TypeError):
+            return ()
+
     def _recoverable_public_review(
         self,
         runner,
@@ -586,6 +604,7 @@ class NativeClarification(SideCalls):
             required_count=degradation["required_count"],
             timer_owner=timer_owner,
             reviewed_checks=self._reviewed_public_checks(runner, prompt, criteria),
+            unreviewed_criteria=self._unavailable_public_criteria(runner, prompt, criteria),
         )
         set_public_review(progress)
         self.public_verification_degradation = degradation

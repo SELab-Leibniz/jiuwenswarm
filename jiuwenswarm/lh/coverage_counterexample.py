@@ -1,13 +1,15 @@
 # Copyright (c) 2026 Chrys. All rights reserved.
 
-"""One observation the registered public methods of a criterion do not make.
+"""One observation the registered public checks of this review do not make.
 
 A criterion can name two conditions and promise their combination. A command
 that enters the interface with one condition satisfied and the other not
 asserts a real obligation and still passes on a draft that is wrong exactly
-where the two meet. Every registered check of such a review passes, so the
-reviewed subset reports no failure and the saved draft is what the invocation
-delivers -- whether that draft is right or wrong.
+where the two meet. And a criterion of the same requirement whose own review
+returned no public method at all is observed by no command here. Either way
+every registered check of such a review passes, so the reviewed subset reports
+no failure and the saved draft is what the invocation delivers -- whether that
+draft is right or wrong.
 
 This module asks the side that wrote those commands, once, to re-check them
 against the public contract, and turns only what comes back into evidence:
@@ -21,6 +23,14 @@ against the public contract, and turns only what comes back into evidence:
   runs it -- and only when it stands on its own: an existing project test
   file, which the generation path admits only after the same call proved it
   read it, says nothing about the obligation in question;
+* a criterion of the same requirement whose own review returned no public
+  method at all is in the question as well, with the reason that review gave.
+  Such a criterion has no independently reviewed command to re-check, so
+  nothing about it is read from a criterion written out of the requirement:
+  the obligation has to be stated by the original requirement or an explicit
+  constraint, in their own words, as a whole clause of one of them. Whether
+  there is a public observation of it at all is exactly what the audit below
+  decides, and the criterion stays unverified either way;
 * quoting the requirement and running are not enough. A command may cite the
   wording of a real obligation and assert the opposite of what it promises; it
   then fails on every correct implementation and passes on one that ignores
@@ -41,6 +51,12 @@ corrected, found unobservable or answered unusably, an answer that adds
 nothing, a question or an audit that cannot be made within the remaining
 admission, and an observation that passes all leave the saved draft, the
 registered subset and the stop exactly as they were.
+
+Nothing here verifies a criterion either. A criterion whose review returned no
+method is still unverified with a check of this kind registered for it, and the
+record names the criteria this question could cover and the ones that still
+have no check at all (``record``), so a gap that stayed open is readable
+instead of being reported as a failure of the product.
 """
 
 from __future__ import annotations
@@ -124,13 +140,16 @@ def prompt(
     criteria: dict[str, str],
     commands: dict[str, list[str]],
     passes: dict[str, int],
+    pending: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """The question, built from the public contract and the registered commands only.
 
     ``criteria`` maps each independently reviewed criterion to its contract
     wording, ``commands`` to the commands registered for it, and ``passes`` to
-    how many runs of those commands passed on the draft in hand. The candidate's
-    own files are not part of it: the answer has to come from the contract.
+    how many runs of those commands passed on the draft in hand. ``pending``
+    carries the criteria of the same requirement that have no registered check
+    at all, each with the reason its own review gave. The candidate's own files
+    are not part of it: the answer has to come from the contract.
     """
     reviewed = [
         {
@@ -140,6 +159,14 @@ def prompt(
             "passed_runs_on_the_current_draft": passes.get(name, 0),
         }
         for name in sorted(criteria)
+    ]
+    open_criteria = [
+        {
+            "criterion_id": name,
+            "criterion": (pending or {})[name].get("criterion_text"),
+            "its_own_review_found_no_public_check_because": (pending or {})[name].get("reason"),
+        }
+        for name in sorted(pending or {})
     ]
     return (
         PROMPT_LEAD
@@ -160,7 +187,24 @@ def prompt(
         "Registered commands run as /bin/sh command lines from a fresh checkout of a candidate revision. Do not "
         "propose a command that is already registered, a criterion that is not listed, or a check for anything "
         "outside the listed criteria.\n"
-        "Return each proposal in one block, otherwise no block at all:\n"
+        + (
+            "A second list below holds criteria of the same requirement that have no registered check at all: "
+            "their own review returned no public method for them, and the reason it gave is with each of them. "
+            "They are still required and still unverified, and there is no earlier command of theirs to "
+            "re-check. For such a criterion, return an additional command only for an obligation the original "
+            "requirement or an explicit constraint states itself, and only when running the documented public "
+            "entry point from a fresh checkout of a candidate revision observes it. Quote that obligation from "
+            "the requirement or the constraint, as a whole clause of its own and in its own words, and put that "
+            "clause in the block's `observation` field instead of the criterion's wording; a criterion "
+            "written out of the requirement is a clue to it and is not what admits a command here. Return no "
+            "proposal for a criterion whose obligation cannot be observed that way -- one about the process, "
+            "the history of the work, the environment or anything outside the delivered workspace -- and none "
+            "for an obligation you would have to see the draft to check. Nothing you return verifies such a "
+            "criterion or closes its review.\n"
+            if open_criteria
+            else ""
+        )
+        + "Return each proposal in one block, otherwise no block at all:\n"
         "<pact-coverage-counterexample>[{\"criterion_id\": \"<one listed id>\", \"observation\": \"<the exact "
         "wording of that criterion which promises the obligation>\", \"command\": \"<the command>\", "
         "\"rationale\": \"<which registered command enters which obligation, and which one none enters>\"}]"
@@ -169,6 +213,12 @@ def prompt(
         f"Explicit constraints:\n{json.dumps(list(constraints), ensure_ascii=False)}\n"
         f"Independently reviewed criteria and their registered commands:\n"
         f"{json.dumps(reviewed, ensure_ascii=False, indent=2)}\n"
+        + (
+            f"Criteria with no registered check, and the reason their own review gave:\n"
+            f"{json.dumps(open_criteria, ensure_ascii=False, indent=2)}\n"
+            if open_criteria
+            else ""
+        )
     )
 
 
@@ -298,13 +348,24 @@ def proposals(
     *,
     criteria: dict[str, str],
     commands: dict[str, list[str]],
+    pending: dict[str, dict[str, Any]] | None = None,
+    grounds: tuple[str, ...] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split a reply into the proposals that establish something and the refusals.
 
     Each accepted row is ``{"criterion_id", "command", "observation"}``. The
     caller gives it a check id and registers it; nothing is accepted here that
     the caller would have to re-check.
+
+    ``criteria`` are the independently reviewed criteria: an obligation of one
+    of them has to be in that criterion's own reviewed wording. ``pending`` are
+    the criteria whose own review returned no public method at all; there is no
+    reviewed wording to hold such a proposal to, so its obligation has to be a
+    whole clause of ``grounds`` -- the original requirement and the explicit
+    constraints themselves.
     """
+    from .failure_routing import cites
+
     rows = _rows(text)
     if rows is None:
         return [], []
@@ -334,13 +395,23 @@ def proposals(
         # is not part of it, so one byte string is what is audited, approved,
         # registered, recorded and compared.
         command = command.strip()
-        if criterion not in criteria:
-            # Only a criterion this review independently reviewed has a method
-            # to re-check; an unverified one stays unverified.
+        if criterion in criteria:
+            # A criterion with an independently reviewed method: the obligation
+            # has to be in the wording that method was reviewed against.
+            grounded = _normalized(quote) in _normalized(criteria[criterion])
+        elif criterion in (pending or {}):
+            # A criterion its own review left without any method. Nothing was
+            # reviewed here, so a criterion written out of the requirement
+            # admits nothing: the obligation has to be a whole clause of the
+            # requirement itself or of an explicit constraint.
+            grounded = any(cites(quote, source) for source in grounds)
+        else:
+            # Neither reviewed nor left open by this review: there is nothing
+            # here to hold a command to, and an unverified criterion stays
+            # unverified.
             refused.append({"criterion_id": criterion, "reason": "unreviewed_criterion"})
             continue
-        if _normalized(quote) not in _normalized(criteria[criterion]):
-            # The obligation has to be in the criterion's own wording.
+        if not grounded:
             refused.append({"criterion_id": criterion, "reason": "not_grounded"})
             continue
         if any(command == registered for registered in commands.get(criterion, ())):
@@ -381,6 +452,7 @@ def review_prompt(
     registered: list[str],
     command: str,
     quote: str,
+    no_method_reason: str | None = None,
 ) -> str:
     """Audit one proposed command and the one result it expects, against the requirement.
 
@@ -390,26 +462,45 @@ def review_prompt(
     supplies -- not whether the draft in hand passes it. The reply is held to
     the instructions the independent review of a generated public method is
     held to, and returns a complete replacement verifier for this criterion.
+
+    ``no_method_reason`` is set when this criterion's own review returned no
+    public method at all, and carries the reason it gave. There is then no
+    reviewed command of this criterion to compare against, and whether the
+    quoted obligation has a public observation here is what this audit decides.
     """
     from jiuwenswarm.long_horizon.clarification.verification import PUBLIC_VERIFICATION_REVIEW_INSTRUCTIONS
 
     draft = {
         "schema": "jiuwenswarm/pact-public-verification/v1",
         "status": "ready",
-        "reason": "One additional observation proposed for an already reviewed criterion.",
+        "reason": (
+            "One observation proposed for a criterion whose own review returned no public method."
+            if no_method_reason
+            else "One additional observation proposed for an already reviewed criterion."
+        ),
         "checks": [
             {
                 "id": "coverage1",
                 "command": command,
                 "target_ac_ids": [criterion_id],
-                "rationale": "Enters an obligation of this criterion that no registered command enters.",
+                "rationale": (
+                    "Enters an obligation of this criterion that no registered command enters."
+                    if not no_method_reason
+                    else "Enters an obligation of this criterion, which has no registered command."
+                ),
             }
         ],
     }
     return (
         REVIEW_PROMPT_LEAD
         + "\nAnother side agent proposed the additional public check below for the criterion below, claiming that "
-        "the commands already registered for that criterion never enter the obligation it quotes. A failure of "
+        + (
+            "that criterion has no registered command at all, so no command of it enters the obligation it "
+            "quotes. "
+            if no_method_reason
+            else "the commands already registered for that criterion never enter the obligation it quotes. "
+        )
+        + "A failure of "
         "this command would be reported to the implementer as a defect of the product, so audit this one command "
         "and this one expected result. The proposal's own claims are not authority, and quoting the requirement "
         "is not either: a command can cite the wording of a real obligation and assert the opposite of what that "
@@ -421,7 +512,20 @@ def review_prompt(
         "does not require, or anything the wording does not state. Return status unavailable when the quoted "
         "obligation has no observable public check here. You cannot see the candidate draft and must not guess "
         "at it.\n"
-        f"Criterion under audit:\n{json.dumps({'id': criterion_id, 'text': criterion}, ensure_ascii=False)}\n"
+        + (
+            "This criterion's own independent review returned no public method for it at all, with this "
+            f"reason:\n{no_method_reason}\n"
+            "There is therefore no reviewed command of this criterion to compare against, and the obligation "
+            "the proposal quotes has to be one the original requirement or an explicit constraint states "
+            "itself. Approve this command only when a fresh checkout of a candidate revision observes that "
+            "obligation by running the documented public entry point, and return status unavailable when it "
+            "cannot: a requirement about the process, the history of the work, the environment or anything "
+            "outside the delivered workspace has no public check here. Approving a command does not verify "
+            "this criterion and does not close its review.\n"
+            if no_method_reason
+            else ""
+        )
+        + f"Criterion under audit:\n{json.dumps({'id': criterion_id, 'text': criterion}, ensure_ascii=False)}\n"
         f"Obligation the proposal quotes from that criterion:\n{quote}\n"
         "Commands already registered and independently reviewed for this criterion:\n"
         f"{json.dumps(list(registered), ensure_ascii=False, indent=2)}\n"
@@ -500,14 +604,24 @@ def record(
     refusals: list[dict[str, Any]],
     asked: bool,
     reviews: list[dict[str, Any]] | None = None,
+    pending: list[str] | None = None,
+    uncovered: list[str] | None = None,
 ) -> dict[str, Any]:
-    """The stage's own record of the question; closed labels, ids and counts."""
+    """The stage's own record of the question; closed labels, ids and counts.
+
+    ``pending`` names the criteria the question was allowed to cover because
+    their own review returned no public method, and ``uncovered`` the ones that
+    still have no check after it. Why each of those stayed uncovered is in
+    ``refusals``, ``reviews`` and ``status``; nothing here verifies a criterion.
+    """
     return {
         "schema": SCHEMA,
         "status": status if status in STATUSES else "unavailable",
         "asked": bool(asked),
         "reviewed_criteria": list(reviewed),
         "registered": list(registered),
+        **({"pending_criteria": list(pending)} if pending else {}),
+        **({"uncovered_criteria": list(uncovered)} if uncovered else {}),
         "refusals": [
             {
                 "criterion_id": row.get("criterion_id") if type(row.get("criterion_id")) is str else None,

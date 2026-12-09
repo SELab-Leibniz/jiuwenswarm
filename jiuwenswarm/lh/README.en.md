@@ -21,6 +21,10 @@ S0 or the candidate before applying. It then checks the Git-visible file bytes,
 executable bits and symlink targets against the candidate tree and records it in
 the `lh.finished` payload as `verified_workspace_tree`. A caller already at that
 tree needs no second patch. Partial exports retain a null verified tree.
+If a patch adds a file already present in the caller's checkout, publication
+compares its contents, type and executable bit. An identical file can stay in
+place. Symlinks are compared by target. Publication checks the remaining patch
+with Git and compares the complete workspace with the selected tree before recording a receipt.
 A submodule checkout is compared as the files the private copy recorded for it;
 the gitlink in the caller's index is not itself a difference.
 A file that Git converts on checkout, such as one that `.gitattributes` checks
@@ -674,16 +678,23 @@ default the controller then runs a feedback stage:
   name two conditions and promise what holds when they meet; a command that
   enters the interface with one of them unsatisfied asserts the other case
   instead and passes both on an implementation that honors the promise and on
-  one that ignores it. A proposal is admitted only for a criterion this review
-  independently reviewed, only when the obligation it quotes is wording that
-  criterion itself states, only as a command the registration path accepts,
-  only when it stands on its own instead of running a test file of the
-  project, and only when it is not a command already registered for that
-  criterion; at most one per criterion and four in all. A registered command
+  one that ignores it. For a criterion with an independently reviewed method,
+  a proposal must quote an obligation stated by that criterion. The command
+  must be eligible for registration, stand on its own and check behavior
+  beyond the commands already registered for that criterion. Commands that run
+  a project test file are rejected. The review admits at most one proposal per
+  criterion and four in all. A registered command
   is known in both of its forms -- as its review returned it and as the
   registration path runs it, which differ when a script declares Bash and is
   handed to `/bin/bash` -- so repeating it in either form is refused before an
   audit is paid for.
+- The same question lists criteria for which this review found no public
+  check and gives the recorded reason. A proposed check for one of these
+  criteria must quote a whole obligation from the original task or an explicit
+  constraint. An independent reviewer must approve the exact command before
+  it runs. A reproducible failure against the requirement can then go back to
+  the author. Strict review counts come from the original review records.
+  The remaining gaps are listed in `uncovered_criteria`.
 - Quoting the requirement and running are not what admit such a command: a
   command can cite the wording of a real obligation and assert the opposite of
   what it promises, and then it fails on every implementation that honors the

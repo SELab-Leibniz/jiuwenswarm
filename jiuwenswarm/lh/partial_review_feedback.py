@@ -18,10 +18,12 @@ A reviewed criterion can name two conditions and promise what holds when they
 meet. A command that enters the interface with one of them unsatisfied asserts
 a real obligation and still passes on a draft that is wrong exactly there, so
 every check of the subset passing is not the same as the criterion being met.
-The first time that is what an observation of the draft this invocation would
-deliver shows -- the saved draft, or the one a feedback turn repaired -- the
-side that wrote those commands is asked once, from the public contract and the
-frozen baseline, for an observation they do not make (see
+Neither is it the same as the requirement being met: a criterion this review
+left without any public method is observed by no command here at all. The
+first time every check passes on the draft this invocation would deliver --
+the saved draft, or the one a feedback turn repaired -- the side that wrote
+those commands is asked once, from the public contract and the frozen
+baseline, for an observation they do not make (see
 ``coverage_counterexample``). Quoting the requirement is not what admits such a
 command: a command can cite a real obligation and assert the opposite of what
 it promises, failing on every correct draft. So a side that did not propose it
@@ -33,8 +35,9 @@ own. It is then run like every other check of the subset: it hands a failure to
 the author only by failing in every run, and it decides nothing by being
 proposed. A proposal nobody approved leaves the draft and the evidence already
 observed as they were. Everything else about the review is unchanged -- it
-stays incomplete, an unreviewed criterion stays unverified, and no criterion of
-this task gains or loses a requirement.
+stays incomplete, an unreviewed criterion stays unverified and keeps being
+counted as unverified, and no criterion of this task gains or loses a
+requirement.
 
 A later draft replaces the saved one only when a check that failed in every
 run now passes and every check that passed keeps passing. In every other case
@@ -243,10 +246,66 @@ def reviewed_checks(controller: Any, state: Any) -> list[dict[str, Any]] | None:
     return checks or None
 
 
-def recorded_coverage(marker: dict[str, Any], checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def pending_criteria(controller: Any, checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The criteria this Work's own review left without any public method.
+
+    Each row carries the original wording of one criterion and the reason that
+    review recorded for finding no public check for it -- a durable record of
+    this Work, read without a native call. A criterion a reviewed check already
+    covers, one the review does not require, one whose row is malformed and one
+    whose position collides with another criterion's is dropped: the rows only
+    say which obligations no command of this subset observes, and none of them
+    verifies anything.
+    """
+    review = controller._invocation.public_review
+    covered = {check["criterion_id"] for check in checks}
+    positions = {check["criterion_index"] for check in checks}
+    required = [value for value in getattr(review, "required_criteria", ()) or () if isinstance(value, str)]
+    rows: list[dict[str, Any]] = []
+    for row in getattr(review, "unreviewed_criteria", ()) or ():
+        if not isinstance(row, dict):
+            continue
+        criterion = row.get("criterion") if isinstance(row.get("criterion"), dict) else {}
+        name, index = criterion.get("id"), row.get("criterion_index")
+        text, reason = criterion.get("text"), row.get("reason")
+        if (
+            type(name) is not str
+            or _CRITERION_ID.fullmatch(name) is None
+            or name in covered
+            # A criterion the review does not require is not this task's.
+            or (required and name not in required)
+            or type(index) is not int
+            or index < 1
+            # The position decides the names its checks are registered under,
+            # so a position another criterion already holds is not usable.
+            or index in positions
+            or type(text) is not str
+            or not text.strip()
+            or len(text) > _MAX_CRITERION_CHARS
+            or type(reason) is not str
+            or not reason.strip()
+        ):
+            continue
+        covered.add(name)
+        positions.add(index)
+        rows.append(
+            {
+                "criterion_id": name,
+                "criterion_index": index,
+                "criterion_text": text,
+                "reason": reason[:_MAX_CRITERION_CHARS],
+            }
+        )
+    return rows
+
+
+def recorded_coverage(
+    marker: dict[str, Any], checks: list[dict[str, Any]], pending: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Observations an earlier observation of this Work added, in carriage shape.
 
-    Only a well-formed row of a criterion that still carries a reviewed check,
+    Only a well-formed row of a criterion this Work still carries -- with a
+    reviewed check of its own, or as one its review left without any method --
     under an id no carried check uses, and carrying an approval of exactly its
     own command bytes, is adopted. The command is registered and run again like
     every other check of the subset; nothing is trusted because it was
@@ -261,6 +320,9 @@ def recorded_coverage(marker: dict[str, Any], checks: list[dict[str, Any]]) -> l
         return []
     index_of = {check["criterion_id"]: check["criterion_index"] for check in checks}
     texts = {check["criterion_id"]: check.get("criterion_text") for check in checks}
+    for row in pending or ():
+        index_of.setdefault(row["criterion_id"], row["criterion_index"])
+        texts.setdefault(row["criterion_id"], row["criterion_text"])
     taken = {check["id"] for check in checks}
     adopted: list[dict[str, Any]] = []
     for row in rows:
@@ -856,8 +918,9 @@ def feedback_prompt(
         lines[2:2] = [
             f"These of them were added after that review closed: {json.dumps(sorted(added), ensure_ascii=False)}. "
             "The side that wrote the others proposed each of them from the original requirement and the unmodified "
-            "baseline, as entering an obligation of an already reviewed criterion that its earlier commands do not "
-            "enter. Each was then audited on its own against the original requirement, by a side that did not "
+            "baseline, as entering an obligation of this task that no registered command enters -- of a criterion "
+            "whose own earlier commands do not enter it, or of one this review left without any check. Each was "
+            "then audited on its own against the original requirement, by a side that did not "
             "propose it and cannot see your draft, and is registered only because that audit returned its command "
             "unchanged, byte for byte. Judge such a check against the original requirement below like every other "
             "one, and say so if it asserts something the requirement does not state instead of changing working "
@@ -897,13 +960,16 @@ def feedback_prompt(
 class _Stage:
     def __init__(
         self, controller: Any, runtime: Any, output: Path, turn_root: Path, budget: Any, window: Any,
-        checks: list[dict[str, Any]], resolved: Any = None,
+        checks: list[dict[str, Any]], resolved: Any = None, pending: list[dict[str, Any]] | None = None,
     ) -> None:
         self.controller, self.runtime, self.output, self.turn_root = controller, runtime, output, turn_root
         self.budget, self.window, self.checks = budget, window, checks
         # The execution binding a side call to the check-method side needs; the
         # stage asks nothing without it.
         self.resolved = resolved
+        # The criteria of the same requirement this review left without any
+        # public method: obligations no command of this subset observes.
+        self.pending = list(pending or ())
         self.names: list[str] = []
         self.scope = ""
         self.marker: dict[str, Any] | None = None
@@ -928,7 +994,11 @@ class _Stage:
 
     def _describe(self, state: Any, marker: dict[str, Any]) -> None:
         review = self.controller._invocation.public_review
-        reviewed = sorted({check["criterion_id"] for check in self.checks})
+        # What this review itself reviewed. An observation this stage added is
+        # not one of those, whichever criterion it was proposed for: a
+        # criterion without an independently reviewed method of its own stays
+        # unverified and stays counted as unverified.
+        reviewed = sorted({check["criterion_id"] for check in self.checks if not check.get("supplied")})
         required = [value for value in review.required_criteria if isinstance(value, str)]
         marker["review"] = {
             "reason": review.reason,
@@ -1384,8 +1454,8 @@ class _Stage:
             return "insufficient_time", deadline
         return None, deadline
 
-    def _coverage_inputs(self, state: Any, observation: dict[str, Any]) -> tuple[dict, dict, dict]:
-        """The reviewed criteria, their registered commands and their passing runs.
+    def _coverage_inputs(self, state: Any, observation: dict[str, Any]) -> tuple[dict, dict, dict, dict]:
+        """The reviewed criteria, their registered commands, their passing runs, and the open ones.
 
         Only a criterion whose wording the carriage states can be re-checked:
         the obligation has to come from the contract the method was reviewed
@@ -1393,15 +1463,23 @@ class _Stage:
         is not one of the commands the method wrote. A command the registration
         path hands to another shell is listed as its review returned it and as
         it is registered, so repeating it in either form is no new observation.
+
+        The fourth value is the criteria this review left without any public
+        method and that no check of this subset -- reviewed or already added --
+        observes, each with its own wording and the reason its review gave.
         """
         definitions = {row["name"]: row for row in state.checks}
         criteria: dict[str, str] = {}
         commands: dict[str, list[str]] = {}
         passes: dict[str, int] = {}
+        observed: set[str] = set()
         for check in self.checks:
             name = "suite-" + check["id"]
             criterion, text = check["criterion_id"], check.get("criterion_text")
-            if name not in self.names or check.get("supplied") or type(text) is not str or not text.strip():
+            if name not in self.names:
+                continue
+            observed.add(criterion)
+            if check.get("supplied") or type(text) is not str or not text.strip():
                 continue
             criteria[criterion] = text
             known = commands.setdefault(criterion, [])
@@ -1412,9 +1490,14 @@ class _Stage:
                     known.append(form)
             runs = observation["checks"].get(name, {}).get("runs", ())
             passes[criterion] = passes.get(criterion, 0) + sum(1 for run in runs if run.get("result") == "passed")
-        return criteria, commands, passes
+        pending = {
+            row["criterion_id"]: row for row in self.pending if row["criterion_id"] not in observed
+        }
+        return criteria, commands, passes, pending
 
-    def _audit(self, state: Any, observation: dict[str, Any], row: dict[str, Any]) -> str:
+    def _audit(
+        self, state: Any, observation: dict[str, Any], row: dict[str, Any], reason: str | None = None,
+    ) -> str:
         """What a side that did not propose this command established about it.
 
         A command this stage asked for is not the independently reviewed method
@@ -1424,6 +1507,10 @@ class _Stage:
         So exactly these bytes and this expected result are audited against the
         original public requirement, from the frozen baseline and without the
         candidate, before the command can enter the subset.
+
+        ``reason`` is the reason this criterion's own review gave for leaving it
+        without any public method. The audit is then also what decides whether
+        the quoted obligation has a public observation at all.
         """
         from . import coverage_counterexample as counterexample
 
@@ -1447,6 +1534,7 @@ class _Stage:
                 registered,
                 row["command"],
                 row["observation"],
+                reason,
             ), deadline, stage=counterexample.REVIEW_STAGE,
         )
         if failure is not None:
@@ -1454,7 +1542,7 @@ class _Stage:
         return counterexample.approval(text, criterion_id=row["criterion_id"], command=row["command"])
 
     def _coverage(self, state: Any, marker: dict[str, Any], observation: dict[str, Any]) -> tuple[Any, bool]:
-        """Ask once for an observation the registered commands of a criterion do not make.
+        """Ask once for an observation no registered command of this subset makes.
 
         Returns the state and whether a new check was registered. Every other
         outcome -- nothing to ask about, no admission left, a failed call, an
@@ -1465,23 +1553,35 @@ class _Stage:
         becomes a Core check only once an audit independent of its proposer
         stood behind exactly its bytes, and only running it says anything
         about the candidate.
+
+        The same question covers the criteria of this requirement that the
+        review left without any public method, in the same admission: the
+        obligation of such a criterion has to be stated by the original
+        requirement or an explicit constraint itself, and the audit decides
+        whether there is a public observation of it at all. Whatever comes
+        back, the criterion stays unverified; what the record then says is
+        which of those criteria still have no check (``uncovered_criteria``).
         """
         from . import coverage_counterexample as counterexample
+        from . import failure_routing as routing
 
-        criteria, commands, passes = self._coverage_inputs(state, observation)
+        criteria, commands, passes, pending = self._coverage_inputs(state, observation)
         reviewed = sorted(criteria)
+        open_criteria = sorted(pending)
 
         def recorded(
             status: str, registered: list[str], refusals: list[dict[str, Any]], asked: bool,
             reviews: list[dict[str, Any]] | None = None,
         ) -> Any:
+            # Nothing was registered on any of these paths, so every criterion
+            # the question could have covered still has no check of its own.
             marker["coverage"] = counterexample.record(
                 status=status, reviewed=reviewed, registered=registered, refusals=refusals, asked=asked,
-                reviews=reviews,
+                reviews=reviews, pending=open_criteria, uncovered=open_criteria,
             )
             return self._persist(state, marker)
 
-        if not criteria:
+        if not criteria and not pending:
             # No carried criterion states the wording a method could be held to.
             return recorded("unavailable", [], [], False), False
         refusal, deadline = self._coverage_admission(observation)
@@ -1489,17 +1589,24 @@ class _Stage:
             return recorded("not_admitted", [], [], False), False
         text, failure = counterexample.ask(
             self.controller, self.output, self.budget, state, self.resolved, counterexample.prompt(
-                state.contract, state.constraints, criteria, commands, passes
+                state.contract, state.constraints, criteria, commands, passes, pending
             ), deadline,
         )
         if failure is not None:
             return recorded(failure, [], [], failure == "call_failed"), False
-        accepted, refusals = counterexample.proposals(text, criteria=criteria, commands=commands)
+        accepted, refusals = counterexample.proposals(
+            text,
+            criteria=criteria,
+            commands=commands,
+            pending=pending,
+            grounds=routing.grounds(state.contract, state.constraints),
+        )
         if not accepted:
             status = "no_usable_proposal" if refusals else "sound"
             return recorded(status, [], refusals, True), False
         taken = {check["id"] for check in self.checks}
         index_of = {check["criterion_id"]: check["criterion_index"] for check in self.checks}
+        index_of.update({name: row["criterion_index"] for name, row in pending.items()})
         added: list[dict[str, Any]] = []
         reviews: list[dict[str, Any]] = []
         for row in accepted:
@@ -1512,15 +1619,21 @@ class _Stage:
                 number += 1
             identity = f"ac{ordinal}-check{number}"
             taken.add(identity)
+            open_row = pending.get(row["criterion_id"])
             candidate = {
                 "id": identity,
                 "command": row["command"],
                 "criterion_id": row["criterion_id"],
                 "criterion_index": ordinal,
-                "criterion_text": criteria[row["criterion_id"]],
+                "criterion_text": (
+                    criteria[row["criterion_id"]] if open_row is None else open_row["criterion_text"]
+                ),
                 "observation": row["observation"],
             }
-            approval = counterexample.approval_record(self._audit(state, observation, candidate), row["command"])
+            approval = counterexample.approval_record(
+                self._audit(state, observation, candidate, None if open_row is None else open_row["reason"]),
+                row["command"],
+            )
             reviews.append({"criterion_id": row["criterion_id"], **approval})
             if approval["status"] == "approved":
                 added.append({**candidate, "approval": approval, "supplied": True})
@@ -1542,10 +1655,12 @@ class _Stage:
             self.checks = before
             state = self._register(state)
             return recorded("registration_failed", [], refusals, True, reviews), False
+        covered = {row["criterion_id"] for row in added if "suite-" + row["id"] in registered}
         marker["coverage"] = {
             **counterexample.record(
                 status="registered", reviewed=reviewed, registered=registered, refusals=refusals, asked=True,
-                reviews=reviews,
+                reviews=reviews, pending=open_criteria,
+                uncovered=[name for name in open_criteria if name not in covered],
             ),
             "checks": [row for row in added if "suite-" + row["id"] in registered],
         }
@@ -2116,7 +2231,7 @@ class _Stage:
         turns = 0
         # An observation an earlier invocation of this Work added belongs to the
         # subset as much as the carried reviewed checks do.
-        self.checks = [*self.checks, *recorded_coverage(marker, self.checks)]
+        self.checks = [*self.checks, *recorded_coverage(marker, self.checks, self.pending)]
         if interrupted_round({"partial_review_feedback": marker}):
             raise RuntimeStateError(
                 "not_auto_resumable: partial-review feedback turn was admitted but its candidate was not saved"
@@ -2570,7 +2685,10 @@ def run(
     checks = reviewed_checks(controller, state)
     if checks is None:
         return state, 0
-    stage = _Stage(controller, runtime, output, turn_root, budget, window, checks, resolved)
+    stage = _Stage(
+        controller, runtime, output, turn_root, budget, window, checks, resolved,
+        pending_criteria(controller, checks),
+    )
     try:
         return stage.run(state)
     except (NonDegradableIntegrityError, RuntimeStateError):
@@ -2594,6 +2712,7 @@ __all__ = [
     "interrupted_round",
     "kept_draft",
     "measures_only",
+    "pending_criteria",
     "projection",
     "recorded_coverage",
     "resume",

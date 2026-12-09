@@ -597,6 +597,11 @@ class PublicReviewProgress:
     # In-process carriage for the controller only: never part of the receipt
     # or of the terminal diagnostics.
     reviewed_checks: tuple[Mapping[str, Any], ...] = ()
+    # The criteria this review itself left without any public method, with the
+    # original wording and the reason its own review recorded for each. Same
+    # in-process carriage, and no verification of anything: a criterion listed
+    # here is unverified, exactly as ``completed_criteria`` says.
+    unreviewed_criteria: tuple[Mapping[str, Any], ...] = ()
 
     def message(self) -> str:
         return (

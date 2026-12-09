@@ -95,6 +95,13 @@ def asked_commands(run) -> dict[str, list[str]]:
     return {row["criterion_id"]: row["registered_commands"] for row in rows}
 
 
+def open_criteria(prompt: str) -> list[dict]:
+    """The criteria the question showed as having no registered check at all."""
+    return json.JSONDecoder().raw_decode(
+        prompt.split("Criteria with no registered check, and the reason their own review gave:\n", 1)[1]
+    )[0]
+
+
 def definitions(state) -> dict[str, dict]:
     """Core's registered checks by name: what each name runs, and under which version."""
     return {row["name"]: row for row in state.checks}
@@ -203,11 +210,25 @@ async def test_the_method_is_asked_from_the_public_contract_and_its_own_commands
     # The reviewed criteria and the commands registered for them.
     assert criteria["overflow"] in asked and criteria["joined"] in asked
     assert "summarize(['ada', 'bo'], 3, more='+{n}')" in asked
-    # Not the unreviewed criterion, and not the candidate's own draft.
-    assert criteria["branch"] not in asked
-    assert IGNORES_TEMPLATE not in asked
     # A method the registration path runs as its review returned it is one command.
     assert asked_commands(run) == {name: [rosterkit().checks[name]] for name in REVIEWED}
+    # The criterion this review left without any method is in the question only
+    # as a gap: its own wording and the reason its own review gave, among the
+    # criteria that have no registered check at all.
+    assert open_criteria(asked) == [
+        {
+            "criterion_id": "branch",
+            "criterion": criteria["branch"],
+            "its_own_review_found_no_public_check_because": (
+                "Registered checks run in a detached candidate checkout: no branch ref or reflog is supplied, "
+                "so the branch the commits were made on cannot be observed."
+            ),
+        }
+    ]
+    # It is not one of the reviewed criteria, so there is no command of it to
+    # re-check -- and the candidate's own draft is in neither list.
+    assert "branch" not in asked_commands(run)
+    assert IGNORES_TEMPLATE not in asked and "names[:limit]" not in asked
 
 
 @pytest.mark.asyncio
@@ -452,16 +473,21 @@ async def test_without_an_approval_of_its_own_bytes_a_proposal_is_not_registered
 @pytest.mark.parametrize(
     ("proposal", "reason"),
     [
-        ({"branch": OVERFLOW_COMBINATION}, "unreviewed_criterion"),
+        ({"branch": OVERFLOW_COMBINATION}, "not_grounded"),
         ({"overflow": OVERFLOW_COMBINATION_BARE}, "unusable_command"),
     ],
-    ids=["unreviewed-criterion", "command-no-shell-can-read"],
+    ids=["the-criterion-written-from-the-requirement", "command-no-shell-can-read"],
 )
 async def test_a_refused_observation_leaves_the_first_draft_as_it_was(tmp_path, proposal, reason):
+    # The branch criterion is carried as a gap, with no reviewed wording of its
+    # own to hold a command to, so the proposal quotes the criterion written out
+    # of the requirement instead of a whole clause of the requirement itself:
+    # nothing admits it. The other proposal is a command no shell can read.
     run = await run_hosted(tmp_path, script(later_drafts=(COMPLETE,), counterexamples=proposal))
 
     assert run.delivered_words() == IGNORES_TEMPLATE
     assert len(run.worker.author_prompts) == 1
+    assert run.worker.coverage_review_prompts == []
     assert coverage(run)["status"] == "no_usable_proposal"
     assert [row["reason"] for row in coverage(run)["refusals"]] == [reason]
     assert registered(run) == ["suite-ac1-check1", "suite-ac2-check1", OVERFLOW_CHECK]
