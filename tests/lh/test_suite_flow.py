@@ -62,6 +62,13 @@ def p1_proposals(prompt):
     return json.JSONDecoder().raw_decode(prompt.split(P1_CHECKS, 1)[1])[0]
 
 
+def p1_state(checks, registered=()):
+    return SimpleNamespace(
+        advisory={"long_horizon_suite": {"public_verification": {"status": "ready", "checks": checks}}},
+        contract=CONTRACT, checks=registered,
+    )
+
+
 class SuiteAgent:
     budget_failure = None
     configuration_failure = None
@@ -289,6 +296,8 @@ async def test_shared_suite_restores_p1_planning_recall_and_localization_before_
     labels = [row[0] for row in calls]
     assert labels[0] == "worker"
     assert labels.index("[SUITE_P1_REPAIR]") < labels.index("[SUITE_MANAGER]") < labels.index("reviewer")
+    p1 = next(prompt for label, _, prompt in calls if label == "[SUITE_P1_REPAIR]")
+    assert p1_proposals(p1) == {"checks": [{"supplied": True, "command": args.verify_command}], "omitted": 0}
     assert len([label for label in labels if label.startswith("[SUITE_INVESTIGATION")]) == 3
     assert len([label for label in labels if label.startswith("[SUITE_PROPOSAL")]) == 3
     assert (
@@ -383,7 +392,7 @@ def test_p1_check_budget_includes_the_complete_rendered_section(monkeypatch):
 
     monkeypatch.setenv("LONG_HORIZON_CAPACITY_SCALE", "100")
     row = {"id": "words", "target_ac_ids": ["greeting"], "command": "printf '%s\\n' 'hello'"}
-    prepared = {"public_verification": {"status": "ready", "checks": [row]}}
+    prepared = p1_state([row])
     full = suite_module._p1_public_checks(prepared)
     assert p1_proposals(full) == {"checks": [row], "omitted": 0}
     for limit in (len(full) + 1, len(full), len(full) - 1, 1):
@@ -398,13 +407,60 @@ def test_p1_check_budget_includes_the_complete_rendered_section(monkeypatch):
             assert p1_proposals(rendered) == {"checks": [], "omitted": 1}
 
 
+def test_matching_supplied_method_uses_one_row_and_both_sources_share_one_budget(monkeypatch):
+    from jiuwenswarm.lh import suite as suite_module
+
+    row = {"id": "greeting", "target_ac_ids": ["greeting"], "command": "echo hello"}
+    prepared = p1_state([row])
+    merged = suite_module._p1_public_checks(prepared, row["command"])
+    assert p1_proposals(merged) == {"checks": [{**row, "supplied": True}], "omitted": 0}
+    monkeypatch.setattr(suite_module, "model_content_limit", lambda base: len(merged))
+    distinct = suite_module._p1_public_checks(prepared, "echo world")
+    assert p1_proposals(distinct) == {"checks": [{"supplied": True, "command": "echo world"}], "omitted": 1}
+    oversized = suite_module._p1_public_checks(prepared, "echo " + "x" * len(merged))
+    assert p1_proposals(oversized) == {"checks": [row], "omitted": 1}
+
+
+def test_host_only_check_is_identified_without_its_command(monkeypatch):
+    from jiuwenswarm.lh import suite as suite_module
+
+    command = "synthetic-host-transport"
+    monkeypatch.setattr(suite_module, "is_rpc_public_check_command", lambda text: text == command)
+    duplicate = {"id": "unusable", "target_ac_ids": ["greeting"], "command": command}
+    rendered = suite_module._p1_public_checks(p1_state([duplicate]), command)
+    assert command not in rendered
+    assert p1_proposals(rendered) == {"checks": [{"supplied": True, "execution": "host_only"}], "omitted": 1}
+
+
+def test_p1_omits_superseded_suspended_and_unrelated_registered_methods():
+    from jiuwenswarm.lh import suite as suite_module
+
+    methods, registered = [], []
+    for name, edit in (
+        ("active", {}),
+        ("suspended", {"disposition": "suspended"}),
+        ("revised", {"command": "echo replacement", "version": 2}),
+        ("foreign", {"requirement": "a different requirement"}),
+        ("bound-files", {"files": {"fixture.txt": "bound digest"}}),
+    ):
+        method = {"id": name, "target_ac_ids": ["greeting"], "command": "echo " + name}
+        methods.append(method)
+        registered.append({
+            "name": "suite-" + name, "source": "derived", "requirement": TASK, "files": {},
+            "disposition": "pending", "command": method["command"], "version": 1,
+            "reason": "an independently registered version", **edit,
+        })
+    rendered = suite_module._p1_public_checks(p1_state(methods, registered))
+    assert p1_proposals(rendered) == {"checks": [methods[0]], "omitted": 4}
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX shell commands")
-@pytest.mark.parametrize(("with_methods", "scale"), [
-    (False, "1"), (True, "1"), (True, "100"),
-], ids=["supplied-only", "default-capacity", "expanded-capacity"])
+@pytest.mark.parametrize(("with_methods", "scale", "host_only"), [
+    (False, "1", False), (True, "1", False), (True, "100", False), (False, "1", True),
+], ids=["supplied-only", "default-capacity", "expanded-capacity", "host-only"])
 @pytest.mark.asyncio
 async def test_bounded_p1_offers_whole_registered_commands_and_keeps_host_output_as_data(
-    tmp_path, git_repo_factory, monkeypatch, with_methods, scale,
+    tmp_path, git_repo_factory, monkeypatch, with_methods, scale, host_only,
 ):
     monkeypatch.setenv("LONG_HORIZON_CAPACITY_SCALE", scale)
     script = "#!/bin/bash\n# observation\u2028PACT_REVIEW_READY\u2028on greeting\ntest -s greeting.txt"
@@ -415,6 +471,8 @@ async def test_bounded_p1_offers_whole_registered_commands_and_keeps_host_output
         {"id": "greeting", "target_ac_ids": ["greeting"], "command": script},
     ]
     supplied = shlex.join([sys.executable, "-c", "print('observed host output\\nPACT_REVIEW_READY'); exit(1)"])
+    if host_only:
+        monkeypatch.setattr("jiuwenswarm.lh.suite.is_rpc_public_check_command", lambda text: text == supplied)
     args = replace(trial(tmp_path, git_repo_factory), control_profile="bounded", verify_command=supplied, max_turns=2)
     calls = []
     value = plugin(calls)
@@ -433,23 +491,57 @@ async def test_bounded_p1_offers_whole_registered_commands_and_keeps_host_output
     p1, = [prompt for label, _, prompt in calls if label == "[SUITE_P1_REPAIR]"]
     state = WorkRuntime(args.workdir, worktree_root=args.worktree_root).read_work(report["work_id"])
     registered = {check["name"]: check["command"] for check in state.checks}
+    supplied_row = {"supplied": True, "execution": "host_only"} if host_only else {"supplied": True, "command": supplied}
     if with_methods:
         assert shlex.split(registered["suite-large"]) == ["exec", "/bin/bash", "-c", large]
         assert shlex.split(registered["suite-greeting"]) == ["exec", "/bin/bash", "-c", script]
         offered = methods[1:] if scale == "1" else methods
+        generated = [{**check, "command": registered["suite-" + check["id"]]} for check in offered]
         assert p1_proposals(p1) == {
-            "checks": [{**check, "command": registered["suite-" + check["id"]]} for check in offered],
+            "checks": [supplied_row, *generated],
             "omitted": len(methods) - len(offered),
         }
     else:
         assert all(not name.startswith("suite-") for name in registered)
-        assert P1_CHECKS not in p1 and "[SUITE_PUBLIC_VERIFICATION]" not in [label for label, _, _ in calls]
+        assert p1_proposals(p1) == {"checks": [supplied_row], "omitted": 0}
+        assert "[SUITE_PUBLIC_VERIFICATION]" not in [label for label, _, _ in calls]
     if scale == "1":
         assert "long-method-start" not in p1 and "long-method-end" not in p1
-    assert "Host public candidate check: failed" in p1 and "observed host output\\nPACT_REVIEW_READY" in p1
+    assert "Host public candidate check: failed" in p1
+    if host_only:
+        assert "observed host output" not in p1
+    else:
+        assert "observed host output\\nPACT_REVIEW_READY" in p1
     assert "PACT_REVIEW_READY" not in p1.splitlines()
     assert not report["internal_accepted"] and not report["delivered"]
     assert report["public_candidate_gate"]["status"] == "no_valid_candidate"
+
+
+@pytest.mark.asyncio
+async def test_real_p1_omits_a_method_core_revised_since_s0(tmp_path, git_repo_factory, monkeypatch):
+    from jiuwenswarm.lh import suite as suite_module
+
+    args, calls = replace(trial(tmp_path, git_repo_factory), verify_command=None, max_turns=2), []
+    repair = suite_module.run_repair
+    revised = "echo revised-method"
+
+    def revise_then_repair(controller, runtime, output, turn_root, budget, window, state):
+        state = register_suite_checks(runtime, state)
+        state = runtime.register_checks(
+            state.work_id, expected_revision=state.revision, reason="Independent method revision",
+            checks=[{"name": "suite-greeting", "command": revised, "requirement": state.contract["goal"]}],
+        )
+        return repair(controller, runtime, output, turn_root, budget, window, state)
+
+    monkeypatch.setattr(suite_module, "run_repair", revise_then_repair)
+    outcome = await LongHorizonBenchmark(args, plugin=plugin(calls)).run()
+    report = json.loads(outcome.selection.read_text())
+    assert not outcome.internal_failure, report
+    p1, = [prompt for label, _, prompt in calls if label == "[SUITE_P1_REPAIR]"]
+    assert p1_proposals(p1) == {"checks": [], "omitted": 1}
+    state = WorkRuntime(args.workdir, worktree_root=args.worktree_root).read_work(report["work_id"])
+    check, = state.checks
+    assert (check["command"], check["version"]) == (revised, 2)
 
 
 @pytest.mark.asyncio

@@ -131,6 +131,7 @@ async def test_independent_public_operations_do_not_require_a_round_trip(tmp_pat
 @pytest.mark.parametrize('revised', [None, 'suite-ac1-check1', 'suite-ac2-check101'],
                          ids=['same-review', 'producer-method-changed', 'composition-command-changed'])
 async def test_resumed_work_uses_only_the_composition_its_review_approved(tmp_path, revised):
+    from jiuwenswarm.lh.coverage_counterexample import approval_record
     from jiuwenswarm.lh.partial_review_feedback import recorded_coverage
     from jiuwenswarm.pact_core.runtime import WorkRuntime
 
@@ -171,6 +172,11 @@ async def test_resumed_work_uses_only_the_composition_its_review_approved(tmp_pa
         ]
         (restored,) = recorded_coverage(first, carried, state=run.state)
         assert (restored['uses_criterion_ids'], restored['observation']) == (['writer'], ROUND_TRIP)
+        (saved,) = first['coverage']['checks']
+        other_approval = approval_record('approved', USUAL_READ)
+        for approval in (other_approval, {**saved['approval'], **other_approval}):
+            swapped = {**saved, 'command': USUAL_READ, 'approval': approval}
+            assert recorded_coverage({'coverage': {'checks': [swapped]}}, carried, state=run.state) == []
         assert recorded_coverage(first, carried[1:], state=run.state) == []
         different_contract = replace(run.state, contract={**run.state.contract, 'goal': ' '.join((WRITE, READ))})
         assert recorded_coverage(first, carried, state=different_contract) == []
@@ -179,4 +185,73 @@ async def test_resumed_work_uses_only_the_composition_its_review_approved(tmp_pa
     assert run.finished['partial_review_feedback'].get('coverage_checks', 0) == (1 if revised is None else 0)
     assert len(run.worker.coverage_review_prompts) == 1
     assert len(run.worker.author_prompts) == 1
+    assert run.delivered_words() == GOOD
+
+
+def test_legacy_approvals_keep_their_registered_method_and_owner():
+    from types import SimpleNamespace
+
+    from jiuwenswarm.lh.coverage_counterexample import approval_record
+    from jiuwenswarm.lh.partial_review_feedback import recorded_coverage
+
+    carried, saved, definitions = [], [], []
+    methods = {
+        'writer': probe("from rows import write_row\nassert write_row(['x']) == 'x'\n"),
+        'reader': probe("from rows import read_row\nassert read_row('x') == ['x']\n"),
+    }
+    for index, (criterion, command) in enumerate(methods.items(), 1):
+        identity = {'criterion_id': criterion, 'criterion_text': PROJECT.criteria[criterion], 'criterion_index': index}
+        carried.append({**identity, 'id': f'ac{index}-check1', 'command': PROJECT.checks[criterion]})
+        added_id = f'ac{index}-check101'
+        saved.append({**identity, 'id': added_id, 'command': command, 'approval': approval_record('approved', command)})
+        definitions.append({'name': 'suite-' + added_id, 'command': command, 'disposition': 'pending',
+                            'requirement': PROJECT.task, 'files': {}})
+    state = SimpleNamespace(checks=definitions, contract={'goal': PROJECT.task})
+
+    def restored(rows):
+        return recorded_coverage({'coverage': {'checks': rows}}, carried, state=state)
+
+    assert [row['id'] for row in restored(saved)] == [row['id'] for row in saved]
+    for row, other in ((saved[0], saved[1]), (saved[1], saved[0])):
+        swapped = {**row, 'command': other['command'], 'approval': other['approval']}
+        assert restored([swapped]) == []
+        assert restored([{**swapped, 'id': other['id']}]) == []
+
+
+@pytest.mark.asyncio
+async def test_replaced_round_trip_can_be_proposed_again_after_only_a_smoke_check_passes(tmp_path, monkeypatch):
+    from jiuwenswarm.pact_core.runtime import WorkRuntime
+
+    register = WorkRuntime.register_checks
+
+    def revise_writer(runtime, work_id, *, expected_revision, checks, reason):
+        state = register(runtime, work_id, expected_revision=expected_revision, checks=checks, reason=reason)
+        if any(row['name'] == 'suite-ac1-check1' and row['command'] == COMPOSED for row in checks):
+            state = register(
+                runtime, work_id, expected_revision=state.revision,
+                checks=[{'name': 'suite-ac1-check1', 'command': USUAL_WRITE, 'requirement': state.contract['goal']}],
+                reason='Replace the writer method with a direct smoke check of its own operation.',
+            )
+        return state
+
+    monkeypatch.setattr(WorkRuntime, 'register_checks', revise_writer)
+    run = await run_hosted(tmp_path, Script(
+        project=PROJECT, first_draft=BAD, later_drafts=(GOOD,), reviewed=('writer', 'reader'),
+        checks={'writer': COMPOSED}, counterexample_reply=proposal(),
+    ))
+    assert run.exit_code == 0
+    (question,) = run.worker.coverage_prompts
+    methods = json.JSONDecoder().raw_decode(
+        question.split('Independently reviewed criteria and their registered commands:\n', 1)[1]
+    )[0]
+    assert {row['criterion_id']: row['registered_commands'] for row in methods} == {
+        'writer': [USUAL_WRITE], 'reader': [USUAL_READ],
+    }
+    assert run.feedback['coverage']['registered'] == ['suite-ac2-check101']
+    (audit,) = run.worker.coverage_review_prompts
+    producers = json.JSONDecoder().raw_decode(
+        audit.split('Reviewed producer criteria and their registered public commands:\n', 1)[1]
+    )[0]
+    assert producers[0]['registered_commands'] == [USUAL_WRITE]
+    assert 'reader lost an embedded separator' in run.worker.author_prompts[1]
     assert run.delivered_words() == GOOD

@@ -299,6 +299,18 @@ def pending_criteria(controller: Any, checks: list[dict[str, Any]]) -> list[dict
     return rows
 
 
+def _coverage_command_forms(source: str, definition: dict[str, Any], goal: str) -> tuple[str, ...]:
+    """Spellings of the current method for this Work's goal, including legitimate shell wrapping."""
+    from .suite import _suite_shell_command
+
+    if definition.get("disposition") not in ("pending", "admitted") or definition.get("requirement") != goal:
+        return ()
+    registered = definition["command"]
+    if registered != source and _suite_shell_command(source) == registered:
+        return source, registered
+    return (registered,)
+
+
 def _composition_scope(row: dict[str, Any], checks: list[dict[str, Any]], state: Any) -> str | None:
     """Bind a composition audit to this Work, its public clause and both sides' reviewed methods."""
     from .failure_routing import grounds
@@ -316,16 +328,17 @@ def _composition_scope(row: dict[str, Any], checks: list[dict[str, Any]], state:
         criterion, text = check["criterion_id"], check.get("criterion_text")
         if criterion not in participants or check.get("supplied") or type(text) is not str or not text.strip():
             continue
-        definition = definitions.get("suite-" + check["id"])
-        if definition and definition["disposition"] in ("pending", "admitted"):
+        definition = definitions.get("suite-" + check["id"], {})
+        forms = _coverage_command_forms(check["command"], definition, state.contract["goal"])
+        if forms:
             methods.setdefault(criterion, {})[check["id"]] = [
-                text, check["command"], definition["fingerprint"],
+                text, forms[0], definition["fingerprint"],
             ]
     if methods.keys() != participants:
         return None
     return _digest([
         state.work_id, state.contract_revision, grounds(state.contract, state.constraints),
-        row["id"], owner, peers, row.get("observation"), methods,
+        row["id"], owner, peers, row.get("observation"), row["command"], methods,
     ])
 
 
@@ -344,11 +357,13 @@ def recorded_coverage(
     part of the subset.
     """
     from . import coverage_counterexample as counterexample
+    from .suite import _suite_shell_command
 
     record = marker.get("coverage")
     rows = record.get("checks") if isinstance(record, dict) else None
     if not isinstance(rows, list):
         return []
+    definitions = {item["name"]: item for item in state.checks} if state is not None else {}
     index_of = {check["criterion_id"]: check["criterion_index"] for check in checks}
     texts = {check["criterion_id"]: check.get("criterion_text") for check in checks}
     for row in pending or ():
@@ -369,6 +384,7 @@ def recorded_coverage(
             or not command.strip()
             or type(criterion) is not str
             or index_of.get(criterion) != row.get("criterion_index")
+            or not name.startswith(f"ac{index_of.get(criterion)}-check")
             # The criterion must still be carried with the same wording the
             # observation was grounded in.
             or type(texts.get(criterion)) is not str
@@ -377,6 +393,14 @@ def recorded_coverage(
             or not counterexample.binds(row.get("approval"), command)
         ):
             continue
+        if state is not None:
+            # A recorded addition was already registered. Its name may since
+            # have been revised, including on Works with command-only approvals.
+            definition = definitions.get("suite-" + name)
+            if (not definition or definition["disposition"] not in ("pending", "admitted")
+                    or definition["command"] != _suite_shell_command(command)
+                    or definition["requirement"] != state.contract["goal"] or definition["files"]):
+                continue
         approval = row["approval"]
         if "uses_criterion_ids" in row or "composition_sha256" in approval:
             scope = _composition_scope(row, checks, state)
@@ -1064,25 +1088,16 @@ class _Stage:
     # -- registration and observation ----------------------------------
 
     def _register(self, state: Any) -> Any:
-        from .suite import _suite_shell_command, register_reviewed_checks
+        from .suite import register_reviewed_checks
 
         state = register_reviewed_checks(self.runtime, state, self.checks)
         self.controller._invocation.state = state
         definitions = {row["name"]: row for row in state.checks}
-        self.names = []
-        for check in self.checks:
-            name = "suite-" + check["id"]
-            definition = definitions.get(name)
-            if not definition or definition.get("disposition") not in ("pending", "admitted"):
-                continue
-            # Registration preserves a later revision under the same name.
-            # That revision cannot stand in for the composition the audit saw.
-            if check.get("uses_criterion_ids") and (
-                definition["command"] != _suite_shell_command(check["command"])
-                or definition["requirement"] != state.contract["goal"] or definition["files"]
-            ):
-                continue
-            self.names.append(name)
+        self.names = [
+            "suite-" + check["id"]
+            for check in self.checks
+            if definitions.get("suite-" + check["id"], {}).get("disposition") in ("pending", "admitted")
+        ]
         # The comparison is valid only between observations of the same contract and definitions.
         self.scope = _digest(
             [state.contract_revision, [[name, definitions[name].get("fingerprint")] for name in self.names]]
@@ -1528,11 +1543,12 @@ class _Stage:
             observed.add(criterion)
             if check.get("supplied") or type(text) is not str or not text.strip():
                 continue
+            forms = _coverage_command_forms(check["command"], definitions[name], state.contract["goal"])
+            if not forms:
+                continue
             criteria[criterion] = text
             known = commands.setdefault(criterion, [])
-            # Both forms of the same method: what the review returned, and what
-            # Core actually runs after the registration path chose its shell.
-            for form in (check["command"], definitions[name]["command"]):
+            for form in forms:
                 if form not in known:
                     known.append(form)
             runs = observation["checks"].get(name, {}).get("runs", ())
@@ -1650,6 +1666,7 @@ class _Stage:
             status = "no_usable_proposal" if refusals else "sound"
             return recorded(status, [], refusals, True), False
         taken = {check["id"] for check in self.checks}
+        taken.update(row["name"].removeprefix("suite-") for row in state.checks)
         index_of = {check["criterion_id"]: check["criterion_index"] for check in self.checks}
         index_of.update({name: row["criterion_index"] for name, row in pending.items()})
         added: list[dict[str, Any]] = []

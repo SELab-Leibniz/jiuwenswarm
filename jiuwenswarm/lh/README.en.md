@@ -177,11 +177,15 @@ requirements on S0, constructs a Goal Contract and Initial Plan, runs P1, and
 enters PACT's review, repair, acceptance and delivery loop. The `benchmark`
 workflow remains available as an explicit alternative.
 
-When public checks are ready, both the bounded and legacy P1 requests include
-each check's ID, target criteria and complete shell command as Core will register
-it. Multiline commands stay together. Under a size limit, commands that do not
-fit are omitted and counted. P1 can rerun them in a disposable checkout. A
-verification result requires Core to run the check on the candidate.
+Both bounded and legacy P1 requests include reproducible public commands.
+Methods prepared by public review include their check ID and target criteria.
+P1 omits a method when Core has suspended it or its current command differs
+from the one reviewed for that criterion. An ordinary caller-provided
+`--verify` command is marked `supplied` and can appear even without generated
+checks. A host-specific check is marked `host_only` and runs in Core. Both
+sources share a size limit. Multiline commands stay together and omitted entries
+are counted. P1 can rerun public commands in a disposable checkout. A verification
+result requires Core to run the check on the candidate.
 
 The suite supports Work-bound planning checkpoints, parallel independent
 criterion review, isolated executable reviewers, check-method diagnosis,
@@ -740,6 +744,8 @@ default the controller then runs a feedback stage:
   original requirement, quoted clause and reviewed methods on both sides.
   If a producer's method changes, or Core now registers a different command
   under the composed check's name, the feedback stage excludes the old check.
+  Core retains its existing registration. A later complete review can admit
+  or suspend the method on the evidence available then.
 - Only `reproduced` and `inconsistent` checks are handed to the original
   author, for one turn. The prompt keeps the whole original requirement and
   says that the checks cover only part of the criteria. When the subset holds

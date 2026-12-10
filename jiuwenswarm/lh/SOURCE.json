@@ -262,7 +262,7 @@
       "source_sha256": "6768f8e0f2db7738dad2cbbb840fc4e44c5c7aa9521e04682d6929688ed50e59"
     },
     "jiuwenswarm/lh/partial_review_feedback.py": {
-      "sha256": "6fcff7ac8ce636e02906b28fc051a006518c3300e8817de602714e3f27e66a3e"
+      "sha256": "e280ff41e64d21e52e277ef1510d0dbc9c5dc0505a2cf19fedfd42ddde8c2b81"
     },
     "jiuwenswarm/lh/planning_calls.py": {
       "sha256": "3e0081e93095b62c907f5727fe5d7ce81fe6900cd0ff6607604a468f0cdaba2b",
@@ -409,7 +409,7 @@
       "source_sha256": "75159a820e82dd918c3c694ebe6639c425accc8854cbe2d5e17a6b8afcf4c0af"
     },
     "jiuwenswarm/lh/suite.py": {
-      "sha256": "36d0c75abd0650074aad847358de5bc881f9f215e07963d1c8e97d428821239a",
+      "sha256": "78d173ec8e01c5de0b4cf2f9f6a0b69546fea24e6c81166c0f54e21327b89f95",
       "source": "src/long_horizon/suite.py",
       "source_sha256": "bbcc073b2a38499294d076c0153a1c05c0614b5d15e481ae10ab8de9e60d9f7b"
     },
