@@ -550,7 +550,7 @@ def review_prompt(
             else ""
         )
         + f"Criterion under audit:\n{json.dumps({'id': criterion_id, 'text': criterion}, ensure_ascii=False)}\n"
-        + ("Quoted clause from the original requirement or an explicit constraint:\n" if producers or no_method_reason
+        + ("Quoted clause from the original requirement or an explicit constraint:\n" if producers
            else "Obligation the proposal quotes from that criterion:\n")
         + f"{quote}\n"
         "Commands already registered and independently reviewed for this criterion:\n"
