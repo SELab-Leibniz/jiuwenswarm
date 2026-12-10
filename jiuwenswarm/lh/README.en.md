@@ -182,7 +182,9 @@ Methods prepared by public review include their check ID and target criteria.
 P1 omits a method when Core has suspended it or its current command differs
 from the one reviewed for that criterion. An ordinary caller-provided
 `--verify` command is marked `supplied` and can appear even without generated
-checks. A host-specific check is marked `host_only` and runs in Core. Both
+checks. A host-specific check is marked `host_only` and runs in Core. Bounded
+P1 receives the public failure diagnostics with host transport addresses and
+receipt pointers filtered out. Both
 sources share a size limit. Multiline commands stay together and omitted entries
 are counted. P1 can rerun public commands in a disposable checkout. A verification
 result requires Core to run the check on the candidate.

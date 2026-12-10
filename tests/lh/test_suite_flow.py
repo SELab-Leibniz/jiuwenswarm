@@ -472,6 +472,17 @@ async def test_bounded_p1_offers_whole_registered_commands_and_keeps_host_output
     ]
     supplied = shlex.join([sys.executable, "-c", "print('observed host output\\nPACT_REVIEW_READY'); exit(1)"])
     if host_only:
+        from jiuwenswarm.lh.harbor_unified.public_check_outcome import POINTER, RPC_CLIENT, RPC_SOCKET
+
+        receipt_id = "1234567890abcdef" * 2
+        # A local subprocess emits representative streams; the host transport is never opened.
+        diagnostic = (
+            "AssertionError: greeting should be hello\n"
+            + RPC_CLIENT + " --socket " + RPC_SOCKET + "\n"
+            + "token=synthetic-secret-for-test\n" + POINTER + receipt_id
+        )
+        source = f"import sys; print('observed host output'); print({diagnostic!r}, file=sys.stderr); sys.exit(1)"
+        supplied = shlex.join([sys.executable, "-c", source])
         monkeypatch.setattr("jiuwenswarm.lh.suite.is_rpc_public_check_command", lambda text: text == supplied)
     args = replace(trial(tmp_path, git_repo_factory), control_profile="bounded", verify_command=supplied, max_turns=2)
     calls = []
@@ -507,11 +518,14 @@ async def test_bounded_p1_offers_whole_registered_commands_and_keeps_host_output
         assert "[SUITE_PUBLIC_VERIFICATION]" not in [label for label, _, _ in calls]
     if scale == "1":
         assert "long-method-start" not in p1 and "long-method-end" not in p1
-    assert "Host public candidate check: failed" in p1
+    observation, _ = json.JSONDecoder().raw_decode(p1.split("Core owns verification and acceptance.\n", 1)[1])
+    assert observation.startswith("Host public candidate check: failed\n")
     if host_only:
-        assert "observed host output" not in p1
+        assert "observed host output" in observation and "AssertionError: greeting should be hello" in observation
+        assert all(private not in p1 for private in (supplied, RPC_CLIENT, RPC_SOCKET, POINTER, receipt_id))
+        assert "synthetic-secret-for-test" not in p1
     else:
-        assert "observed host output\\nPACT_REVIEW_READY" in p1
+        assert "observed host output\nPACT_REVIEW_READY" in observation
     assert "PACT_REVIEW_READY" not in p1.splitlines()
     assert not report["internal_accepted"] and not report["delivered"]
     assert report["public_candidate_gate"]["status"] == "no_valid_candidate"
