@@ -299,8 +299,39 @@ def pending_criteria(controller: Any, checks: list[dict[str, Any]]) -> list[dict
     return rows
 
 
+def _composition_scope(row: dict[str, Any], checks: list[dict[str, Any]], state: Any) -> str | None:
+    """Bind a composition audit to this Work, its public clause and both sides' reviewed methods."""
+    from .failure_routing import grounds
+
+    peers = row.get("uses_criterion_ids")
+    owner = row.get("criterion_id")
+    if state is None or not isinstance(peers, list) or not peers or not all(type(peer) is str for peer in peers):
+        return None
+    participants = {owner, *peers}
+    if len(participants) != len(peers) + 1:
+        return None
+    definitions = {definition["name"]: definition for definition in state.checks}
+    methods = {}
+    for check in checks:
+        criterion, text = check["criterion_id"], check.get("criterion_text")
+        if criterion not in participants or check.get("supplied") or type(text) is not str or not text.strip():
+            continue
+        definition = definitions.get("suite-" + check["id"])
+        if definition and definition["disposition"] in ("pending", "admitted"):
+            methods.setdefault(criterion, {})[check["id"]] = [
+                text, check["command"], definition["fingerprint"],
+            ]
+    if methods.keys() != participants:
+        return None
+    return _digest([
+        state.work_id, state.contract_revision, grounds(state.contract, state.constraints),
+        row["id"], owner, peers, row.get("observation"), methods,
+    ])
+
+
 def recorded_coverage(
     marker: dict[str, Any], checks: list[dict[str, Any]], pending: list[dict[str, Any]] | None = None,
+    *, state: Any = None,
 ) -> list[dict[str, Any]]:
     """Observations an earlier observation of this Work added, in carriage shape.
 
@@ -346,6 +377,11 @@ def recorded_coverage(
             or not counterexample.binds(row.get("approval"), command)
         ):
             continue
+        approval = row["approval"]
+        if "uses_criterion_ids" in row or "composition_sha256" in approval:
+            scope = _composition_scope(row, checks, state)
+            if scope is None or scope != approval.get("composition_sha256"):
+                continue
         taken.add(name)
         adopted.append(
             {
@@ -354,6 +390,8 @@ def recorded_coverage(
                 "criterion_id": criterion,
                 "criterion_index": index_of[criterion],
                 "criterion_text": texts[criterion],
+                **({"uses_criterion_ids": row["uses_criterion_ids"], "observation": row["observation"]}
+                   if "uses_criterion_ids" in row else {}),
                 "approval": dict(row["approval"]),
                 "supplied": True,
             }
@@ -1026,16 +1064,25 @@ class _Stage:
     # -- registration and observation ----------------------------------
 
     def _register(self, state: Any) -> Any:
-        from .suite import register_reviewed_checks
+        from .suite import _suite_shell_command, register_reviewed_checks
 
         state = register_reviewed_checks(self.runtime, state, self.checks)
         self.controller._invocation.state = state
         definitions = {row["name"]: row for row in state.checks}
-        self.names = [
-            "suite-" + check["id"]
-            for check in self.checks
-            if definitions.get("suite-" + check["id"], {}).get("disposition") in ("pending", "admitted")
-        ]
+        self.names = []
+        for check in self.checks:
+            name = "suite-" + check["id"]
+            definition = definitions.get(name)
+            if not definition or definition.get("disposition") not in ("pending", "admitted"):
+                continue
+            # Registration preserves a later revision under the same name.
+            # That revision cannot stand in for the composition the audit saw.
+            if check.get("uses_criterion_ids") and (
+                definition["command"] != _suite_shell_command(check["command"])
+                or definition["requirement"] != state.contract["goal"] or definition["files"]
+            ):
+                continue
+            self.names.append(name)
         # The comparison is valid only between observations of the same contract and definitions.
         self.scope = _digest(
             [state.contract_revision, [[name, definitions[name].get("fingerprint")] for name in self.names]]
@@ -1517,13 +1564,10 @@ class _Stage:
         refusal, deadline = self._coverage_admission(observation)
         if refusal is not None:
             return "not_admitted"
-        definitions = {definition["name"]: definition for definition in state.checks}
-        registered = [
-            definitions["suite-" + check["id"]]["command"]
-            for check in self.checks
-            if check["criterion_id"] == row["criterion_id"]
-            and not check.get("supplied")
-            and "suite-" + check["id"] in self.names
+        criteria, commands, _, _ = self._coverage_inputs(state, observation)
+        producers = [
+            {"criterion_id": peer, "criterion": criteria[peer], "registered_commands": commands[peer]}
+            for peer in row.get("uses_criterion_ids", ())
         ]
         text, failure = counterexample.ask(
             self.controller, self.output, self.budget, state, self.resolved, counterexample.review_prompt(
@@ -1531,10 +1575,11 @@ class _Stage:
                 state.constraints,
                 row["criterion_id"],
                 row["criterion_text"],
-                registered,
+                commands.get(row["criterion_id"], []),
                 row["command"],
                 row["observation"],
                 reason,
+                producers=producers,
             ), deadline, stage=counterexample.REVIEW_STAGE,
         )
         if failure is not None:
@@ -1629,13 +1674,22 @@ class _Stage:
                     criteria[row["criterion_id"]] if open_row is None else open_row["criterion_text"]
                 ),
                 "observation": row["observation"],
+                **({"uses_criterion_ids": row["uses_criterion_ids"]} if row.get("uses_criterion_ids") else {}),
             }
+            composition_scope = None
+            if candidate.get("uses_criterion_ids"):
+                composition_scope = _composition_scope(candidate, self.checks, state)
+                if composition_scope is None:
+                    refusals.append({"criterion_id": row["criterion_id"], "reason": "unreviewed_criterion"})
+                    continue
             approval = counterexample.approval_record(
                 self._audit(state, observation, candidate, None if open_row is None else open_row["reason"]),
                 row["command"],
             )
             reviews.append({"criterion_id": row["criterion_id"], **approval})
             if approval["status"] == "approved":
+                if composition_scope is not None:
+                    approval["composition_sha256"] = composition_scope
                 added.append({**candidate, "approval": approval, "supplied": True})
         if not added:
             # The proposals were wrong, ambiguous, or got no usable audit. The
@@ -2231,7 +2285,7 @@ class _Stage:
         turns = 0
         # An observation an earlier invocation of this Work added belongs to the
         # subset as much as the carried reviewed checks do.
-        self.checks = [*self.checks, *recorded_coverage(marker, self.checks, self.pending)]
+        self.checks = [*self.checks, *recorded_coverage(marker, self.checks, self.pending, state=state)]
         if interrupted_round({"partial_review_feedback": marker}):
             raise RuntimeStateError(
                 "not_auto_resumable: partial-review feedback turn was admitted but its candidate was not saved"
@@ -2511,7 +2565,10 @@ def projection(marker: dict[str, Any] | None) -> dict[str, Any] | None:
     first = marker.get("first_draft") if isinstance(marker.get("first_draft"), dict) else {}
     checks = marker.get("checks")
     coverage = marker.get("coverage") if isinstance(marker.get("coverage"), dict) else {}
-    added = coverage.get("registered")
+    registered = coverage.get("registered")
+    added = 0
+    if isinstance(checks, list) and isinstance(registered, list):
+        added = sum(1 for row in checks if isinstance(row, dict) and row.get("name") in registered)
     from . import failure_routing
 
     readings = [row for row in marker.get("routing", []) if isinstance(row, dict)]
@@ -2527,7 +2584,7 @@ def projection(marker: dict[str, Any] | None) -> dict[str, Any] | None:
         "rounds_selected": len(chosen),
         "selected": "later_draft" if chosen else "first_draft",
         # Only a question that actually added an observation is reported.
-        **({"coverage_checks": len(added)} if isinstance(added, list) and added else {}),
+        **({"coverage_checks": added} if added else {}),
         # How many failures a reading was asked about and where they went; the
         # quotes, commands and output of that reading stay in the private record.
         **({"failure_routing": routed} if routed is not None else {}),

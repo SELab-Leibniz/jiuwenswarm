@@ -184,6 +184,13 @@ def prompt(
         "nothing the wording does not promise: an internal structure, a message, or one of several "
         "implementations the contract permits is not an obligation. One command may cover several obligations; "
         "if the registered commands already enter every obligation, say so and return no proposal.\n"
+        "When the original requirement promises a flow across reviewed criteria, check whether any command feeds "
+        "one public operation's actual output or resulting state into the next and asserts the promised result. "
+        "Testing both operations separately, comparing a value to itself, or checking only counts is not evidence "
+        "of that flow. For a missing flow, use the consumer's criterion_id, list the other reviewed criteria "
+        "used as inputs in uses_criterion_ids, and quote the whole clause promising the outcome from the "
+        "original requirement or an explicit constraint in observation. Omit uses_criterion_ids for a check "
+        "of one criterion. Do not combine independent features merely because both exist.\n"
         "Registered commands run as /bin/sh command lines from a fresh checkout of a candidate revision. Do not "
         "propose a command that is already registered, a criterion that is not listed, or a check for anything "
         "outside the listed criteria.\n"
@@ -395,9 +402,22 @@ def proposals(
         # is not part of it, so one byte string is what is audited, approved,
         # registered, recorded and compared.
         command = command.strip()
-        if criterion in criteria:
-            # A criterion with an independently reviewed method: the obligation
-            # has to be in the wording that method was reviewed against.
+        peers = row.get("uses_criterion_ids", [])
+        if not isinstance(peers, list) or not all(isinstance(peer, str) for peer in peers):
+            refused.append({"criterion_id": criterion, "reason": "malformed"})
+            continue
+        if criterion in peers or len(peers) != len(set(peers)):
+            refused.append({"criterion_id": criterion, "reason": "malformed"})
+            continue
+        if peers:
+            # A composed check still has one owner. Sibling criteria describe
+            # its inputs, not authority to invent an interaction between APIs.
+            if criterion not in criteria or any(peer not in criteria for peer in peers):
+                refused.append({"criterion_id": criterion, "reason": "unreviewed_criterion"})
+                continue
+            grounded = any(cites(quote, source) for source in grounds)
+        elif criterion in criteria:
+            # An isolated obligation belongs to this criterion's own wording.
             grounded = _normalized(quote) in _normalized(criteria[criterion])
         elif criterion in (pending or {}):
             # A criterion its own review left without any method. Nothing was
@@ -414,8 +434,9 @@ def proposals(
         if not grounded:
             refused.append({"criterion_id": criterion, "reason": "not_grounded"})
             continue
-        if any(command == registered for registered in commands.get(criterion, ())):
-            # Running a registered command again is no new observation.
+        compared = commands.values() if peers else (commands.get(criterion, ()),)
+        if any(command in forms for forms in compared):
+            # Reassigning an existing command to another criterion is not a new observation.
             refused.append({"criterion_id": criterion, "reason": "duplicate_command"})
             continue
         if _references_public_tests(command):
@@ -431,7 +452,8 @@ def proposals(
             refused.append({"criterion_id": criterion, "reason": "limit_reached"})
             continue
         seen.add(criterion)
-        accepted.append({"criterion_id": criterion, "command": command, "observation": quote})
+        accepted.append({"criterion_id": criterion, "command": command, "observation": quote,
+                         **({"uses_criterion_ids": peers} if peers else {})})
     return accepted, refused
 
 
@@ -453,6 +475,8 @@ def review_prompt(
     command: str,
     quote: str,
     no_method_reason: str | None = None,
+    *,
+    producers: list[dict[str, Any]] | None = None,
 ) -> str:
     """Audit one proposed command and the one result it expects, against the requirement.
 
@@ -526,10 +550,18 @@ def review_prompt(
             else ""
         )
         + f"Criterion under audit:\n{json.dumps({'id': criterion_id, 'text': criterion}, ensure_ascii=False)}\n"
-        f"Obligation the proposal quotes from that criterion:\n{quote}\n"
+        + ("Quoted clause from the original requirement or an explicit constraint:\n" if producers or no_method_reason
+           else "Obligation the proposal quotes from that criterion:\n")
+        + f"{quote}\n"
         "Commands already registered and independently reviewed for this criterion:\n"
         f"{json.dumps(list(registered), ensure_ascii=False, indent=2)}\n"
-        f"Proposed check to audit:\n{json.dumps(draft, ensure_ascii=False, indent=2)}\n"
+        + ("Reviewed producer criteria and their registered public commands:\n"
+           + json.dumps(producers, ensure_ascii=False, indent=2)
+           + "\nTrace the producer's actual output or state into the public consumer. Verify that the quoted "
+           "clause promises the asserted outcome and that the registered methods do not already check it. "
+           "Reject unpromised interactions, intermediate representations, and stricter outcomes.\n"
+           if producers else "")
+        + f"Proposed check to audit:\n{json.dumps(draft, ensure_ascii=False, indent=2)}\n"
         f"Original requirement:\n{json.dumps(contract, ensure_ascii=False, indent=2)}\n"
         f"Explicit constraints:\n{json.dumps(list(constraints), ensure_ascii=False)}\n"
         "Return the complete replacement verification object for this criterion as the only content of one "

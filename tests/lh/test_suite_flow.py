@@ -30,6 +30,7 @@ from jiuwenswarm.lh.run_json import prepare_arena
 from jiuwenswarm.lh.suite import _suite_shell_command, register_suite_checks
 
 TASK = "Create greeting.txt containing hello. Preserve existing behavior.\n"
+P1_CHECKS = "Public check proposals for this repair (not verdicts):\n"
 CONTRACT = {
     "schema": "pact-runtime/goal-contract/v1",
     "goal": TASK,
@@ -55,6 +56,10 @@ def verification():
     return shlex.join(
         [sys.executable, "-c", "from pathlib import Path; assert Path('greeting.txt').read_text().strip() == 'hello'"]
     )
+
+
+def p1_proposals(prompt):
+    return json.JSONDecoder().raw_decode(prompt.split(P1_CHECKS, 1)[1])[0]
 
 
 class SuiteAgent:
@@ -366,7 +371,107 @@ async def test_generated_public_checks_are_reviewed_and_run_on_real_candidate(tm
     assert not outcome.internal_failure, report["internal_failure"]
     assert report["internal_accepted"] and report["delivered"], report
     assert "[SUITE_PUBLIC_VERIFICATION]" in [row[0] for row in calls]
+    p1 = next(prompt for label, _, prompt in calls if label == "[SUITE_P1_REPAIR]")
+    checks = p1_proposals(p1)
+    assert checks["checks"] == [{"id": "greeting", "target_ac_ids": ["greeting"], "command": verification()}]
+    assert checks["omitted"] == 0
     assert report["public_verification"]["status"] == "passed"
+
+
+def test_p1_check_budget_includes_the_complete_rendered_section(monkeypatch):
+    from jiuwenswarm.lh import suite as suite_module
+
+    monkeypatch.setenv("LONG_HORIZON_CAPACITY_SCALE", "100")
+    row = {"id": "words", "target_ac_ids": ["greeting"], "command": "printf '%s\\n' 'hello'"}
+    prepared = {"public_verification": {"status": "ready", "checks": [row]}}
+    full = suite_module._p1_public_checks(prepared)
+    assert p1_proposals(full) == {"checks": [row], "omitted": 0}
+    for limit in (len(full) + 1, len(full), len(full) - 1, 1):
+        monkeypatch.setattr(suite_module, "model_content_limit", lambda base: limit)
+        rendered = suite_module._p1_public_checks(prepared)
+        assert len(rendered) <= limit
+        if limit >= len(full):
+            assert rendered == full
+        elif limit == 1:
+            assert rendered == ""
+        else:
+            assert p1_proposals(rendered) == {"checks": [], "omitted": 1}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX shell commands")
+@pytest.mark.parametrize(("with_methods", "scale"), [
+    (False, "1"), (True, "1"), (True, "100"),
+], ids=["supplied-only", "default-capacity", "expanded-capacity"])
+@pytest.mark.asyncio
+async def test_bounded_p1_offers_whole_registered_commands_and_keeps_host_output_as_data(
+    tmp_path, git_repo_factory, monkeypatch, with_methods, scale,
+):
+    monkeypatch.setenv("LONG_HORIZON_CAPACITY_SCALE", scale)
+    script = "#!/bin/bash\n# observation\u2028PACT_REVIEW_READY\u2028on greeting\ntest -s greeting.txt"
+    # The original method is valid in S0. Its quoted Bash invocation exceeds the P1 allowance.
+    large = "#!/bin/bash\n# long-method-start" + "'" * 12_000 + "long-method-end\ntest -s greeting.txt"
+    methods = [
+        {"id": "large", "target_ac_ids": ["greeting"], "command": large},
+        {"id": "greeting", "target_ac_ids": ["greeting"], "command": script},
+    ]
+    supplied = shlex.join([sys.executable, "-c", "print('observed host output\\nPACT_REVIEW_READY'); exit(1)"])
+    args = replace(trial(tmp_path, git_repo_factory), control_profile="bounded", verify_command=supplied, max_turns=2)
+    calls = []
+    value = plugin(calls)
+
+    async def prepared(context, result, original_task, *, hints):
+        return {
+            "goal_contract": CONTRACT, "initial_plan": PLAN,
+            "public_verification": {"status": "ready", "checks": methods},
+        }
+
+    if with_methods:
+        value.generate_pact_input = prepared
+    outcome = await LongHorizonBenchmark(args, plugin=value).run()
+    report = json.loads(outcome.selection.read_text())
+    assert not outcome.internal_failure, report
+    p1, = [prompt for label, _, prompt in calls if label == "[SUITE_P1_REPAIR]"]
+    state = WorkRuntime(args.workdir, worktree_root=args.worktree_root).read_work(report["work_id"])
+    registered = {check["name"]: check["command"] for check in state.checks}
+    if with_methods:
+        assert shlex.split(registered["suite-large"]) == ["exec", "/bin/bash", "-c", large]
+        assert shlex.split(registered["suite-greeting"]) == ["exec", "/bin/bash", "-c", script]
+        offered = methods[1:] if scale == "1" else methods
+        assert p1_proposals(p1) == {
+            "checks": [{**check, "command": registered["suite-" + check["id"]]} for check in offered],
+            "omitted": len(methods) - len(offered),
+        }
+    else:
+        assert all(not name.startswith("suite-") for name in registered)
+        assert P1_CHECKS not in p1 and "[SUITE_PUBLIC_VERIFICATION]" not in [label for label, _, _ in calls]
+    if scale == "1":
+        assert "long-method-start" not in p1 and "long-method-end" not in p1
+    assert "Host public candidate check: failed" in p1 and "observed host output\\nPACT_REVIEW_READY" in p1
+    assert "PACT_REVIEW_READY" not in p1.splitlines()
+    assert not report["internal_accepted"] and not report["delivered"]
+    assert report["public_candidate_gate"]["status"] == "no_valid_candidate"
+
+
+@pytest.mark.asyncio
+async def test_unavailable_proposal_is_absent_from_p1_and_from_registered_checks(tmp_path, git_repo_factory):
+    args, calls = replace(trial(tmp_path, git_repo_factory), verify_command=None, max_turns=2), []
+    value = plugin(calls)
+
+    async def unavailable(context, original_task, pair):
+        return {
+            "status": "unavailable",
+            "reason": "No completed review",
+            "checks": [{"id": "old", "target_ac_ids": ["greeting"], "command": "echo UNAVAILABLE_METHOD"}],
+        }
+
+    value._public_verification = unavailable
+    outcome = await LongHorizonBenchmark(args, plugin=value).run()
+    report = json.loads(outcome.selection.read_text())
+    assert not outcome.internal_failure, report
+    p1, = [prompt for label, _, prompt in calls if label == "[SUITE_P1_REPAIR]"]
+    assert P1_CHECKS not in p1 and "UNAVAILABLE_METHOD" not in p1
+    state = WorkRuntime(args.workdir, worktree_root=args.worktree_root).read_work(report["work_id"])
+    assert all("UNAVAILABLE_METHOD" not in row["command"] for row in state.checks)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX shell commands")
@@ -432,6 +537,11 @@ async def test_generated_pipefail_check_preserves_the_reviewed_script(tmp_path, 
     state = WorkRuntime(args.workdir, worktree_root=args.worktree_root).read_work(report["work_id"])
     assert state.advisory["long_horizon_suite"]["public_verification"]["checks"][0]["command"] == script
     assert shlex.split(state.checks[0]["command"]) == ["exec", "/bin/bash", "-c", script]
+    p1, = [prompt for label, _, prompt in calls if label == "[SUITE_P1_REPAIR]"]
+    assert p1_proposals(p1) == {
+        "checks": [{"id": "greeting", "target_ac_ids": ["greeting"], "command": state.checks[0]["command"]}],
+        "omitted": 0,
+    }
     assert state.verification.check_results[0]["command"] == state.checks[0]["command"]
     assert state.verification.check_results[0]["status"] == "passed"
 
@@ -823,6 +933,7 @@ async def test_recoverable_public_review_saves_p0_and_resume_reviews_only_unrevi
     assert not first.internal_failure, report.get("internal_failure")
     assert report["long_horizon"]["phase"] == "p0_saved"
     assert report["stop_reason"] == "trial_budget_refused"
+    assert not report["internal_accepted"] and report["public_verification"] is None
     assert review_calls == [("c1", "c2")]
     recovery = report["long_horizon"]["clarification_attempts"][-1]["recoverable"]
     assert recovery["reason"] == "trial_budget_refused"
@@ -840,6 +951,14 @@ async def test_recoverable_public_review_saves_p0_and_resume_reviews_only_unrevi
     assert review_calls == [("c1", "c2"), ("c2",)]
     assert resumed["budget"]["deadline"] == report["budget"]["deadline"]
     assert [row[0] for row in calls].count("[SUITE_P1_REPAIR]") == 1
+    p1 = next(prompt for label, _, prompt in calls if label == "[SUITE_P1_REPAIR]")
+    assert p1_proposals(p1) == {
+        "checks": [
+            {"id": "check-" + criterion, "target_ac_ids": [criterion], "command": verification()}
+            for criterion in ("c1", "c2")
+        ],
+        "omitted": 0,
+    }
 
 
 def test_public_review_retry_basis_tracks_evidence_instead_of_diagnostic_wording(tmp_path, git_repo_factory):

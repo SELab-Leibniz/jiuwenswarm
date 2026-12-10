@@ -177,6 +177,12 @@ requirements on S0, constructs a Goal Contract and Initial Plan, runs P1, and
 enters PACT's review, repair, acceptance and delivery loop. The `benchmark`
 workflow remains available as an explicit alternative.
 
+When public checks are ready, both the bounded and legacy P1 requests include
+each check's ID, target criteria and complete shell command as Core will register
+it. Multiline commands stay together. Under a size limit, commands that do not
+fit are omitted and counted. P1 can rerun them in a disposable checkout. A
+verification result requires Core to run the check on the candidate.
+
 The suite supports Work-bound planning checkpoints, parallel independent
 criterion review, isolated executable reviewers, check-method diagnosis,
 time-based review admission, candidate archives and finishing reserves. Early
@@ -678,8 +684,15 @@ default the controller then runs a feedback stage:
   name two conditions and promise what holds when they meet; a command that
   enters the interface with one of them unsatisfied asserts the other case
   instead and passes both on an implementation that honors the promise and on
-  one that ignores it. For a criterion with an independently reviewed method,
-  a proposal must quote an obligation stated by that criterion. The command
+  one that ignores it. A proposal for a single reviewed criterion must quote
+  its own obligation. When the original task or an explicit constraint promises
+  behavior across criteria, the proposal quotes the whole clause, names the
+  consumer as its owner and lists the reviewed producers in `uses_criterion_ids`.
+  The independent reviewer sees the original requirement and both sides' public
+  checks, and verifies that the new command feeds the producer's actual output
+  or state into the public consumer. For example, a read/write round trip can
+  require recovery of the original fields while leaving the escaping scheme
+  open. A check that prescribes one such scheme cannot send the draft back. The command
   must be eligible for registration, stand on its own and check behavior
   beyond the commands already registered for that criterion. Commands that run
   a project test file are rejected. The review admits at most one proposal per
@@ -723,7 +736,10 @@ default the controller then runs a feedback stage:
   reply without new public evidence all end the stage instead of asking again.
   An approved observation is carried into a later invocation of the same Work
   and registered there again, and only while the carried approval still binds
-  its own command bytes.
+  its own command bytes. Restoring a composed check also requires the same
+  original requirement, quoted clause and reviewed methods on both sides.
+  If a producer's method changes, or Core now registers a different command
+  under the composed check's name, the feedback stage excludes the old check.
 - Only `reproduced` and `inconsistent` checks are handed to the original
   author, for one turn. The prompt keeps the whole original requirement and
   says that the checks cover only part of the criteria. When the subset holds
