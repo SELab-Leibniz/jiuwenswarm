@@ -732,3 +732,132 @@ def test_ledger_finish_failure_keeps_the_lane_turn_in_usage(triple, tmp_path):
     # Each lane's real turn is still counted although its ledger close failed.
     assert len(lane_turns(receipt)) == 3
     assert receipt["usage"]["input_tokens"] >= 300
+
+
+# -- r5 follow-ups -------------------------------------------------------------
+
+
+def test_owner_stop_outranks_a_sibling_native_interrupt(triple, tmp_path):
+    from jiuwenswarm.long_horizon.clarification.budget import SideCallInterrupted
+    from jiuwenswarm.long_horizon.pact.long_horizon_evidence import ClarificationStopped
+
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+    gate = asyncio.Event()
+
+    async def hook(target, result):
+        if target == "tests/a.py":
+            stop = ClarificationStopped("owner stop")
+            stop.optional_stop = True
+            gate.set()
+            raise stop
+        await gate.wait()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            pass
+        raise SideCallInterrupted("native turn cancelled")
+
+    worker.lane_hook = hook
+
+    class Uncapped(WindowStopAdmission):
+        def try_admit_optional(self, stage):
+            return Ticket()
+
+        def raise_if_optional_stopped(self, stage):
+            return None
+
+    with pytest.raises(ClarificationStopped):
+        run_model(snapshot, worker, tmp_path / "model", admission=Uncapped())
+
+
+def test_ledger_failure_never_masks_a_lane_integrity_error(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/a.py")])
+
+    async def hook(target, result):
+        if target == "tests/b.py":
+            raise SideCallIntegrityError("tool event session mismatch")
+
+    worker.lane_hook = hook
+
+    class FinishFails(WindowStopAdmission):
+        def try_admit_optional(self, stage):
+            return Ticket()
+
+        def raise_if_optional_stopped(self, stage):
+            return None
+
+        def finish(self, ticket, *, status, detail=""):
+            if detail == "SideCallIntegrityError":
+                raise OSError("ledger write failed")
+
+    with pytest.raises(SideCallIntegrityError):
+        run_model(snapshot, worker, tmp_path / "model", admission=FinishFails())
+
+
+def test_second_cancellation_during_the_join_still_settles(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+    failed = asyncio.Event()
+    draining = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hook(target, result):
+        if target == "tests/a.py":
+            return
+        if target == "tests/b.py":
+            await asyncio.sleep(0.01)
+            failed.set()
+            raise SideCallIntegrityError("lane failed")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # A slow cleanup keeps the join open while the parent is cancelled.
+            draining.set()
+            await release.wait()
+            raise
+
+    worker.lane_hook = hook
+    output = tmp_path / "model"
+
+    async def main():
+        task = asyncio.create_task(model_for(snapshot, worker, output)
+                                   .generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+        await draining.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await task
+        return raised.value
+
+    error = asyncio.run(main())
+    assert len([item for item in error.usage_details if item.get("input_tokens") == 100]) == 1
+    receipt = receipt_for(output)
+    assert receipt["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("pair_only", [False, True])
+def test_single_lane_projection_hard_deadline_propagates(triple, tmp_path, pair_only):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    files = ("tests/a.py",) if not pair_only else LANE_FILES
+    worker = FanWorker(workspace, synthesis=[unavailable()], lane_files=files,
+                       supplement_reads=["tests/a.py"])
+
+    class Projecting(WindowStopAdmission):
+        supports_following_optional_projection = not pair_only
+
+        def optional_pair_stop(self, first, second, *, following_stages=()):
+            return "window_budget_exhausted"
+
+        def raise_if_optional_stopped(self, stage):
+            return None
+
+    with pytest.raises(SideCallBudgetExhausted) as raised:
+        run_model(snapshot, worker, tmp_path / "model", admission=Projecting())
+    assert raised.value.stop_reason == "window_budget_exhausted"
