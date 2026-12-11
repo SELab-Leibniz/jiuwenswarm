@@ -74,17 +74,23 @@ async def test_after_the_repair_the_bad_first_draft_gets_the_real_assertion_and_
 
 @pytest.mark.asyncio
 async def test_a_check_its_generator_cannot_repair_is_left_unverified_and_never_reaches_the_author(tmp_path):
-    script = Script(first_draft=DRAFT, later_drafts=(SUFFIX_REPAIRED,), checks={"suffix": BARE_SUFFIX})
+    script = Script(
+        first_draft=DRAFT, later_drafts=(SUFFIX_REPAIRED,), checks={"suffix": BARE_SUFFIX},
+        reviewed=("export", "unchanged", "suffix", "empty"), unrepairable=("suffix",), after_repairs_spent=("empty",),
+    )
     run = await run_hosted(tmp_path, script)
 
     # Every repair turn got the refusal; the criterion has no method, and the others keep theirs.
+    # The spent repair turns are local to that criterion: the criterion after it is still reviewed.
     assert len(run.worker.repair_prompts) == 5 and all(READ_REFUSAL in p for _, p in run.worker.repair_prompts)
     assert run.finished["outcome"]["stop_reason"] == "native_repair_exhausted"
     assert run.feedback["review"]["unverified_criteria"] == ["suffix", "branch"]
+    assert run.feedback["review"]["reviewed_criteria"] == ["empty", "export", "unchanged"]
     assert SUFFIX_CHECK not in {row["name"] for row in run.state.checks}
-    assert len(run.worker.author_prompts) == 1
-    assert stage(run)["stop"] == "all_reviewed_checks_passed"
-    assert run.delivered_words() == DRAFT
+    # The reviewed check of the later criterion reaches the author; the unrepaired one never does.
+    assert len(run.worker.author_prompts) == 2
+    handed = {row["name"] for row in public_failures(run.worker.author_prompts[1])}
+    assert "suite-ac4-check1" in handed and SUFFIX_CHECK not in handed
 
 
 @pytest.mark.asyncio

@@ -1217,6 +1217,34 @@ class NativeStageRunner:
             )
         return tuple(rows)
 
+    def _local_repair_exhaustion(self, exc: BaseException, child: Any) -> bool:
+        """Whether ``exc`` is this criterion's own spent public artifact repair budget.
+
+        Only the native model's typed repair exhaustion, marked at the point
+        its per-criterion synthesis attempts ran out, with evidence inside the
+        criterion's own native root qualifies. A deadline, an admission
+        refusal, an optional stop or a wrapped group still end the review.
+        """
+        leaves = list(_leaf_exceptions(exc))
+        if len(leaves) != 1:
+            return False
+        (leaf,) = leaves
+        if (
+            not isinstance(leaf, self.exhausted)
+            or isinstance(leaf, self.stopped)
+            or getattr(leaf, "public_criterion_local", False) is not True
+            or getattr(leaf, "optional_stop", False)
+            or getattr(leaf, "hard_deadline", False)
+        ):
+            return False
+        evidence, root = getattr(leaf, "output_dir", None), getattr(child, "output_dir", None)
+        if evidence is None or root is None:
+            return False
+        try:
+            return Path(evidence).absolute().is_relative_to(Path(root).absolute())
+        except (TypeError, ValueError):
+            return False
+
     @staticmethod
     def _local_execution_failure(exc: BaseException, child: Any) -> bool:
         """Whether ``exc`` is one native call of this criterion's own runner that failed to execute.
@@ -1704,6 +1732,15 @@ class NativeStageRunner:
                                 self._save_unavailable(inputs, criterion, index, proof)
                             park(index, criterion, exc)
                             return
+                    if self._local_repair_exhaustion(exc, child):
+                        # This criterion's own artifact repair turns are spent.
+                        # It says nothing about any sibling, so it is parked
+                        # like an unavailable criterion: the other lanes keep
+                        # their work, and the failure stays the review's
+                        # outcome once the lanes have joined. Nothing durable
+                        # is written: a later invocation asks it again.
+                        park(index, criterion, exc)
+                        return
                     if self._local_execution_failure(exc, child):
                         if not local_failures or genuine_epoch > local_failures[-1][1]:
                             # This criterion's own native call did not run to an answer.
