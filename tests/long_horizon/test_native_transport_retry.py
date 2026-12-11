@@ -48,6 +48,8 @@ class TransportRetryTests(unittest.IsolatedAsyncioTestCase):
 
     def test_only_typed_read_error_causes_are_retryable(self):
         self.assertTrue(_read_failure(_wrapped(httpx.ReadError(""))))
+        # A peer closing the stream mid-body is the same interrupted read.
+        self.assertTrue(_read_failure(_wrapped(httpx.RemoteProtocolError("incomplete chunked read"))))
         self.assertFalse(_read_failure(RuntimeError("ReadError")))
         self.assertFalse(_read_failure(httpx.ReadTimeout("timeout")))
         self.assertFalse(_read_failure(_wrapped(asyncio.CancelledError())))
