@@ -28,6 +28,7 @@ from jiuwenswarm.lh.plugins.native_checkpoint import (
     PlanningCheckpointError,
     _DeferredPublicCriterion,
     legacy_lane_proof,
+    proof_matches,
     reviewed_origin,
 )
 from jiuwenswarm.pact_core.benchmark.budget import BenchBudget
@@ -499,3 +500,177 @@ def test_pre_pinning_proof_still_matches_after_lane_reverification(triple, tmp_p
     assert len(legacy["references"]) == len(current["references"]) - len(current["lane_references"])
     # A proof without lanes is unchanged by the projection.
     assert legacy_lane_proof(legacy) == legacy
+    # Every reader accepts the legacy shape, never a lane proof that differs.
+    assert proof_matches(current, legacy)
+    tampered = {**current, "lane_sessions": ["other"]}
+    assert not proof_matches(current, tampered)
+
+
+def test_partial_reviewed_checks_apply_cross_criterion_separation(monkeypatch):
+    criteria = (SimpleNamespace(id="ac1", text="a", model_dump=lambda mode: {"id": "ac1"}),
+                SimpleNamespace(id="ac2", text="b", model_dump=lambda mode: {"id": "ac2"}))
+    shared = {"native_root": "/r1", "references": [{"path": "/r1/x"}], "sessions": ["lane-s"]}
+    other = {"native_root": "/r2", "references": [{"path": "/r2/x"}], "sessions": ["lane-s"]}
+
+    class Runner(NativeStageRunner):
+        def __init__(self):
+            self.public_runner_factory = object()
+
+        def _validated_public_value(self, prompt, full, criterion, proofs=None):
+            proofs.append(shared if criterion.id == "ac1" else other)
+            return SimpleNamespace(checks=[SimpleNamespace(command="true")])
+
+    with pytest.raises(PlanningCheckpointError, match="share a native session"):
+        Runner().reviewed_public_checks("p", criteria)
+
+
+# -- r3 follow-ups -------------------------------------------------------------
+
+
+def test_retry_with_spent_marker_does_not_claim_historical_lanes(triple, tmp_path):
+    """A second attempt on a consumed marker completes from its own chain only."""
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    consumption = tmp_path / "consumption"
+    first = FanWorker(workspace, synthesis=[unavailable(), "not json", "not json", "not json",
+                                            "not json", "not json"])
+    with pytest.raises(Exception):
+        asyncio.run(model_for(snapshot, first, tmp_path / "first", consumption_root=consumption)
+                    .generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    assert first.lane_calls
+    second = FanWorker(workspace, synthesis=[payload("python3 -m pytest tests/test_api.py")])
+    output = tmp_path / "second"
+    value, _usage = asyncio.run(model_for(snapshot, second, output, consumption_root=consumption)
+                                .generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    assert second.lane_calls == []
+    receipt = receipt_for(output)
+    assert not any(row.get("delivered") for row in receipt["supplement"].get("lanes", []))
+    (record,) = (output / "public-verification-checkpoints").rglob("*.json")
+    identity = json.loads(record.read_text())["identity"]
+    assert reviewed_origin(output, CRITERION, value, PublicCriterionStore, identity)
+
+
+def test_parent_cancellation_settles_lane_usage_in_the_receipt(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def hook(target, result):
+        if target == "tests/a.py":
+            return
+        started.set()
+        await never.wait()
+
+    worker.lane_hook = hook
+    output = tmp_path / "model"
+
+    async def main():
+        task = asyncio.create_task(model_for(snapshot, worker, output)
+                                   .generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+        await started.wait()
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await task
+        return raised.value
+
+    error = asyncio.run(main())
+    assert sorted(worker.cancelled) == ["tests/b.py", "tests/c.py"]
+    assert len([item for item in error.usage_details if item.get("input_tokens") == 100]) == 1
+    receipt = receipt_for(output)
+    assert receipt["status"] == "cancelled"
+    assert len(lane_turns(receipt)) == 1
+
+
+def test_ticketed_hard_deadline_keeps_its_type_through_the_call_wrapper(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+
+    async def hook(target, result):
+        stop = SideCallBudgetExhausted("window closed while the lane ran")
+        stop.hard_deadline = True
+        stop.stop_reason = "window_budget_exhausted"
+        raise stop
+
+    worker.lane_hook = hook
+
+    class Uncapped(WindowStopAdmission):
+        def try_admit_optional(self, stage):
+            return Ticket()
+
+    output = tmp_path / "model"
+    with pytest.raises(SideCallBudgetExhausted) as raised:
+        run_model(snapshot, worker, output, admission=Uncapped())
+    assert getattr(raised.value, "stop_reason", None) == "window_budget_exhausted"
+
+
+def test_projection_hard_deadline_is_not_a_capacity_skip(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+
+    class Projecting(WindowStopAdmission):
+        supports_following_optional_projection = True
+
+        def optional_pair_stop(self, first, second, *, following_stages=()):
+            return "window_budget_exhausted"
+
+    output = tmp_path / "model"
+    with pytest.raises(SideCallBudgetExhausted) as raised:
+        run_model(snapshot, worker, output, admission=Projecting())
+    assert raised.value.stop_reason == "window_budget_exhausted"
+    assert worker.lane_calls == []
+
+
+def test_replay_projection_hard_deadline_propagates():
+    class Admission:
+        supports_following_optional_projection = True
+
+        def optional_pair_stop(self, first, second, *, following_stages=()):
+            return "trial_budget_exhausted"
+
+    class Runner(NativeStageRunner):
+        def __init__(self):
+            self.clock = time.time
+
+        def guard(self):
+            return None
+
+        @property
+        def active_deadline(self):
+            return time.time() + 10_000
+
+    exc = PublicEvidenceUnavailable("x")
+    exc.public_supplement_gate = SimpleNamespace(lane_count=2)
+    record = _DeferredPublicCriterion(
+        criterion=None, child=SimpleNamespace(side_call_admission=Admission(), _deadline=time.monotonic() + 10_000),
+        phase="review", error=exc, epoch=0,
+    )
+    with pytest.raises(SideCallBudgetExhausted):
+        Runner()._replay_allowed(record)
+
+
+def test_delivered_lane_read_survives_the_tool_call_window(triple, tmp_path, monkeypatch):
+    monkeypatch.setattr(clarification_model, "_PUBLIC_SUPPLEMENT_EVIDENCE_LIMIT", 10_000_000)
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/a.py")])
+
+    async def hook(target, result):
+        if target == "tests/b.py":
+            # 110 extra reads of the lane's own file push a.py past 100 calls.
+            for index in range(110):
+                result.events += evidence(workspace, grep_paths=[], read_paths=[target],
+                                          tag=f"extra-{index}", session=result.session_id,
+                                          request=result.session_id)[2:]
+
+    worker.lane_hook = hook
+    output = tmp_path / "model"
+    value, _usage = run_model(snapshot, worker, output)
+    receipt = receipt_for(output)
+    assert [row["status"] for row in receipt["supplement"]["lanes"]] == ["captured"] * 3
+    read_paths = {call["path"] for call in receipt["tool_calls"] if call["name"] == "read_file"}
+    assert "tests/a.py" in read_paths
