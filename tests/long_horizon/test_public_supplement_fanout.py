@@ -928,3 +928,118 @@ def test_unhashable_projection_value_keeps_the_old_capacity_path(triple, tmp_pat
     with pytest.raises(PublicEvidenceUnavailable):
         run_model(snapshot, worker, tmp_path / "model", admission=Odd())
     assert worker.lane_calls == []
+
+
+# -- r7 follow-ups -------------------------------------------------------------
+
+
+class _FinishOSError(_UncappedTickets):
+    """Every ledger close after a failed lane call fails with OSError."""
+
+    def finish(self, ticket, *, status, detail=""):
+        if status != "completed":
+            raise OSError("ledger write failed")
+
+
+def test_lane_contract_error_is_not_masked_by_a_ledger_failure(triple, tmp_path):
+    from jiuwenswarm.long_horizon.clarification.model import RuntimeContractError
+
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/a.py")])
+
+    async def hook(target, result):
+        if target == "tests/b.py":
+            raise RuntimeContractError("lane broke the runtime contract")
+
+    worker.lane_hook = hook
+    with pytest.raises(RuntimeContractError):
+        run_model(snapshot, worker, tmp_path / "model", admission=_FinishOSError())
+
+
+def test_model_deadline_without_a_flag_is_not_masked_by_a_ledger_failure(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+
+    async def hook(target, result):
+        # An unflagged budget stop, as the model's own deadline path raises.
+        raise SideCallBudgetExhausted("public-verification-ac1-investigation phase deadline exhausted")
+
+    worker.lane_hook = hook
+    model = model_for(snapshot, worker, tmp_path / "model", admission=_FinishOSError())
+    model._deadline = time.monotonic() + 10_000
+    original = model._call_unbudgeted
+
+    async def expiring(stage, prompt, **kwargs):
+        if "parallel lane" in prompt:
+            # The lane returns only after the model's absolute deadline.
+            model._deadline = time.monotonic() - 1
+        return await original(stage, prompt, **kwargs)
+
+    model._call_unbudgeted = expiring
+    with pytest.raises(SideCallBudgetExhausted):
+        asyncio.run(model.generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    assert receipt_for(tmp_path / "model")["status"] == "suspended"
+
+
+def test_timed_out_lane_usage_is_kept_when_the_ledger_fails(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/a.py")])
+
+    async def hook(target, result):
+        if target == "tests/b.py":
+            timeout = TimeoutError("lane turn timed out")
+            timeout.result = result
+            raise timeout
+
+    worker.lane_hook = hook
+    # The ledger failure is local to that optional lane; the stage goes on.
+    value, usage = run_model(snapshot, worker, tmp_path / "model", admission=_FinishOSError())
+    assert value.status == "ready"
+    receipt = receipt_for(tmp_path / "model")
+    # All three lane turns, including the timed-out one, are in usage.
+    assert len(lane_turns(receipt)) == 3
+    assert sum(turn["usage"]["input_tokens"] for turn in lane_turns(receipt)) == 300
+    assert receipt["usage"]["input_tokens"] >= 300
+
+
+def test_str_enum_hard_deadline_propagates_from_both_projections(triple, tmp_path):
+    from enum import Enum
+
+    class Stop(str, Enum):
+        WINDOW = "window_budget_exhausted"
+
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+
+    class Projecting(_UncappedTickets):
+        supports_following_optional_projection = True
+
+        def optional_pair_stop(self, first, second, *, following_stages=()):
+            return Stop.WINDOW
+
+    with pytest.raises(SideCallBudgetExhausted):
+        run_model(snapshot, worker, tmp_path / "model", admission=Projecting())
+
+    class Runner(NativeStageRunner):
+        def __init__(self):
+            self.clock = time.time
+
+        def guard(self):
+            return None
+
+        @property
+        def active_deadline(self):
+            return time.time() + 10_000
+
+    exc = PublicEvidenceUnavailable("x")
+    exc.public_supplement_gate = SimpleNamespace(lane_count=2)
+    record = _DeferredPublicCriterion(
+        criterion=None, child=SimpleNamespace(side_call_admission=Projecting(), _deadline=time.monotonic() + 10_000),
+        phase="generation", error=exc, epoch=0,
+    )
+    with pytest.raises(SideCallBudgetExhausted):
+        Runner()._replay_allowed(record)

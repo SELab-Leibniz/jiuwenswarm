@@ -1140,7 +1140,7 @@ class NativeStageRunner:
             stop = project(stages[0], stages[1], following_stages=stages[2:])
             if stop is None:
                 return True
-            if type(stop) is str and stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
+            if isinstance(stop, str) and stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
                 # An authoritative deadline found by the projection propagates
                 # like one raised by the original stop check above.
                 from jiuwenswarm.long_horizon.clarification.budget import SideCallBudgetExhausted
