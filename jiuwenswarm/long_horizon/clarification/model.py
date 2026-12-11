@@ -697,7 +697,13 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 raise _OptionalCallSkipped(
                     "native_budget", result=getattr(exc, "result", None),
                 ) from exc
-            raise SideCallBudgetExhausted("trial side-call budget exhausted") from exc
+            wrapped = SideCallBudgetExhausted("trial side-call budget exhausted")
+            # Keep the typed stop: a rewrapped hard deadline or user stop must
+            # still outrank an optional caller's local skip.
+            for name in ("hard_deadline", "optional_stop", "stop_reason"):
+                if hasattr(exc, name):
+                    setattr(wrapped, name, getattr(exc, name))
+            raise wrapped from exc
         except BaseException as exc:
             detail = type(exc).__name__
             raise
@@ -1122,6 +1128,14 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             marker_detail = marker.get("result")
             if isinstance(marker_detail, dict):
                 supplement_detail = dict(marker_detail)
+                # Lane rows from an earlier attempt are history, not evidence
+                # this invocation delivered; their turns are not in this
+                # receipt, so they must never read as delivered provenance.
+                if isinstance(supplement_detail.get("lanes"), list):
+                    supplement_detail["lanes"] = [
+                        {**row, "delivered": False, "historical": True}
+                        for row in supplement_detail["lanes"] if isinstance(row, dict)
+                    ]
                 marker_count = marker_detail.get("new_file_count")
                 if type(marker_count) is int and marker_count >= 0:
                     supplement_new_files = max(supplement_new_files, marker_count)
@@ -1392,6 +1406,14 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             for row in lanes:
                 row["delivered"] = True
             calls = investigation_tool_calls(investigation_events, self.snapshot)
+            if lane_events:
+                # The ordinary window keeps the last 100 calls; a delivered
+                # lane read must stay listed even when later reads exceed it.
+                present = {call.call_id for call in calls}
+                calls = [*calls, *(
+                    call for call in investigation_tool_calls(list(lane_events), self.snapshot, retain=None)
+                    if call.call_id not in present
+                )]
             supplement_new_files += len(selected)
             self._public_supplement_by_binding[binding] = (
                 self._public_supplement_by_binding.get(binding, (0, 0))[0],
@@ -1561,6 +1583,11 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                     remembered(outcome)
                 remembered(exc)
                 stop_lanes(exc)
+                if isinstance(exc, asyncio.CancelledError):
+                    # The stage's Exception handler does not see a
+                    # cancellation; settle the receipt and usage here.
+                    exc.usage_details = tuple(dict(item.usage) for item in results)
+                    self._preserve_failure(exc, lambda: record("cancelled", {"error": "CancelledError"}))
                 raise
             for outcome in outcomes:
                 remembered(outcome)
@@ -1841,8 +1868,15 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                             lanes = tuple(candidates[:n])
                             break
                         if pair_stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
-                            # A hard limit does not shrink with the width.
-                            break
+                            # A hard limit does not shrink with the width, and
+                            # it is not a local capacity skip.
+                            hard = SideCallBudgetExhausted(
+                                f"optional {investigation_stage} projection: {pair_stop}"
+                            )
+                            hard.hard_deadline = True
+                            hard.stop_reason = pair_stop
+                            record_hard_stop_decision(hard)
+                            raise hard
                 elif following_stages and getattr(
                     admission, "supports_following_optional_projection", False,
                 ):
