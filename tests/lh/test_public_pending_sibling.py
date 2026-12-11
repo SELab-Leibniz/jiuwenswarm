@@ -942,3 +942,47 @@ def test_cancel_during_replay_provider_call_joins_everything(
         _assert_joined(arm, arm.budget.snapshot())
 
     asyncio.run(main())
+
+
+class _NativeFailureOnce(PendingWorker):
+    """PendingWorker whose ``fail_once`` criterion's first synthesis fails to run in its own root."""
+
+    def __init__(self, workspace: Path, *, fail_once: str, **kwargs) -> None:
+        super().__init__(workspace, **kwargs)
+        self.fail_once = fail_once
+        self.failed_once = False
+
+    async def run(self, **kwargs):
+        from jiuwenswarm.long_horizon.worker import WorkerExecutionError
+
+        output = Path(kwargs["output_dir"])
+        criterion = self.names.get(output.parent) or criterion_prompt_id(kwargs["prompt"])
+        self.names.setdefault(output.parent, criterion)
+        if criterion == self.fail_once and not self.failed_once and kwargs["stage"].endswith("-synthesis"):
+            self.failed_once = True
+            self.calls.append((criterion, kwargs["stage"], False))
+            raise WorkerExecutionError(
+                "scripted native process exited before it answered", code="NATIVE_FAILED", output_dir=output,
+            )
+        return await super().run(**kwargs)
+
+
+def test_a_recovered_native_failure_does_not_forfeit_the_deferred_replay(
+    tmp_path, git_repo_factory, monkeypatch,
+):
+    async def main():
+        workspace = tmp_path / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        # ac1 defers while ac3 is pending; ac2's own native call fails once.
+        worker = _NativeFailureOnce(workspace, fail_once="ac2", block="ac3", pending={"ac1"})
+        arm = await Arm(tmp_path, git_repo_factory, count=3, limit=40, worker=worker).prepare()
+        _install_state_hook(monkeypatch, arm)
+        value, _ = await asyncio.wait_for(arm.run(), 20)
+        assert value.status == "ready"
+        assert arm.runner.public_review_completed == {"ac1", "ac2", "ac3"}
+        assert _count(worker, "ac1", "public-verification-ac1-investigation", optional=True) == 1
+        # ac2 is asked again before ac1's one replay is judged, so ac1 replays.
+        assert _count(worker, "ac1", "public-verification-ac1-investigation", optional=False) == 2
+        assert _count(worker, "ac2", "public-verification-ac1-synthesis", optional=False) == 2
+
+    asyncio.run(main())

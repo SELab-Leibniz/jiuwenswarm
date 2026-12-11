@@ -687,3 +687,82 @@ def test_a_peer_closed_stream_is_a_retryable_public_transport_failure(message, r
     from jiuwenswarm.lh.plugins.native_checkpoint import _RETRYABLE_STREAM
 
     assert bool(_RETRYABLE_STREAM.match(message)) is retryable
+
+
+# -- settling a retried native failure ----------------------------------------
+
+
+class RetryKindWorker(FailingWorker):
+    """FailingWorker whose chosen criterion fails once, then meets ``retry`` on its next call."""
+
+    def __init__(self, tmp_path: Path, *, criterion: str, retry: BaseException | None, **kwargs) -> None:
+        super().__init__(tmp_path, failing={criterion: GEN_SYNTH}, **kwargs)
+        self.target = criterion
+        self.retry = retry
+        self.seen = 0
+
+    def failure(self, criterion: str, stage: str, output: Path) -> BaseException:
+        self.failing.pop(criterion, None)
+        return super().failure(criterion, stage, output)
+
+    async def run(self, **kwargs):
+        output = Path(kwargs["output_dir"])
+        criterion = self.names.get(output.parent) or criterion_prompt_id(kwargs["prompt"])
+        if criterion == self.target and self.target not in self.failing:
+            self.seen += 1
+            if self.seen == 1 and self.retry is not None:
+                self.calls.append((criterion, SHORT[kwargs["stage"]], False))
+                raise self.retry
+        return await super().run(**kwargs)
+
+
+async def retry_meets(tmp_path: Path, retry: BaseException | None, limit: int | None,
+                      repository=make_repository) -> dict[str, Any]:
+    """One lane: ac1 fails to run, ac2 and ac3 complete, then ac1's retry meets ``retry``."""
+    worker = RetryKindWorker(tmp_path, criterion="ac1", retry=retry)
+    arm = await Arm(tmp_path, repository, count=3, limit=limit, worker=worker).prepare()
+    arm.runner.public_concurrency = 1
+    error = await outcome(asyncio.create_task(arm.run()))
+    seen = observe(arm, worker, error, {})
+    seen["budget_calls"] = len(arm.budget.snapshot()["calls"])
+    seen["ac1_input_tokens"] = next(
+        (
+            row["payload"]["original_usage"].get("input_tokens")
+            for row in arm.outer_rows()
+            if row["stage"] == arm.outer_key(1)
+        ),
+        None,
+    )
+    return seen
+
+
+def test_a_new_failure_during_the_retry_is_not_reported_as_the_old_one(tmp_path, git_repo_factory):
+    denied = PermissionError("retry native root unavailable")
+    seen = run(retry_meets, tmp_path, denied, None, git_repo_factory)
+    # The retry met a failure of its own; it is not the first native failure again.
+    assert seen["error"] is denied
+    assert public_failure_metadata(seen["error"])[2] == 1
+    assert seen["completed"] == ["ac2", "ac3"]
+    assert joined(seen)
+
+
+def test_a_retry_that_cannot_afford_its_mandatory_calls_is_not_started(tmp_path, git_repo_factory):
+    # ac1's failed pair and the four calls of ac2 and ac3 leave fewer than the
+    # four a fresh generation and review need.
+    seen = run(retry_meets, tmp_path, None, 12, git_repo_factory)
+    assert seen["calls"]["ac1"] == [GEN_INV, GEN_SYNTH]
+    assert isinstance(seen["error"], WorkerExecutionError)
+    assert seen["completed"] == ["ac2", "ac3"]
+    assert seen["budget_calls"] <= 12
+    assert joined(seen)
+
+
+def test_a_successful_retry_keeps_the_failed_attempts_usage(tmp_path, git_repo_factory):
+    seen = run(retry_meets, tmp_path, None, None, git_repo_factory)
+    assert seen["error"] is None
+    assert seen["completed"] == ["ac1", "ac2", "ac3"]
+    assert seen["calls"]["ac1"] == [GEN_INV, GEN_SYNTH, *ORDINARY]
+    # Every completed native call reports one input token. ac1's stored usage
+    # holds its four retried calls and the investigation of the failed attempt.
+    assert seen["ac1_input_tokens"] == len(ORDINARY) + 1
+    assert joined(seen)

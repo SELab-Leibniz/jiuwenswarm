@@ -1051,6 +1051,37 @@ class NativeStageRunner:
             return None
         return phase
 
+    def _native_retry_allowed(self) -> bool:
+        """Whether one fresh criterion runner can still reach a reviewed checkpoint.
+
+        A fresh runner owes a generation and a review, each an investigation
+        and a synthesis. Hard stops propagate from ``guard``; too little
+        admitted time or a ledger that cannot project all four calls declines
+        the retry, and the original failure stands.
+        """
+        self.guard()
+        active_deadline = self.active_deadline
+        if active_deadline is None or active_deadline - self.clock() <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
+            return False
+        admission = getattr(self.context, "admission", None)
+        if admission is None:
+            return True
+        stages = tuple(
+            _PUBLIC_PENDING_STAGE[phase] + suffix
+            for phase in ("generation", "review")
+            for suffix in ("-investigation", "-synthesis")
+        )
+        project = getattr(admission, "optional_pair_stop", None)
+        if callable(project) and getattr(admission, "supports_following_optional_projection", False) is True:
+            return project(stages[0], stages[1], following_stages=stages[2:]) is None
+        from jiuwenswarm.long_horizon.clarification.model import _remaining_side_calls, role_call_limit
+
+        known, limit = role_call_limit(admission)
+        if known and limit is None:
+            return True
+        remaining = _remaining_side_calls(admission)
+        return remaining is not None and remaining >= len(stages)
+
     def _replay_allowed(self, record: _DeferredPublicCriterion) -> bool:
         """Propagate hard/integrity stops; decline local time/quota shortfalls.
 
@@ -1689,6 +1720,8 @@ class NativeStageRunner:
         # shared runtime still answers. Cache hits and the same failure asked
         # again never advance that number.
         local_failures: list[tuple[int, int]] = []
+        # The runner each such failure ran on, whose usage a later retry adds.
+        local_children: dict[int, Any] = {}
         # A restored decision describes this invocation's criteria only.
         self._public_stored_decisions.clear()
         # Once a second authenticated deferral exists the group can never be
@@ -1839,6 +1872,7 @@ class NativeStageRunner:
                             # invocation asks this criterion again. The failure stays
                             # the review's outcome once the lanes have joined.
                             local_failures.append((index, genuine_epoch))
+                            local_children[index] = child
                             park(index, criterion, exc)
                             return
                         # No new reviewed check since the previous one: nothing shows
@@ -1904,6 +1938,39 @@ class NativeStageRunner:
                     cancelling=owner is not None and owner.cancelling() > before,
                 ) from None
 
+            # A criterion whose own native call failed to run proved nothing
+            # about its requirement. When another original criterion completed
+            # a new reviewed check after that failure, the shared runtime is
+            # known to answer again, so the criterion is asked once more on a
+            # fresh runner instead of leaving the whole contract incomplete.
+            # Retries run serially after every lane has joined and before the
+            # one deferred replay below, which would otherwise be refused only
+            # because a recoverable sibling was still unsettled. A retry that
+            # cannot afford its mandatory calls is not started; one whose own
+            # native call fails again keeps every remaining original failure;
+            # any other failure takes the ordinary path for this criterion.
+            for index, epoch in list(local_failures):
+                if index not in unavailable or genuine_epoch <= epoch:
+                    continue
+                if not self._native_retry_allowed():
+                    break
+                criterion = criteria[index - 1]
+                first = local_children.get(index)
+                usage_before = tuple(dict(item) for item in getattr(first, "usage_details", ()) or ())
+                started = len(self._public_lane_runners)
+                try:
+                    await evaluate(index, criterion, allow_defer=False, usage_before=usage_before)
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as retry_error:
+                    fresh = self._public_lane_runners[started:]
+                    if len(fresh) == 1 and self._local_execution_failure(retry_error, fresh[0]):
+                        break
+                    selected = self._selected_public_failure({index: retry_error})
+                    raise selected if selected is not None else retry_error
+                del unavailable[index]
+                parked.discard(criterion.id)
+
             # One narrowly proven deferral may be replayed once, and only
             # after every other original criterion has genuinely completed
             # since the deferral. A parked sibling, no new sibling checkpoint,
@@ -1932,36 +1999,6 @@ class NativeStageRunner:
                 except BaseException as replay_error:
                     selected = self._selected_public_failure({index: replay_error})
                     raise selected if selected is not None else replay_error
-
-            # A criterion whose own native call failed to run proved nothing
-            # about its requirement. When another original criterion completed
-            # a new reviewed check after that failure, the shared runtime is
-            # known to answer again, so the criterion is asked once more on a
-            # fresh runner instead of leaving the whole contract incomplete.
-            # Retries run serially after every lane has joined; the first
-            # retry that fails again, or too little admitted time, keeps every
-            # remaining original failure exactly as before.
-            for index, epoch in list(local_failures):
-                if index not in unavailable or genuine_epoch <= epoch:
-                    continue
-                active_deadline = self.active_deadline
-                if (
-                    active_deadline is None
-                    or active_deadline - self.clock() <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
-                ):
-                    break
-                self.guard()
-                criterion = criteria[index - 1]
-                try:
-                    await evaluate(index, criterion, allow_defer=False)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as retry_error:
-                    if self._public_failure_priority(retry_error) in (0, 1, 2):
-                        raise
-                    break
-                del unavailable[index]
-                parked.discard(criterion.id)
 
             # The full contract stays incomplete while any original criterion
             # lacks a reviewed check. Every other criterion has had its lane by
