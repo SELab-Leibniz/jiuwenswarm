@@ -101,6 +101,9 @@ _NODE_HOOK_FAILED = re.compile(r"failureType:\s*'?(?:hookFailed|testTimeoutFailu
 _NODE_ASSERTION = re.compile(r"ERR_ASSERTION|AssertionError|Expected values to be (?:strictly|loosely)\b")
 _JEST_TOTAL = re.compile(r"^Tests:\s+(.*)$", re.MULTILINE)
 _JEST_COUNT = re.compile(r"(\d+)\s+(passed|failed|skipped|todo|total)")
+# Vitest prints its totals as ``Tests  1 failed | 8 passed (9)``: the counts
+# precede their labels and the total is in parentheses.
+_VITEST_TOTAL = re.compile(r"^\s*Tests\s{2,}((?:\d+\s+\w+(?:\s*\|\s*)?)+?)\s*\((\d+)\)\s*$", re.MULTILINE)
 _JEST_SUITE_FAILED = re.compile(
     r"Test suite failed to run|Cannot find module\b|SyntaxError|ReferenceError",
     re.IGNORECASE,
@@ -304,6 +307,9 @@ _REPORTED_RUNNERS = (
     ("unittest", re.compile(r"^Ran\s+\d+\s+tests?\s+in\b|^NO TESTS RAN\b", re.MULTILINE)),
     ("pytest", re.compile(r"^=+\s*test session starts|^collected\s+\d+\s+items?\b|\bno tests ran\b", re.MULTILINE)),
     ("node-test", re.compile(r"^TAP version\b|^[#ℹ]\s*tests\s+\d+\b", re.MULTILINE)),
+    # Jest's and Vitest's closing summaries, printed whichever script started them.
+    ("jest", re.compile(r"^Tests:\s+\d+\s+(?:passed|failed|skipped|todo|total)\b", re.MULTILINE)),
+    ("vitest", re.compile(r"^\s*Test Files\s{2,}\d+\s+(?:passed|failed|skipped)\b", re.MULTILINE)),
 )
 
 
@@ -788,6 +794,12 @@ def _runner_evidence(name: str, stdout: str, stderr: str) -> dict[str, Any]:
     word such as ``FAILED`` or ``skip`` in an error line is not a test event.
     """
     combined = stdout + "\n" + stderr
+    if name == "npm-test" and _NODE_TAP.search(combined) is None and not _NODE_TESTS.search(combined):
+        # A package script is whatever runner the project configured. When the
+        # run printed Jest's or Vitest's own summary, those counts are its report.
+        reported = reported_runner(stdout, stderr)
+        if reported in ("jest", "vitest"):
+            name = reported
     evidence = _new_evidence(name)
     if name == "pytest":
         collected = _PYTEST_COLLECTED.search(combined)
@@ -912,8 +924,11 @@ def _runner_evidence(name: str, stdout: str, stderr: str) -> dict[str, Any]:
     elif name in ("jest", "vitest"):
         suite_failed = _JEST_SUITE_FAILED.search(combined) is not None
         total = _JEST_TOTAL.search(combined)
+        vitest_total = _VITEST_TOTAL.search(combined) if total is None else None
         no_tests = _JEST_NO_TESTS.search(combined) is not None
-        evidence["framework_started"] = bool(suite_failed or total is not None or no_tests)
+        evidence["framework_started"] = bool(
+            suite_failed or total is not None or vitest_total is not None or no_tests
+        )
         if suite_failed:
             evidence.update(collection="failed", tests_executed=0, empty=True, suite_error=True)
             return evidence
@@ -925,6 +940,14 @@ def _runner_evidence(name: str, stdout: str, stderr: str) -> dict[str, Any]:
             failed = counts.get("failed", 0)
             skipped = counts.get("skipped", 0) + counts.get("todo", 0)
             _set_counts(evidence, executed, passed, failed, skipped)
+            evidence["test_failed"] = bool(failed)
+        elif vitest_total is not None:
+            evidence["collection"] = "completed"
+            counts = {label: int(count) for count, label in re.findall(r"(\d+)\s+(\w+)", vitest_total.group(1))}
+            passed = counts.get("passed", 0)
+            failed = counts.get("failed", 0)
+            skipped = counts.get("skipped", 0) + counts.get("todo", 0)
+            _set_counts(evidence, int(vitest_total.group(2)), passed, failed, skipped)
             evidence["test_failed"] = bool(failed)
         passing = re.search(r"(\d+)\s+passing", combined)
         failing = re.search(r"(\d+)\s+failing", combined)
