@@ -13,6 +13,7 @@ import errno
 import hashlib
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, TypeVar
@@ -712,19 +713,23 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             detail = type(exc).__name__
             raise
         finally:
+            # The exception this call is already propagating, if any. Read it
+            # before finish() so a ledger-internal context is never mistaken
+            # for it. A completed call has none, even inside an outer handler.
+            in_flight = None if status == "completed" else sys.exc_info()[1]
             try:
                 admission.finish(ticket, status=status, detail=detail)
             except BaseException as finish_error:
-                # Inside this handler sys.exc_info() is the ledger error; the
-                # call's own in-flight exception, if any, is its context.
-                primary = finish_error.__context__
-                if primary is not None and primary is not finish_error:
-                    # The call already failed; that outcome (integrity, stop,
-                    # timeout) stays authoritative over the ledger failure.
-                    primary.add_note(f"admission finish also failed: {type(finish_error).__name__}")
-                    return_primary = True
-                else:
-                    return_primary = False
+                # Only an authoritative call outcome (integrity, interrupt,
+                # owner stop, hard deadline, cancellation) outranks a ledger
+                # failure. A local optional skip or a success never hides it.
+                return_primary = in_flight is not None and (
+                    isinstance(in_flight, (SideCallIntegrityError, SideCallInterrupted, asyncio.CancelledError))
+                    or getattr(in_flight, "optional_stop", False)
+                    or getattr(in_flight, "hard_deadline", False)
+                )
+                if return_primary:
+                    in_flight.add_note(f"admission finish also failed: {type(finish_error).__name__}")
                 # The native turn already ran; keep it reachable so the stage
                 # can still account its usage after a ledger failure.
                 remembered = locals().get("result")
@@ -1921,7 +1926,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         if pair_stop is None:
                             lanes = tuple(candidates[:n])
                             break
-                        if pair_stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
+                        if type(pair_stop) is str and pair_stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
                             # A hard limit does not shrink with the width, and
                             # it is not a local capacity skip.
                             hard = SideCallBudgetExhausted(
@@ -1964,7 +1969,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 pair_stop = "role_budget_exhausted"
             elif remaining is not None and len(lanes) > 1:
                 lanes = tuple(candidates[:max(1, min(len(lanes), remaining - 1 - len(following_stages)))])
-            if pair_stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
+            if type(pair_stop) is str and pair_stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
                 # Single-lane and pair-only projections meet the same hard
                 # deadline as the multi-lane loop; it is never a capacity skip.
                 hard = SideCallBudgetExhausted(f"optional {investigation_stage} projection: {pair_stop}")
