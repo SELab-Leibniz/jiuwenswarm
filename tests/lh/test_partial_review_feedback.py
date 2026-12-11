@@ -154,10 +154,22 @@ async def test_a_killed_first_author_still_gets_the_reviewed_failures_and_the_re
     script = Script(later_drafts=(SUFFIX_REPAIRED,), first_turn_killed=True)
     run = await run_hosted(tmp_path, script)
 
-    assert run.report["long_horizon"]["p0"]["status"] == "spawn_failed"
+    p0 = run.report["long_horizon"]["p0"]
+    assert (p0["status"], p0["native_failure_code"]) == ("spawn_failed", "MISSING_OR_INCONSISTENT_RESULT")
     assert len(run.worker.author_prompts) == 2
     assert run.feedback["rounds"][0]["decision"] == "later_draft_selected"
     assert run.delivered_words() == SUFFIX_REPAIRED
+
+
+@pytest.mark.asyncio
+async def test_a_first_author_that_fails_its_write_guard_keeps_its_stop(tmp_path):
+    # The same changed draft, but the author's write guard failed its integrity check.
+    script = Script(later_drafts=(SUFFIX_REPAIRED,), first_turn_killed="NATIVE_WRITE_GUARD_INTEGRITY_FAILED")
+    run = await run_hosted(tmp_path, script)
+
+    assert run.report["long_horizon"]["p0"]["native_failure_code"] == "NATIVE_WRITE_GUARD_INTEGRITY_FAILED"
+    assert len(run.worker.author_prompts) == 1
+    assert run.feedback is None
 
 
 @pytest.mark.asyncio
@@ -921,11 +933,27 @@ def observation(scope: str = "scope", unavailable: str | None = None, **classes:
         (observation(a="passed", b="reproduced"), observation(a="passed"), False, "not_comparable"),
         (observation(a="passed", b="reproduced"), observation(unavailable="cutoff_reached", a="passed", b="passed"),
          False, "observation_incomplete"),
+        # A repair never pays for a check that newly fails on every run.
+        (observation(a="passed", b="reproduced", c="unknown", d="unknown"),
+         observation(a="passed", b="passed", c="reproduced", d="reproduced"), False, "regressed"),
+        (observation(a="passed", b="reproduced", c="unreliable"),
+         observation(a="passed", b="passed", c="inconsistent"), False, "regressed"),
+        # A failure the earlier draft already had is not a new loss.
+        (observation(a="passed", b="reproduced", c="reproduced"),
+         observation(a="passed", b="passed", c="reproduced"), True, "repaired"),
     ],
 )
 def test_later_draft_is_selected_only_for_a_repair_without_a_loss(before, after, selected, reason):
     decision = feedback.decide(before, after)
     assert (decision["selected"], decision["reason"]) == (selected, reason)
+
+
+def test_a_newly_failing_observed_class_is_a_loss_too():
+    before = observation(a="passed", b="reproduced", c="unknown")
+    after = observation(a="passed", b="passed", c="unknown")
+    after["checks"]["c"]["observed_class"] = "reproduced"
+    decision = feedback.decide(before, after)
+    assert (decision["selected"], decision["reason"], decision["lost"]) == (False, "regressed", ["c"])
 
 
 def test_terminal_block_carries_counts_and_closed_labels_only():
@@ -1017,7 +1045,8 @@ def test_stage_applies_to_the_closed_review_of_a_hosted_suite_only():
 def test_stage_applies_to_a_changed_draft_whose_author_process_ended_without_a_result(status):
     # The P0 author was killed mid-turn but its sealed draft moved away from S0:
     # the reviewed checks still judge later turns instead of delivering P0 as it is.
-    controller, state, check = gate_controller(p0={"executed": True, "status": status, "stopped": None})
+    p0 = {"executed": True, "status": status, "stopped": None, "native_failure_code": "MISSING_OR_INCONSISTENT_RESULT"}
+    controller, state, check = gate_controller(p0=p0)
     assert feedback.reviewed_checks(controller, state) == [check]
 
 
@@ -1032,10 +1061,17 @@ def test_stage_applies_to_a_changed_draft_whose_author_process_ended_without_a_r
         {"executed": False},
         {"status": "cancelled"},
         {"status": "error"},
+        # Only a killed author opens the stage: an integrity failure, an
+        # interruption, a cancellation, a timeout or an unknown code do not.
+        {"native_failure_code": "NATIVE_WRITE_GUARD_INTEGRITY_FAILED"},
+        {"native_failure_code": "INTERRUPTED"},
+        {"native_failure_code": "CANCELLED"},
+        {"native_failure_code": "TIMEOUT"},
+        {"native_failure_code": None},
     ],
 )
 def test_stage_stays_out_for_an_ended_draft_without_progress(change):
-    p0 = {"executed": True, "status": "spawn_failed", "stopped": None}
+    p0 = {"executed": True, "status": "spawn_failed", "stopped": None, "native_failure_code": "MISSING_OR_INCONSISTENT_RESULT"}
     s0 = change.pop("s0_tree", "s0-tree")
     p0.update(change)
     controller, state, _check = gate_controller(p0=p0, s0_tree=s0)

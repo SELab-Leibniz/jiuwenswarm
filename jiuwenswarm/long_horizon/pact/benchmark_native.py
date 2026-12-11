@@ -115,6 +115,8 @@ class NativeBenchmarkAdapter:
         self.active_task = None
         self.configuration_failure = None
         self.budget_failure = None
+        # The typed native failure code of the last turn, when it raised one.
+        self.last_failure_code = None
 
     def probe(self):
         return AdapterProbe(adapter_id=self.id, available=True, version=self.worker.source_commit)
@@ -198,6 +200,7 @@ class NativeBenchmarkAdapter:
                                   duration_seconds=time.monotonic()-started)
             timeout = min(timeout, remaining)
         status, text, diagnostic, native = 'spawn_failed', '', '', None
+        self.last_failure_code = None
         try:
             launch = ({'reviewer_launch_policy': self.reviewer_launch_policy}
                       if self.reviewer_launch_policy is not None and self.reviewer_launch_policy.mode == 'uid_drop'
@@ -219,6 +222,8 @@ class NativeBenchmarkAdapter:
                 self.reviewer_launch_policy.enforcement_error = str(exc)
             native = getattr(exc, 'result', None)
             diagnostic = type(exc).__name__
+            code = getattr(exc, 'code', None)
+            self.last_failure_code = code if isinstance(code, str) else None
             if 'Budget' in diagnostic or 'Timeout' in diagnostic:
                 status = 'timeout'
                 self.budget_failure = diagnostic

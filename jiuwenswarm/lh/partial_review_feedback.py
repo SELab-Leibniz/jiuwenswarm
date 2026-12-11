@@ -163,6 +163,26 @@ _MAX_CRITERION_CHARS = 2000
 # P0 outcomes whose turn ran and ended without a completed native result. A
 # stop, a refusal or an unknown label keeps the stage closed.
 _ENDED_DRAFT_STATUSES = ("spawn_failed", "output_missing", "timeout")
+# Native failure codes that only say the author's process ended before its own
+# result: it was killed (for example by the kernel OOM killer) or stopped for
+# memory pressure. Integrity, interruption, cancellation, timeout and unknown
+# codes keep their own outcome.
+_KILLED_AUTHOR_CODES = ("MISSING_OR_INCONSISTENT_RESULT", "MEMORY_PRESSURE")
+
+
+def p0_draft_judgeable(p0: Any) -> bool:
+    """Whether the P0 outcome lets its sealed draft be judged after a closed review.
+
+    A completed, unstopped P0 always does. Otherwise only an executed turn whose
+    author process was proven killed before its own result qualifies; the caller
+    still requires the sealed draft to differ from S0.
+    """
+    if not isinstance(p0, dict) or p0.get("executed") is not True or p0.get("stopped") is not None:
+        return False
+    status = p0.get("status")
+    if status == "completed":
+        return True
+    return status in _ENDED_DRAFT_STATUSES and p0.get("native_failure_code") in _KILLED_AUTHOR_CODES
 # Checks one generated criterion reply may carry, so the ids a complete review
 # publishes for a criterion are ``check1`` .. ``check100``.
 MAX_GENERATED_CHECKS_PER_CRITERION = 100
@@ -222,7 +242,7 @@ def reviewed_checks(controller: Any, state: Any) -> list[dict[str, Any]] | None:
         or sealed.get("candidate_checkpoint") != candidate.checkpoint
     ):
         return None
-    if p0.get("status") not in ("completed", *_ENDED_DRAFT_STATUSES):
+    if not p0_draft_judgeable(p0):
         return None
     if p0.get("status") != "completed":
         # The author's process ended without its own terminal result (for
@@ -839,6 +859,15 @@ def decide(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         return {"selected": False, "reason": "observation_incomplete", "fixed": fixed, "lost": lost}
     if lost:
         return {"selected": False, "reason": "regressed", "fixed": fixed, "lost": lost}
+    broken = sorted(
+        name for name, row in later.items()
+        if (row.get("class") in REPEATED_FAILURES or row.get("observed_class") in REPEATED_FAILURES)
+        and earlier[name].get("class") not in REPEATED_FAILURES
+        and earlier[name].get("observed_class") not in REPEATED_FAILURES
+    )
+    if broken:
+        # A check that newly fails on every run outweighs another one repaired.
+        return {"selected": False, "reason": "regressed", "fixed": fixed, "lost": broken}
     if not fixed:
         return {"selected": False, "reason": "not_repaired", "fixed": fixed, "lost": lost}
     return {"selected": True, "reason": "repaired", "fixed": fixed, "lost": lost}
