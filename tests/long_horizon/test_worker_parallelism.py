@@ -15,9 +15,14 @@ def test_unset_pool_variables_get_the_bounded_default(monkeypatch):
     assert env["PATH"] == "/bin"
     assert env[worker_module.WORKER_PARALLELISM_ENV_VAR] == "2"
     assert env["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "2"
-    assert env["CARGO_BUILD_JOBS"] == "2"
     assert env["GOMAXPROCS"] == "2"
-    assert env["MAKEFLAGS"] == "-j2"
+
+
+def test_serial_builds_are_never_made_parallel(monkeypatch):
+    monkeypatch.setattr(worker_module, "_cgroup_cpu_quota", lambda: None)
+    env = worker_module._bounded_parallelism_environment({})
+    assert "MAKEFLAGS" not in env
+    assert "CARGO_BUILD_JOBS" not in env
 
 
 def test_values_the_task_already_sets_are_kept(monkeypatch):
@@ -25,6 +30,14 @@ def test_values_the_task_already_sets_are_kept(monkeypatch):
     env = worker_module._bounded_parallelism_environment({"MAKEFLAGS": "-j1", "GOMAXPROCS": "8"})
     assert env["MAKEFLAGS"] == "-j1"
     assert env["GOMAXPROCS"] == "8"
+
+
+def test_the_continuation_check_sees_the_same_effective_environment(monkeypatch):
+    monkeypatch.setattr(worker_module, "_cgroup_cpu_quota", lambda: None)
+    config = "env:\n  procs: ${GOMAXPROCS}\n"
+    first = worker_module._bounded_parallelism_environment({})
+    second = worker_module._bounded_parallelism_environment({})
+    assert worker_module._environment_sha256(config, first) == worker_module._environment_sha256(config, second)
 
 
 def test_an_explicit_override_wins_over_the_quota(monkeypatch):

@@ -54,11 +54,11 @@ _PROCESS_KILL_GUIDANCE = (
 _PROCESS_POOL_GUIDANCE = (
     "\nMemory and parallel test runners: this sandbox has a hard memory limit, but it reports every CPU of "
     "the host, so runners that size their pool from the CPU count can start dozens of workers and get "
-    "this role killed. Bound the pool explicitly whenever you run tests or builds, using the size in "
-    "$JIUWENSWARM_LH_WORKER_PARALLELISM (default 2): for example `npx jest --maxWorkers=2`, "
-    "`npx vitest run --maxWorkers=2` (or `--pool=forks --poolOptions.forks.maxForks=2` on older Vitest), "
-    "`pytest -n 2`, `make -j2`. Prefer running only the test files you changed or added before a full "
-    "suite, and run a full suite at most once per turn.\n"
+    "this role killed. When you run a test runner that parallelizes by CPU count, bound its pool with the "
+    "size in $JIUWENSWARM_LH_WORKER_PARALLELISM (default 2): for example `npx jest --maxWorkers=2` or "
+    "`npx vitest run --maxWorkers=2` (or `--pool=forks --poolOptions.forks.maxForks=2` on older Vitest). "
+    "Do not make a serial build or test command parallel. Prefer running only the test files you "
+    "changed or added before a full suite.\n"
 )
 _PUBLIC_REGRESSION_CHECK_GUIDANCE = (
     "When adding a regression check, put it in a new checks/ directory in the owning package "
@@ -2458,17 +2458,17 @@ def _cgroup_cpu_quota() -> int | None:
 def _bounded_parallelism_environment(environment: Mapping[str, str]) -> dict[str, str]:
     """Add tool pool limits the task environment does not already set.
 
-    Only variables the tools themselves read are set. Jest and Vitest size
-    their pools from the CPU count and have no such variable; the author is
-    told to bound them on the command line instead (_PROCESS_POOL_GUIDANCE).
+    Only variables that cap a pool the tool would otherwise size from the CPU
+    count are set; nothing here makes a serial build parallel (so no MAKEFLAGS,
+    and Cargo's own jobs setting is left to the project). Jest and Vitest have
+    no such variable; the author is told to bound them on the command line
+    instead (_PROCESS_POOL_GUIDANCE).
     """
     workers = str(_worker_parallelism(environment))
     defaults = {
         WORKER_PARALLELISM_ENV_VAR: workers,
         "PYTEST_XDIST_AUTO_NUM_WORKERS": workers,
-        "CARGO_BUILD_JOBS": workers,
         "GOMAXPROCS": workers,
-        "MAKEFLAGS": f"-j{workers}",
     }
     merged = dict(environment)
     for key, value in defaults.items():
@@ -3573,6 +3573,10 @@ class JiuwenWorker:
                                            code="INVALID_TIMEOUT", output_dir=output_dir)
         admitted_monotonic, admitted_unix = time.monotonic(), time.time()
         environment = dict(os.environ if environment is None else environment)
+        if not read_only:
+            # Applied once here so admission identity, the continuation
+            # environment check and the spawned process see the same values.
+            environment = _bounded_parallelism_environment(environment)
         if reviewer_launch_policy is not None:
             if not stage.startswith("benchmark-reviewer"):
                 raise WorkerConfigurationError("Reviewer policy cannot bind a solver stage.",
@@ -4363,7 +4367,6 @@ class JiuwenWorker:
                 # Inherited by every tool the Worker starts, so the controller
                 # can later find exactly this turn's leftovers in its worktree.
                 environment = {**environment, WORKER_WORKSPACE_ENV: str(workspace)}
-                environment = _bounded_parallelism_environment(environment)
             spawning = asyncio.create_task(asyncio.create_subprocess_exec(
                 *command, cwd=state, env=environment,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
