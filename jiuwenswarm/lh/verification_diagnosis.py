@@ -923,31 +923,28 @@ def _runner_evidence(name: str, stdout: str, stderr: str) -> dict[str, Any]:
             evidence["collection"] = "not_reported"
     elif name in ("jest", "vitest"):
         suite_failed = _JEST_SUITE_FAILED.search(combined) is not None
-        total = _JEST_TOTAL.search(combined)
-        vitest_total = _VITEST_TOTAL.search(combined) if total is None else None
+        # Every summary either runner printed counts: a script may run several
+        # suites, and one that failed is not hidden by one that passed.
+        summaries = []
+        for match in _JEST_TOTAL.finditer(combined):
+            counts = {label: int(count) for count, label in _JEST_COUNT.findall(match.group(1))}
+            summaries.append((counts.get("total", 0), counts))
+        for match in _VITEST_TOTAL.finditer(combined):
+            counts = {label: int(count) for count, label in re.findall(r"(\d+)\s+(\w+)", match.group(1))}
+            summaries.append((int(match.group(2)), counts))
+        total = summaries or None
         no_tests = _JEST_NO_TESTS.search(combined) is not None
-        evidence["framework_started"] = bool(
-            suite_failed or total is not None or vitest_total is not None or no_tests
-        )
+        evidence["framework_started"] = bool(suite_failed or total is not None or no_tests)
         if suite_failed:
             evidence.update(collection="failed", tests_executed=0, empty=True, suite_error=True)
             return evidence
         if total is not None:
             evidence["collection"] = "completed"
-            counts = {label: int(count) for count, label in _JEST_COUNT.findall(total.group(1))}
-            executed = counts.get("total", 0)
-            passed = counts.get("passed", 0)
-            failed = counts.get("failed", 0)
-            skipped = counts.get("skipped", 0) + counts.get("todo", 0)
+            executed = sum(row[0] for row in summaries)
+            passed = sum(row[1].get("passed", 0) for row in summaries)
+            failed = sum(row[1].get("failed", 0) for row in summaries)
+            skipped = sum(row[1].get("skipped", 0) + row[1].get("todo", 0) for row in summaries)
             _set_counts(evidence, executed, passed, failed, skipped)
-            evidence["test_failed"] = bool(failed)
-        elif vitest_total is not None:
-            evidence["collection"] = "completed"
-            counts = {label: int(count) for count, label in re.findall(r"(\d+)\s+(\w+)", vitest_total.group(1))}
-            passed = counts.get("passed", 0)
-            failed = counts.get("failed", 0)
-            skipped = counts.get("skipped", 0) + counts.get("todo", 0)
-            _set_counts(evidence, int(vitest_total.group(2)), passed, failed, skipped)
             evidence["test_failed"] = bool(failed)
         passing = re.search(r"(\d+)\s+passing", combined)
         failing = re.search(r"(\d+)\s+failing", combined)

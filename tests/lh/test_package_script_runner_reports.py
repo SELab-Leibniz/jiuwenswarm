@@ -46,3 +46,21 @@ VITEST_ZERO_FAIL = " Test Files  1 failed (1)\n      Tests  1 failed | 8 passed 
 @pytest.mark.parametrize("output", [JEST_ZERO_FAIL, VITEST_ZERO_FAIL])
 def test_a_reported_failure_is_never_a_pass_whatever_the_script_returned(output: str) -> None:
     assert diagnosis.result_for(_row(output, 0), "npm test") == "failed"
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "Tests:       3 passed, 3 total\n...\nTests:       1 failed, 2 passed, 3 total\n",
+        " Test Files  1 passed (1)\n      Tests  3 passed (3)\n...\n Test Files  1 failed (1)\n      Tests  1 failed | 2 passed (3)\n",
+        "      Tests  3 passed (3)\n...\nTests:       1 failed, 2 passed, 3 total\n",
+    ],
+)
+@pytest.mark.parametrize("stderr", [False, True])
+def test_a_later_failing_summary_is_not_hidden_by_an_earlier_passing_one(output: str, stderr: bool) -> None:
+    assert diagnosis.result_for(_row(output, 0, stderr=stderr), "npm test") == "failed"
+
+
+def test_two_passing_summaries_still_pass() -> None:
+    output = "Tests:       3 passed, 3 total\n...\nTests:       2 passed, 2 total\n"
+    assert diagnosis.result_for(_row(output, 0), "npm test") == "passed"
