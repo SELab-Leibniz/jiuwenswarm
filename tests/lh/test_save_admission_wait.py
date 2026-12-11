@@ -1366,3 +1366,89 @@ def test_a_wait_that_ended_without_running_out_of_time_never_stops_worktree_proc
     finally:
         _reap(runner)
     assert _archive_events(entry.archive, "save_admission_leftovers_stopped") == []
+
+
+@linux_only
+def test_workdir_leftovers_never_signal_a_reused_pid(tmp_path, monkeypatch):
+    from jiuwenswarm.lh import reviewer_execution
+
+    functions = reviewer_execution._pidfd_functions()
+    if functions is None:
+        pytest.skip("pidfd unavailable")
+    real_open, real_send = functions
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    leftover = _sleeper(worktree, marker=worktree)
+    # Simulate reuse: the descriptor for the leftover's PID number names an
+    # unrelated bystander, while the marker read still answers for the PID.
+    bystander = _sleeper(tmp_path)
+
+    def open_bystander(pid):
+        return real_open(bystander.pid if pid == leftover.pid else pid)
+
+    monkeypatch.setattr(reviewer_execution, "_pidfd_functions", lambda: (open_bystander, real_send))
+    try:
+        reviewer_execution.terminate_workdir_leftovers(worktree)
+        # Signals travel through the descriptor, never by PID number.
+        assert leftover.poll() is None
+    finally:
+        _reap(leftover, bystander)
+
+
+@linux_only
+def test_pidfd_path_is_taken_whenever_the_runtime_has_it(monkeypatch):
+    from jiuwenswarm.lh import reviewer_execution
+
+    has_both = callable(getattr(os, "pidfd_open", None)) and callable(getattr(signal, "pidfd_send_signal", None))
+    assert (reviewer_execution._pidfd_functions() is not None) == has_both
+
+
+@linux_only
+def test_fallback_skips_a_pid_whose_start_time_changed_before_the_signal(tmp_path, monkeypatch):
+    from jiuwenswarm.lh import reviewer_execution
+
+    monkeypatch.setattr(reviewer_execution, "_pidfd_functions", lambda: None)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    leftover = _sleeper(worktree, marker=worktree)
+    real = reviewer_execution._process_start_time
+    reads = {"count": 0}
+
+    def start_time(pid):
+        value = real(pid)
+        if pid == leftover.pid:
+            reads["count"] += 1
+            # Discovery read and the batch filter see the original process;
+            # the read right before the signal sees a reused PID.
+            if reads["count"] >= 3 and value is not None:
+                return value + 1
+        return value
+
+    monkeypatch.setattr(reviewer_execution, "_process_start_time", start_time)
+    try:
+        reviewer_execution.terminate_workdir_leftovers(worktree)
+        # A signal sent by mistake may still be in flight; give it time to land.
+        with pytest.raises(subprocess.TimeoutExpired):
+            leftover.wait(timeout=1.0)
+    finally:
+        _reap(leftover)
+
+
+@linux_only
+def test_workdir_leftovers_recheck_permission_before_every_signal(tmp_path):
+    from jiuwenswarm.lh.reviewer_execution import terminate_workdir_leftovers
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    first, second = _sleeper(worktree, marker=worktree), _sleeper(worktree, marker=worktree)
+    answers = iter([True])
+    try:
+        terminate_workdir_leftovers(worktree, allowed=lambda: next(answers, False))
+        # The one permitted signal may still be in flight; give it time to land.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and first.poll() is None and second.poll() is None:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        assert [first.poll() is None, second.poll() is None].count(True) == 1
+    finally:
+        _reap(first, second)

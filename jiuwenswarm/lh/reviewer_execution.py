@@ -19,6 +19,7 @@ The Core still owns verification, admission, acceptance and delivery.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -1713,6 +1714,12 @@ def terminate_workdir_leftovers(workdir: Path, *, allowed: Callable[[], bool] = 
     if sys.platform != "linux":
         return set()
     needle = os.fsencode(str(Path(workdir).expanduser().absolute()))
+    pidfd = _pidfd_functions()
+    if pidfd is not None:
+        try:
+            return _terminate_marked_by_pidfd(needle, allowed, *pidfd)
+        except _PidfdUnavailable:
+            pass
     me = os.getpid()
     targets: dict[int, int] = {}
     for pid in _process_rows():
@@ -1727,9 +1734,14 @@ def terminate_workdir_leftovers(workdir: Path, *, allowed: Callable[[], bool] = 
                 if pid not in stopped and _process_start_time(pid) == started]
         if not live:
             break
-        if not allowed():
-            return stopped
         for pid in live:
+            if not allowed():
+                return stopped
+            # Without a pidfd, keep the reuse window as small as possible:
+            # re-read the start time immediately before this one signal.
+            if _process_start_time(pid) != targets[pid]:
+                stopped.add(pid)
+                continue
             try:
                 os.kill(pid, number)
             except (ProcessLookupError, PermissionError):
@@ -1743,6 +1755,93 @@ def terminate_workdir_leftovers(workdir: Path, *, allowed: Callable[[], bool] = 
                 break
             time.sleep(0.02)
     return stopped
+
+
+class _PidfdUnavailable(Exception):
+    """The kernel or runtime refused pidfd_open; use the PID-based fallback."""
+
+
+def _pidfd_functions() -> tuple[Callable[[int], int], Callable[[int, int], None]] | None:
+    """The runtime's own pidfd functions, or None when it was built without them.
+
+    Some standalone CPython builds (for example the bundled 3.11) omit both;
+    the caller then uses the PID-based path with a start-time check right
+    before each signal.
+    """
+    opener = getattr(os, "pidfd_open", None)
+    sender = getattr(signal, "pidfd_send_signal", None)
+    if callable(opener) and callable(sender):
+        return opener, sender
+    return None
+
+
+def _pidfd_exited(fd: int) -> bool:
+    import select
+
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    return bool(poller.poll(0))
+
+
+def _terminate_marked_by_pidfd(
+    needle: bytes,
+    allowed: Callable[[], bool],
+    pidfd_open: Callable[[int], int],
+    pidfd_send_signal: Callable[[int, int], None],
+) -> set[int]:
+    """Stop marked processes through pidfds, so a reused PID is never signalled.
+
+    The pidfd is opened before the marker and start time are checked. From
+    then on the descriptor names that exact process: if it exits and its PID
+    is reused, signals sent through the descriptor fail instead of reaching
+    the newcomer.
+    """
+    me = os.getpid()
+    handles: dict[int, int] = {}
+    try:
+        for pid in _process_rows():
+            if pid == me:
+                continue
+            try:
+                fd = pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            except OSError as error:
+                if error.errno in (errno.ENOSYS, errno.EPERM, errno.EINVAL) and not handles:
+                    raise _PidfdUnavailable() from error
+                continue
+            # Checked after the descriptor exists: a match now belongs to it.
+            if _worker_workspace_marker(pid) != needle or _process_start_time(pid) is None:
+                os.close(fd)
+                continue
+            handles[pid] = fd
+        stopped: set[int] = set()
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            live = [pid for pid, fd in handles.items() if pid not in stopped and not _pidfd_exited(fd)]
+            stopped.update(pid for pid in handles if pid not in live)
+            if not live:
+                break
+            for pid in live:
+                if not allowed():
+                    return stopped
+                try:
+                    pidfd_send_signal(handles[pid], number)
+                except ProcessLookupError:
+                    stopped.add(pid)
+                except PermissionError:
+                    pass
+            deadline = time.monotonic() + (_TERM_GRACE_SECONDS if number == signal.SIGTERM else _KILL_WAIT_SECONDS)
+            while time.monotonic() < deadline:
+                for pid in live:
+                    if _pidfd_exited(handles[pid]) or _is_zombie(pid):
+                        stopped.add(pid)
+                if all(pid in stopped for pid in live):
+                    break
+                time.sleep(0.02)
+        return stopped
+    finally:
+        for fd in handles.values():
+            os.close(fd)
 
 
 def _is_zombie(pid: int) -> bool:
@@ -1931,15 +2030,21 @@ def _guard_view_removed(guard: _RecoveredViewGuard) -> bool:
     return not _present_guard_fingerprints(guard)
 
 
-def _guard_changed(guard: _RecoveredViewGuard) -> bool:
-    """Compare only roots that still exist; a fully missing root is not tamper."""
+def _guard_changed(guard: _RecoveredViewGuard, *, migrate: bool = True) -> bool:
+    """Compare only roots that still exist; a fully missing root is not tamper.
+
+    Each digest is checked with the version that produced it. A guard that
+    stays registered is then re-recorded with the current version; a guard
+    being released passes ``migrate=False`` so the registered object is the
+    one the caller unregisters.
+    """
     present = _present_guard_fingerprints(guard)
     if not present:
         return False
     for root, digest in present:
         if _fingerprint_for_version(Path(root), _digest_version(digest)) != digest:
             return True
-    if any(_digest_version(digest) != _FINGERPRINT_VERSION for _root, digest in present):
+    if migrate and any(_digest_version(digest) != _FINGERPRINT_VERSION for _root, digest in present):
         _migrate_guard(guard)
     return False
 
@@ -2178,7 +2283,7 @@ def release_recovered_views(roots: Iterable[Path], *, validate: bool = True) -> 
             if _guard_view_removed(guard):
                 _release_guard(guard, event="guard_released_view_removed")
                 continue
-            if _guard_changed(guard):
+            if _guard_changed(guard, migrate=False):
                 raise RecoveredViewIntegrityError(
                     "a recovered protected view changed before it was handed back to a "
                     "legitimate writer; the run cannot continue or recover"
