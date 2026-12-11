@@ -1056,11 +1056,15 @@ class NativeStageRunner:
             return None
         return phase
 
-    def _native_retry_allowed(self) -> bool:
+    def _native_retry_allowed(self, child: Any = None) -> bool:
         """Whether one fresh criterion runner can still reach a reviewed checkpoint.
 
         A fresh runner owes a generation and a review, each an investigation
-        and a synthesis. Hard stops propagate from ``guard``; too little
+        and a synthesis. They are projected through the failed child's own
+        admission, which carries the same review window a fresh lane runner
+        and the deferred replay use; the planning context admission keeps the
+        original soft bound and would refuse calls the review window admits.
+        Hard stops propagate from ``guard`` and from that admission; too little
         admitted time or a ledger that cannot project all four calls declines
         the retry, and the original failure stands.
         """
@@ -1068,7 +1072,9 @@ class NativeStageRunner:
         active_deadline = self.active_deadline
         if active_deadline is None or active_deadline - self.clock() <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
             return False
-        admission = getattr(self.context, "admission", None)
+        admission = getattr(child, "side_call_admission", None)
+        if admission is None:
+            admission = getattr(self.context, "admission", None)
         if admission is None:
             return True
         stages = tuple(
@@ -1076,6 +1082,9 @@ class NativeStageRunner:
             for phase in ("generation", "review")
             for suffix in ("-investigation", "-synthesis")
         )
+        check = getattr(admission, "raise_if_optional_stopped", None)
+        if callable(check):
+            check(stages[0])
         project = getattr(admission, "optional_pair_stop", None)
         if callable(project) and getattr(admission, "supports_following_optional_projection", False) is True:
             return project(stages[0], stages[1], following_stages=stages[2:]) is None
@@ -2013,10 +2022,10 @@ class NativeStageRunner:
             for index, epoch in list(local_failures):
                 if index not in unavailable or genuine_epoch <= epoch:
                     continue
-                if not self._native_retry_allowed():
+                first = local_children.get(index)
+                if not self._native_retry_allowed(first):
                     break
                 criterion = criteria[index - 1]
-                first = local_children.get(index)
                 usage_before = tuple(dict(item) for item in getattr(first, "usage_details", ()) or ())
                 started = len(self._public_lane_runners)
                 try:
