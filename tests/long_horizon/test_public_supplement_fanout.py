@@ -861,3 +861,70 @@ def test_single_lane_projection_hard_deadline_propagates(triple, tmp_path, pair_
     with pytest.raises(SideCallBudgetExhausted) as raised:
         run_model(snapshot, worker, tmp_path / "model", admission=Projecting())
     assert raised.value.stop_reason == "window_budget_exhausted"
+
+
+# -- r6 follow-ups -------------------------------------------------------------
+
+
+class _UncappedTickets(WindowStopAdmission):
+    def try_admit_optional(self, stage):
+        return Ticket()
+
+    def raise_if_optional_stopped(self, stage):
+        return None
+
+
+def test_ledger_failure_after_a_successful_call_is_not_swallowed(triple, tmp_path):
+    """A ledger error whose own context is internal still fails a completed call."""
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[payload()])
+
+    class FinishFails(_UncappedTickets):
+        def finish(self, ticket, *, status, detail=""):
+            try:
+                raise BlockingIOError("ledger lock busy")
+            except BlockingIOError:
+                raise RuntimeError("ledger state is inconsistent")
+
+    with pytest.raises(RuntimeError, match="ledger state"):
+        run_model(snapshot, worker, tmp_path / "model", admission=FinishFails())
+
+
+def test_contract_error_from_finish_is_not_hidden_by_a_local_lane_timeout(triple, tmp_path):
+    from jiuwenswarm.long_horizon.clarification.model import RuntimeContractError
+
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/a.py")])
+
+    async def hook(target, result):
+        if target == "tests/b.py":
+            raise TimeoutError("lane turn timed out")
+
+    worker.lane_hook = hook
+
+    class FinishFails(_UncappedTickets):
+        def finish(self, ticket, *, status, detail=""):
+            if status == "timeout":
+                raise RuntimeContractError("ledger contract broken")
+
+    with pytest.raises(RuntimeContractError):
+        run_model(snapshot, worker, tmp_path / "model", admission=FinishFails())
+
+
+@pytest.mark.parametrize("lanes", [("tests/a.py",), LANE_FILES])
+def test_unhashable_projection_value_keeps_the_old_capacity_path(triple, tmp_path, lanes):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()], lane_files=lanes)
+
+    class Odd(_UncappedTickets):
+        supports_following_optional_projection = True
+
+        def optional_pair_stop(self, first, second, *, following_stages=()):
+            return ["review_reserved"]
+
+    with pytest.raises(PublicEvidenceUnavailable):
+        run_model(snapshot, worker, tmp_path / "model", admission=Odd())
+    assert worker.lane_calls == []
