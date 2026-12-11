@@ -1686,6 +1686,29 @@ def terminate_reviewer_processes(
     return remaining
 
 
+def terminate_workdir_leftovers(workdir: Path) -> set[int]:
+    """Stop processes a finished turn left running inside its own worktree.
+
+    Called only when the turn that owned *workdir* has already exited, so any
+    process still rooted there (for example jest workers orphaned by a killed
+    Worker) has no legitimate writer left. The controller and its own process
+    group are never targeted. Returns the PIDs that were stopped.
+    """
+    rows = _process_rows()
+    own_group = os.getpgrp()
+    targets = {
+        pid
+        for pid, (_parent, group) in rows.items()
+        if pid != os.getpid() and group != own_group and _uses_scratch(pid, Path(workdir))
+    }
+    ordered = sorted(targets, key=lambda pid: len(_descendants([pid], rows)), reverse=True)
+    stopped: set[int] = set()
+    for pid in ordered:
+        if _terminate(pid, protected_groups={own_group}):
+            stopped.add(pid)
+    return stopped
+
+
 def terminate_reviewer_descendants(root_pid: int) -> set[int]:
     """Clean every descendant of a shared Reviewer process before it closes."""
     after = _process_rows()
@@ -1747,7 +1770,12 @@ def _root_fingerprint(root: Path) -> str:
     snapshot = SimpleNamespace(
         roots=(SimpleNamespace(view_root=str(Path(root).expanduser().absolute())),)
     )
-    return view_identity(snapshot, ignore_git_index=False)
+    # Raw .git/index bytes are Git's stat cache: any read-only `git status`
+    # or `git diff` by the controller or a later turn may rewrite them without
+    # changing tracked content, HEAD, refs or the worktree. Hashing them made
+    # benign post-recovery Git reads look like tampering. Every other .git
+    # entry and all source bytes stay in the guard.
+    return view_identity(snapshot, ignore_git_index=True)
 
 
 def _fingerprints_for_roots(roots: Iterable[Path]) -> tuple[tuple[str, str], ...]:
