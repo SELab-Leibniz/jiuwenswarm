@@ -1,0 +1,501 @@
+"""Parallel supplement lanes: offline scripted transport only.
+
+Each case drives the real native model loop, stage receipts, consumption
+markers and (where named) the real trial budget. Only the native worker and,
+for the stop cases, a minimal admission are scripted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.error import URLError
+
+import pytest
+
+from jiuwenswarm.long_horizon.clarification import capture_workspace, snapshot_workspace
+from jiuwenswarm.long_horizon.clarification import model as clarification_model
+from jiuwenswarm.long_horizon.clarification.budget import SideCallBudgetExhausted, SideCallIntegrityError
+from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable, PublicSupplementGate
+from jiuwenswarm.long_horizon.clarification.public_checkpoint import PublicCriterionStore
+from jiuwenswarm.long_horizon.pact.long_horizon_evidence import BenchSideCallAdmission
+from jiuwenswarm.lh.plugins.native import PublicRepairCap
+from jiuwenswarm.lh.plugins.native_checkpoint import (
+    NativeStageRunner,
+    PlanningCheckpointError,
+    _DeferredPublicCriterion,
+    legacy_lane_proof,
+    reviewed_origin,
+)
+from jiuwenswarm.pact_core.benchmark.budget import BenchBudget
+from jiuwenswarm.pact_core.benchmark.types import BenchConfig
+from test_public_typed_reference import (
+    CRITERION,
+    INVESTIGATION,
+    ScriptedWorker,
+    evidence,
+    git,
+    model_for,
+    payload,
+    receipt_for,
+    supplement_steps,
+    unavailable,
+)
+
+LANE_FILES = ("tests/a.py", "tests/b.py", "tests/c.py")
+
+
+@pytest.fixture
+def triple(tmp_path):
+    """Three unread public candidates after a two-file investigation."""
+    repo = tmp_path / "triple"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Fan-out Test")
+    git(repo, "config", "user.email", "test@localhost")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src/api.py").write_text("def value():\n    return 1\n")
+    (repo / "tests/test_api.py").write_text("def test_value():\n    assert True\n")
+    for path in LANE_FILES:
+        name = Path(path).stem
+        (repo / path).write_text(f"def test_{name}():\n    assert True\n" + "# pad\n" * 400)
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "triple")
+    return repo, capture_workspace(repo, tmp_path / "triple-s0")
+
+
+class FanWorker(ScriptedWorker):
+    """A lane reads the one file its prompt names; ``lane_hook`` may intervene."""
+
+    def __init__(self, workspace, *, lane_files=LANE_FILES, lane_session=None, **kwargs):
+        kwargs.setdefault("investigation_grep", ["src/api.py", "tests/test_api.py", *lane_files])
+        kwargs.setdefault("investigation_reads", ["src/api.py", "tests/test_api.py"])
+        super().__init__(workspace, **kwargs)
+        self.lane_files = lane_files
+        self.lane_session = lane_session
+        self.lane_hook = None
+        self.lane_calls: list[str] = []
+        self.cancelled: list[str] = []
+
+    async def run(self, *, stage, prompt, workspace, output_dir, **kwargs):
+        if stage != INVESTIGATION or "parallel lane" not in prompt:
+            return await super().run(stage=stage, prompt=prompt, workspace=workspace,
+                                     output_dir=output_dir, **kwargs)
+        target = next(path for path in self.lane_files if json.dumps([path]) in prompt)
+        self.lane_calls.append(target)
+        self.calls.append({"stage": stage, "prompt": prompt, "session_id": kwargs.get("session_id"),
+                           "tool_policy": kwargs.get("tool_policy", "configured")})
+        session = self.lane_session or f"lane-{target}"
+        record = Path(output_dir)
+        record.mkdir(parents=True, exist_ok=True)
+        (record / "metadata.json").write_text(json.dumps({
+            "stage": stage, "status": "completed", "session_id": session,
+            "read_only": True, "tool_policy": "configured",
+        }))
+        (record / "terminal-result.json").write_text(json.dumps({"status": "completed", "session_id": session}))
+        result = SimpleNamespace(
+            final_text=f"lane notes for {target}",
+            events=evidence(workspace, grep_paths=[], read_paths=[target],
+                            tag=f"lane-{Path(target).stem}", session=session, request=session),
+            session_id=session, usage={"input_tokens": 100, "output_tokens": 1},
+            status="completed", exit_code=0,
+        )
+        if self.lane_hook is not None:
+            try:
+                await self.lane_hook(target, result)
+            except asyncio.CancelledError:
+                self.cancelled.append(target)
+                raise
+        return result
+
+
+def run_model(snapshot, worker, output, admission=None):
+    return asyncio.run(model_for(snapshot, worker, output, admission=admission)
+                       .generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+
+
+def lane_turns(receipt):
+    return receipt.get("supplement_lane_turns", [])
+
+
+# -- r2 item 1: gather exception cleanup ---------------------------------------
+
+
+def test_fatal_lane_cancels_siblings_and_keeps_finished_lane_usage(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+    first_done = asyncio.Event()
+    never = asyncio.Event()
+
+    async def hook(target, result):
+        if target == "tests/a.py":
+            first_done.set()
+            return
+        if target == "tests/b.py":
+            await first_done.wait()
+            await asyncio.sleep(0)
+            raise SideCallIntegrityError("frozen source changed during lane")
+        await never.wait()
+
+    worker.lane_hook = hook
+    output = tmp_path / "model"
+    with pytest.raises(SideCallIntegrityError) as raised:
+        run_model(snapshot, worker, output)
+    # The blocked sibling was cancelled and joined before the stage left.
+    assert worker.cancelled == ["tests/c.py"]
+    # The finished lane's real turn is in the failure usage and the receipt.
+    lane_usage = [item for item in raised.value.usage_details if item.get("input_tokens") == 100]
+    assert len(lane_usage) == 1
+    receipt = receipt_for(output)
+    assert receipt["status"] == "failed"
+    assert [turn["sequence"] for turn in lane_turns(receipt)] == [
+        turn["sequence"] for turn in lane_turns(receipt) if turn["status"] == "completed"
+    ]
+    assert len(lane_turns(receipt)) == 1
+
+
+# -- r2 item 2: hard-stop classification ---------------------------------------
+
+
+class Ticket:
+    token = "ticket"
+    timeout_seconds = 30.0
+
+
+class WindowStopAdmission:
+    """Uncapped admission whose window closes once a lane asks for a ticket."""
+
+    role_call_limit_known = True
+    role_call_limit = None
+
+    def __init__(self):
+        self.refused = None
+        self.closed = False
+
+    def admit(self, stage):
+        return Ticket()
+
+    def finish(self, ticket, *, status, detail=""):
+        return None
+
+    def try_admit_optional(self, stage):
+        if "investigation" in stage:
+            self.closed = True
+            return None
+        return Ticket()
+
+    def raise_if_optional_stopped(self, stage):
+        if self.closed:
+            stop = SideCallBudgetExhausted(f"optional {stage} refused: window_budget_exhausted")
+            stop.hard_deadline = True
+            stop.stop_reason = "window_budget_exhausted"
+            raise stop
+
+
+def test_admission_window_stop_after_lanes_is_not_a_local_no_progress(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+    output = tmp_path / "model"
+    with pytest.raises(SideCallBudgetExhausted) as raised:
+        run_model(snapshot, worker, output, admission=WindowStopAdmission())
+    assert getattr(raised.value, "stop_reason", None) == "window_budget_exhausted"
+    receipt = receipt_for(output)
+    assert receipt["status"] == "suspended"
+    assert receipt["supplement"]["reason"] == "hard_stop"
+
+
+# -- r2 item 3: admission projection by actual lane count ----------------------
+
+
+def budget_admission(tmp_path, limit):
+    budget = BenchBudget(
+        tmp_path / "budget",
+        BenchConfig(task_id="fan", trial_id="t", budget_seconds=600, max_role_calls=limit),
+        "work",
+    )
+    inner = BenchSideCallAdmission(
+        budget, deadline=time.time() + 500, workdir=tmp_path,
+        adapter_id="fan", stop_requested=lambda: False,
+    )
+    return budget, PublicRepairCap(inner, SideCallBudgetExhausted, attempts=3)
+
+
+def fitting_limit(lanes: int) -> int:
+    """Smallest role limit whose projection fits ``lanes`` lanes, found on a fresh ledger."""
+    for limit in range(4, 30):
+        budget = BenchBudget(
+            Path(f"/tmp/fan-probe-{time.monotonic_ns()}"),
+            BenchConfig(task_id="fan", trial_id="t", budget_seconds=600, max_role_calls=limit),
+            "work",
+        )
+        plan = ("clarification:public-verification-ac1-investigation",) * (2 + lanes) + (
+            "clarification:public-verification-ac1-synthesis",
+            "clarification:public-verification-review-ac1-investigation",
+            "clarification:public-verification-review-ac1-synthesis",
+        )
+        projected = 0
+        stop = None
+        for purpose in plan:
+            stop = budget._stop_reason(budget._read(), time.time() + 500, purpose=purpose,
+                                       projected_calls=projected)
+            if stop is not None:
+                break
+            projected += 1
+        if stop is None:
+            return limit
+    raise AssertionError("no fitting limit")
+
+
+def test_projection_narrows_width_so_the_synthesis_keeps_its_slot(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/a.py")])
+    limit = fitting_limit(2)
+    _budget, admission = budget_admission(tmp_path, limit)
+    output = tmp_path / "model"
+    value, _usage = run_model(snapshot, worker, output, admission=admission)
+    assert value.status == "ready"
+    # Width 3 does not fit; two lanes plus synthesis and both reviews do.
+    assert sorted(worker.lane_calls) == ["tests/a.py", "tests/b.py"]
+    receipt = receipt_for(output)
+    assert [row["status"] for row in receipt["supplement"]["lanes"]] == ["captured", "captured"]
+
+
+# -- r2 item 4: commit_delivery merges lane events -----------------------------
+
+
+def test_delivered_lane_reads_are_backed_by_tool_calls(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/b.py")])
+    output = tmp_path / "model"
+    value, _usage = run_model(snapshot, worker, output)
+    assert value.status == "ready"
+    receipt = receipt_for(output)
+    read_paths = {call["path"] for call in receipt["tool_calls"] if call["name"] == "read_file"}
+    assert set(LANE_FILES) <= set(receipt["inspected_paths"])
+    assert set(LANE_FILES) <= read_paths
+    delivered = receipt["supplement"]["delivered"]
+    assert {row["session_id"] for row in delivered} == {f"lane-{path}" for path in LANE_FILES}
+
+
+# -- r2 item 5: reason serialization and lane outcome classification ----------
+
+
+def test_transport_error_reason_object_is_serialized_as_failed(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+
+    async def hook(target, result):
+        raise URLError(ConnectionResetError("reset by peer"))
+
+    worker.lane_hook = hook
+    output = tmp_path / "model"
+    with pytest.raises(PublicEvidenceUnavailable):
+        run_model(snapshot, worker, output)
+    receipt = receipt_for(output)
+    assert receipt["supplement"]["status"] == "failed"
+    assert receipt["supplement"]["reason"] == "failed"
+    rows = receipt["supplement"]["lanes"]
+    assert {row["reason"] for row in rows} == {"failed"}
+    assert {row["error_type"] for row in rows} == {"URLError"}
+
+
+def test_all_capacity_refused_lanes_are_capacity_not_no_progress(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+
+    class RefuseLanes(WindowStopAdmission):
+        def try_admit_optional(self, stage):
+            return None
+
+    output = tmp_path / "model"
+    with pytest.raises(PublicEvidenceUnavailable):
+        run_model(snapshot, worker, output, admission=RefuseLanes())
+    receipt = receipt_for(output)
+    assert receipt["supplement"]["status"] == "skipped"
+    assert receipt["supplement"]["reason"] == "capacity"
+    assert worker.lane_calls == []
+
+
+def test_marker_failure_after_capture_closes_as_skipped(triple, tmp_path, monkeypatch):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+    real = clarification_model.atomic_write_owner_only_text
+
+    def failing(path, text):
+        if Path(path).name.startswith("public-supplement-") and '"status": "captured"' in text:
+            raise OSError(28, "No space left on device")
+        return real(path, text)
+
+    monkeypatch.setattr(clarification_model, "atomic_write_owner_only_text", failing)
+    output = tmp_path / "model"
+    with pytest.raises(PublicEvidenceUnavailable):
+        run_model(snapshot, worker, output)
+    receipt = receipt_for(output)
+    assert receipt["supplement"]["status"] == "skipped"
+    assert receipt["supplement"]["new_file_count"] == 0
+    assert receipt["supplement"]["delivered_reads"] == 0
+
+
+# -- r2 item 6: multi-candidate PublicSupplementGate ---------------------------
+
+
+def test_sibling_gated_multi_candidate_unavailable_carries_a_lane_gate(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+    model = model_for(snapshot, worker, tmp_path / "model")
+    model.bind_optional_supplement_guard(lambda: False)
+    with pytest.raises(PublicEvidenceUnavailable) as raised:
+        asyncio.run(model.generate_public_verification("Verify value", acceptance_criteria=(CRITERION,)))
+    gate = raised.value.public_supplement_gate
+    assert type(gate) is PublicSupplementGate
+    assert gate.lane_count == 3
+    assert worker.lane_calls == []
+
+
+def pending_gate_runner(snapshot):
+    return SimpleNamespace(context=SimpleNamespace(snapshot=snapshot))
+
+
+@pytest.mark.parametrize("lanes, accepted", [(1, True), (4, True), (0, False), (9, False), (True, False)])
+def test_pending_gate_bounds_the_lane_count(triple, lanes, accepted):
+    _, snapshot = triple
+    child = object()
+    criterion = SimpleNamespace(id="ac1")
+    exc = PublicEvidenceUnavailable("x", stage="public-verification-ac1")
+    exc.public_review_phase = "generation"
+    exc.public_review_stop_class = "evidence_unavailable"
+    exc.public_supplement_gate = PublicSupplementGate(
+        criterion_id="ac1", phase="generation", stage="public-verification-ac1",
+        snapshot_id=snapshot.snapshot_id, manifest_hash=snapshot.manifest_hash,
+        child_token=id(child), lane_count=lanes,
+    )
+    phase = NativeStageRunner._public_pending_gate(pending_gate_runner(snapshot), exc, child, criterion)
+    assert (phase == "generation") is accepted
+
+
+def test_replay_projection_prices_the_gate_width(triple):
+    _, snapshot = triple
+    plans: list[tuple[str, ...]] = []
+
+    class Admission:
+        supports_following_optional_projection = True
+
+        def optional_pair_stop(self, first, second, *, following_stages=()):
+            plans.append((first, second, *following_stages))
+            return None if len(plans[-1]) <= 8 else "role_budget_exhausted"
+
+    class Runner(NativeStageRunner):
+        def __init__(self):
+            self.clock = time.time
+
+        def guard(self):
+            return None
+
+        @property
+        def active_deadline(self):
+            return time.time() + 10_000
+
+    exc = PublicEvidenceUnavailable("x")
+    exc.public_supplement_gate = SimpleNamespace(lane_count=3)
+    record = _DeferredPublicCriterion(
+        criterion=None, child=SimpleNamespace(side_call_admission=Admission(), _deadline=time.monotonic() + 10_000),
+        phase="generation", error=exc, epoch=0,
+    )
+    assert Runner()._replay_allowed(record) is True
+    # 2 generation + 3 lanes + synthesis + 2 review = 8 fits on the first try.
+    assert len(plans) == 1
+    assert plans[0].count("public-verification-ac1-investigation") == 4
+    plans.clear()
+    exc.public_supplement_gate = SimpleNamespace(lane_count=4)
+    assert Runner()._replay_allowed(record) is True
+    assert [plan.count("public-verification-ac1-investigation") for plan in plans] == [5, 4]
+
+
+# -- r2 item 7: per-candidate evidence trimming --------------------------------
+
+
+def test_oversize_combination_keeps_the_lanes_that_fit(triple, tmp_path, monkeypatch):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    one_lane = len((workspace / "tests/a.py").read_text())
+    # One lane's block fits; two together do not.
+    monkeypatch.setattr(clarification_model, "_PUBLIC_SUPPLEMENT_EVIDENCE_LIMIT", one_lane * 3 // 2 + 1500)
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/a.py")])
+    output = tmp_path / "model"
+    value, _usage = run_model(snapshot, worker, output)
+    assert value.status == "ready"
+    receipt = receipt_for(output)
+    rows = receipt["supplement"]["lanes"]
+    assert [row["status"] for row in rows] == ["captured", "not_deliverable", "not_deliverable"]
+    assert list(receipt["supplement"]["new_files"]) == ["tests/a.py"]
+
+
+# -- r2 P1: lane provenance is independently verified -------------------------
+
+
+def test_reviewed_origin_pins_the_delivered_lane_and_its_session(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/c.py")])
+    output = tmp_path / "model"
+    value, _usage = run_model(snapshot, worker, output)
+    (record,) = (output / "public-verification-checkpoints").rglob("*.json")
+    identity = json.loads(record.read_text())["identity"]
+    origin = reviewed_origin(output, CRITERION, value, PublicCriterionStore, identity)
+    assert set(origin["lane_sessions"]) == {f"lane-{path}" for path in LANE_FILES}
+    assert set(origin["lane_sessions"]) <= set(origin["sessions"])
+    lane_paths = {ref["path"] for ref in origin["lane_references"]}
+    assert len(lane_paths) == 6 and lane_paths <= {ref["path"] for ref in origin["references"]}
+
+    # The lane's own call record is checked, not only the stage receipt's SHA.
+    receipt = receipt_for(output)
+    lane_dir = Path(lane_turns(receipt)[0]["output_dir"])
+    metadata = json.loads((lane_dir / "metadata.json").read_text())
+    metadata["read_only"] = False
+    (lane_dir / "metadata.json").write_text(json.dumps(metadata))
+    with pytest.raises(PlanningCheckpointError):
+        reviewed_origin(output, CRITERION, value, PublicCriterionStore, identity)
+
+
+def test_lane_reusing_a_stage_session_is_rejected(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    # Every lane claims the generation investigation's session id.
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/a.py")],
+                       lane_session="native-1")
+    output = tmp_path / "model"
+    value, _usage = run_model(snapshot, worker, output)
+    (record,) = (output / "public-verification-checkpoints").rglob("*.json")
+    identity = json.loads(record.read_text())["identity"]
+    with pytest.raises(PlanningCheckpointError, match="not independent"):
+        reviewed_origin(output, CRITERION, value, PublicCriterionStore, identity)
+
+
+def test_pre_pinning_proof_still_matches_after_lane_reverification(triple, tmp_path):
+    """A checkpoint proof saved by d9a52c065 had no lane keys; resume accepts it."""
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/a.py")])
+    output = tmp_path / "model"
+    value, _usage = run_model(snapshot, worker, output)
+    (record,) = (output / "public-verification-checkpoints").rglob("*.json")
+    identity = json.loads(record.read_text())["identity"]
+    current = reviewed_origin(output, CRITERION, value, PublicCriterionStore, identity)
+    legacy = legacy_lane_proof(current)
+    assert set(legacy) == {"native_root", "references", "sessions"}
+    assert not set(current["lane_sessions"]) & set(legacy["sessions"])
+    assert len(legacy["references"]) == len(current["references"]) - len(current["lane_references"])
+    # A proof without lanes is unchanged by the projection.
+    assert legacy_lane_proof(legacy) == legacy

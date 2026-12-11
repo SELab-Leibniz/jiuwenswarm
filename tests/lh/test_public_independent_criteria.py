@@ -88,6 +88,7 @@ class EventWorker:
         spent: set[str] | None = None,
         hold: set[tuple[str, str]] | None = None,
         plant: set[str] | None = None,
+        supplement_command: str = "tests/test_api.py",
     ) -> None:
         material_dir = tmp_path / "worker-material"
         material_dir.mkdir(parents=True, exist_ok=True)
@@ -100,6 +101,7 @@ class EventWorker:
         self.candidates = dict(candidates or {})
         self.spent = set(spent or ())
         self.plant = set(plant or ())
+        self.supplement_command = supplement_command
         self.release = {key: asyncio.Event() for key in (hold or ())}
         self.reached = {key: asyncio.Event() for key in (hold or ())}
         self.calls: list[tuple[str, str, bool]] = []
@@ -146,7 +148,9 @@ class EventWorker:
                         "checks": [],
                     }
                     if gap
-                    else _two_lane_payload(criterion, "tests/test_api.py")
+                    else _two_lane_payload(
+                        criterion, self.supplement_command if post_supplement else "tests/test_api.py",
+                    )
                 )
             write(
                 output / "metadata.json",
@@ -516,6 +520,44 @@ def test_ambiguous_gap_fans_out_and_its_review_completes(tmp_path, git_repo_fact
         before = len(worker.calls)
         await asyncio.wait_for(arm.run(), 20)
         assert len(worker.calls) == before
+
+    asyncio.run(main())
+
+
+def test_fanned_out_command_may_cite_a_file_only_a_lane_read(tmp_path, git_repo_factory, monkeypatch):
+    """The accepted command names tests/other.py, read by a lane and never by the stage chain.
+
+    Its review must still complete, and a resume must re-verify the lane's own
+    call records through the checkpoint origin without a model call.
+    """
+    from jiuwenswarm.long_horizon.clarification import model as clarification_model
+
+    monkeypatch.setattr(clarification_model, "_PUBLIC_SUPPLEMENT_FANOUT", 4)
+
+    async def main():
+        worker = EventWorker(
+            tmp_path, gaps={"ac1": "generation"}, candidates={"ac1": 2},
+            supplement_command="tests/other.py",
+        )
+        arm = await Arm(tmp_path, git_repo_factory, count=2, limit=None, worker=worker).prepare()
+        await asyncio.wait_for(arm.run(), 20)
+        assert arm.runner.public_review_completed == {"ac1", "ac2"}
+        assert arm.runner.public_supplement_decision("ac1", "generation") == "new_evidence"
+        (row,) = [row for row in arm.outer_rows() if row["stage"] == arm.outer_key(1)]
+        origin = row["payload"]["origin"]
+        assert origin["lane_sessions"] and set(origin["lane_sessions"]) <= set(origin["sessions"])
+        lane_paths = {ref["path"] for ref in origin["lane_references"]}
+        assert lane_paths <= {ref["path"] for ref in origin["references"]}
+        await resumed(arm)
+        before = len(worker.calls)
+        await asyncio.wait_for(arm.run(), 20)
+        assert len(worker.calls) == before
+        # A tampered lane record now fails the resume instead of passing silently.
+        target = Path(next(iter(sorted(lane_paths))))
+        target.write_text(target.read_text().replace('"completed"', '"failed"', 1))
+        await resumed(arm)
+        with pytest.raises(Exception, match="origin changed|lane"):
+            await asyncio.wait_for(arm.run(), 20)
 
     asyncio.run(main())
 
