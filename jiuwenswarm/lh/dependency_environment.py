@@ -707,6 +707,80 @@ def _seal_input(input_root: Path, entries: tuple[dict[str, object], ...]) -> Non
         pass
 
 
+def unsupported_dependency_layout(
+    workspace: Path,
+    *,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    max_lock_bytes: int = DEFAULT_MAX_LOCK_BYTES,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.time,
+) -> str | None:
+    """Say why a hosted suite could not hand this project's dependencies to its checks.
+
+    A read-only preflight on the caller's workspace, before any arena exists:
+    it applies the same qualification ``capture_dependency_input`` applies but
+    moves, copies and writes nothing.  ``None`` means either the workspace has
+    no ``node_modules`` at all, or its installed dependencies would be
+    captured.  A string is the capture's own reject/skip reason for a project
+    that does install dependencies the capture cannot take; public checks run
+    in a checkout of such a project have no test runner, so the caller can
+    choose a mode that does not depend on them.  Platform and resource limits
+    that would skip any project equally are not reported as a layout problem.
+    """
+    workspace = Path(workspace).expanduser().resolve()
+    try:
+        if not workspace.is_dir() or workspace.is_symlink():
+            return None
+        found = _scan_roots(workspace, max_entries=max_entries, deadline=deadline, clock=clock)
+        if not found:
+            return None
+        tracked = _tracked_files(workspace, deadline=deadline, clock=clock)
+        npm_locks = [lock for lock in _NPM_LOCKFILES if lock in tracked]
+        if "package.json" not in tracked or ("pnpm-lock.yaml" not in tracked and not npm_locks):
+            return "root package.json and a supported lock file are not tracked"
+        layout = "pnpm" if "pnpm-lock.yaml" in tracked else "npm"
+        if layout == "npm" and len(npm_locks) != 1:
+            return "both package-lock.json and npm-shrinkwrap.json are tracked"
+        lock_name = "pnpm-lock.yaml" if layout == "pnpm" else npm_locks[0]
+        lock_bytes = _tracked_blob(
+            workspace, lock_name, max_bytes=max_lock_bytes, deadline=deadline, clock=clock
+        )
+        try:
+            root_package = json.loads(
+                _tracked_blob(workspace, "package.json", max_bytes=max_lock_bytes, deadline=deadline, clock=clock)
+            )
+        except (TypeError, ValueError):
+            return "root package.json is not valid JSON"
+        if not isinstance(root_package, dict):
+            return "root package.json is not an object"
+        manager = root_package.get("packageManager")
+        if manager is not None and (not isinstance(manager, str) or not manager.startswith(layout + "@")):
+            return f"root package manager is not {layout}"
+        if layout == "pnpm":
+            importers = _lock_importers(lock_bytes, max_bytes=max_lock_bytes, deadline=deadline, clock=clock)
+            _validate_roots(
+                workspace, workspace, found, tracked, importers, lock_bytes,
+                max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock,
+            )
+        else:
+            _validate_npm_roots(
+                workspace, found, tracked, lock_name, lock_bytes,
+                max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock,
+            )
+    except _Reject as exc:
+        return str(exc)
+    except _Skip as exc:
+        reason = str(exc)
+        # A bound, deadline or failed Git inspection is not a property of the
+        # project's layout; the run keeps its requested mode.
+        if "bound" in reason or "deadline" in reason or "inspection failed" in reason:
+            return None
+        return reason
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def capture_dependency_input(
     workspace: Path,
     input_root: Path,
@@ -1504,5 +1578,6 @@ __all__ = [
     "capture_dependency_input",
     "dependency_scope_for",
     "descriptor_cleanup_available",
+    "unsupported_dependency_layout",
     "verification_dependency_input",
 ]

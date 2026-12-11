@@ -340,6 +340,16 @@ def main() -> None:
         run_json, lh_argv = find_run_json(remaining)
         if run_json is not None:
             # ``--run-json FILE --lh``：run JSON 给出题目与工作区，--lh 之后的参数配置控制器。
+            from jiuwenswarm.lh.run_json import lh_unsupported_reason
+
+            reason = lh_unsupported_reason(run_json, lh_argv)
+            if reason is not None:
+                # LH 无法为这个工作区的公开检查准备依赖（检查会因缺少测试运行器而全部无法判定），
+                # 改走不带 --lh 的普通单次运行，并在 stderr 留下原因。
+                from jiuwenswarm.channels.process_cli.machine_entry import execute_source
+
+                _write_stderr(sys.stderr, f"jiuwenswarm-process: --lh 已改为普通运行：{reason}")
+                sys.exit(execute_source(run_json))
             sys.exit(execute_lh_run_json(run_json, lh_argv))
         sys.exit(lh_main(remaining, prog="jiuwenswarm-process --lh"))
     parser = build_parser()

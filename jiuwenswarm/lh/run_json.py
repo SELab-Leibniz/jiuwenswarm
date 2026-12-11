@@ -45,6 +45,7 @@ from .dependency_environment import (
     DependencyIntegrityError,
     capture_dependency_input,
     descriptor_cleanup_available,
+    unsupported_dependency_layout,
 )
 from .partial_review_feedback import sanitize_projection
 from .publication import apply_candidate, caller_tracked, git_env
@@ -482,6 +483,46 @@ def _capture_hosted_dependencies(
             "identity": {},
         }
     return None if capture.get("status") == "empty" else capture
+
+
+def lh_unsupported_reason(source: str, lh_argv: list[str]) -> str | None:
+    """Return why ``--lh`` should not run this run-JSON document, else ``None``.
+
+    A suite run judges its candidates with public checks executed in a fresh
+    checkout that receives the project's installed dependencies only through
+    the hosted dependency capture.  When the workspace installs Node
+    dependencies in a layout that capture does not support, every check that
+    needs the project's test runner fails before any test runs, the review is
+    left without evidence and the run ends on an unverified draft.  Such a
+    document is better served by the ordinary one-shot run.
+
+    The decision reads the run JSON and the caller's workspace only; nothing
+    is prepared, moved or written.  Any problem reading them, an explicit
+    ``--no-dependency-materialization``, a non-suite workflow or an
+    unsupported platform keeps ``--lh`` (the existing behavior).  ``-`` (stdin)
+    is never routed, because reading it here would consume the document.
+    """
+    if source == "-":
+        return None
+    try:
+        options = parse_lh_arguments(lh_argv)
+        if (
+            bool(getattr(options, "no_dependency_materialization", False))
+            or getattr(options, "workflow", "") != "suite"
+            or not descriptor_cleanup_available()
+        ):
+            return None
+        run_input = read_run_input(source)
+        workspace = run_input.workspace
+        if workspace is None or not workspace.cwd:
+            return None
+        target = Path(workspace.cwd).expanduser().resolve(strict=True)
+        reason = unsupported_dependency_layout(target, deadline=time.time() + 60.0)
+    except Exception:  # noqa: BLE001 - routing must never fail the run
+        return None
+    if reason is None:
+        return None
+    return f"unsupported dependency layout for public checks: {reason}"[:500]
 
 
 async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter) -> OneShotRunResult:
