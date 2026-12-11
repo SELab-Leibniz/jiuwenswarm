@@ -138,3 +138,20 @@ def test_a_missing_tool_alone_earns_no_self_check():
     assert not feedback.self_check_eligible({"rounds": []}, witnessed, names)
     witnessed["checks"]["d"]["runs"] = [{"result": "environment"}]
     assert feedback.self_check_eligible({"rounds": []}, witnessed, names)
+
+
+def test_an_unattributed_assertion_failure_earns_no_self_check():
+    names = ["a", "b", "c", "d"]
+    routed = _observation(a="passed", b="passed", c="passed", d="unknown")
+    routed["checks"]["d"]["observed_class"] = "reproduced"
+    assert not feedback.self_check_eligible({"rounds": []}, routed, names)
+    routed["checks"]["d"]["observed_class"] = "unknown"
+    routed["checks"]["d"]["runs"] = [{"observed_result": "failed"}]
+    assert not feedback.self_check_eligible({"rounds": []}, routed, names)
+
+
+def test_a_new_repeated_failure_rejects_the_self_check_draft():
+    before = _observation(a="passed", b="passed", c="unknown", d="unknown")
+    after = _observation(a="passed", b="passed", c="passed", d="reproduced")
+    decision = feedback.decide_self_check(before, after)
+    assert (decision["selected"], decision["reason"], decision["lost"]) == (False, "regressed", ["d"])

@@ -1272,6 +1272,10 @@ def result_for(row: dict[str, Any] | None, command: str, *, secrets: tuple[str, 
     if code is None:
         return "environment" if row.get("status") == "failed" else "unknown"
     if code == 0:
+        if parked.get("runner") and parked.get("tests_failed"):
+            # The runner's own report names failed tests: a zero status from the
+            # script around it does not make them pass.
+            return "failed" if parked.get("test_evidence") and not parked.get("empty") else "unknown"
         if parked.get("empty"):
             return "unknown"
         if parked.get("runner") and not parked.get("test_evidence"):

@@ -849,6 +849,14 @@ def decide_self_check(before: dict[str, Any], after: dict[str, Any]) -> dict[str
         return {"selected": False, "reason": "observation_incomplete", "fixed": fixed, "lost": lost}
     if lost:
         return {"selected": False, "reason": "regressed", "fixed": fixed, "lost": lost}
+    broken = sorted(
+        name for name, row in later.items()
+        if row.get("class") in REPEATED_FAILURES or row.get("observed_class") in REPEATED_FAILURES
+    )
+    if broken:
+        # A draft that fails a check on every run is not more verified than one
+        # that could not show a result for it.
+        return {"selected": False, "reason": "regressed", "fixed": fixed, "lost": broken}
     if not fixed:
         return {"selected": False, "reason": "not_resolved", "fixed": fixed, "lost": lost}
     return {"selected": True, "reason": "resolved", "fixed": fixed, "lost": lost}
@@ -863,9 +871,21 @@ def self_check_eligible(marker: dict[str, Any], observation: dict[str, Any], nam
     tally = counts(observation)
     unverified = sum(tally[label] for label in SELF_CHECK_CLASSES)
     # A command whose tool this environment lacks says nothing a draft can change.
+    rows = [row for row in observation.get("checks", {}).values() if isinstance(row, dict)]
+    if any(
+        row.get("class") in SELF_CHECK_CLASSES
+        and (
+            row.get("observed_class") in REPEATED_FAILURES
+            or any(isinstance(run, dict) and run.get("observed_result") == "failed" for run in row.get("runs", ()))
+        )
+        for row in rows
+    ):
+        # A check whose own runs failed is an unattributed failure, not a
+        # missing verification: a self-check turn is not the way to hand it on.
+        return False
     actionable = [
-        row for row in observation.get("checks", {}).values()
-        if isinstance(row, dict) and row.get("class") in SELF_CHECK_CLASSES
+        row for row in rows
+        if row.get("class") in SELF_CHECK_CLASSES
         and not any(
             isinstance(run, dict)
             and (isinstance(run.get("method_prerequisite"), dict) or isinstance(run.get("dependency_prerequisite"), dict))

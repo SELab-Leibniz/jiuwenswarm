@@ -37,3 +37,12 @@ def test_vitest_summary_is_read(command: str) -> None:
 def test_package_script_without_a_report_stays_unknown() -> None:
     assert diagnosis.result_for(_row("done\n", 0), "pnpm test") == "unknown"
     assert diagnosis.result_for(_row("Error: boom\n", 1), "npm test") == "unknown"
+
+
+JEST_ZERO_FAIL = "Tests:       1 failed, 8 passed, 9 total\n"
+VITEST_ZERO_FAIL = " Test Files  1 failed (1)\n      Tests  1 failed | 8 passed (9)\n"
+
+
+@pytest.mark.parametrize("output", [JEST_ZERO_FAIL, VITEST_ZERO_FAIL])
+def test_a_reported_failure_is_never_a_pass_whatever_the_script_returned(output: str) -> None:
+    assert diagnosis.result_for(_row(output, 0), "npm test") == "failed"
