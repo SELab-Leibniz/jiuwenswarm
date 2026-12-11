@@ -674,3 +674,61 @@ def test_delivered_lane_read_survives_the_tool_call_window(triple, tmp_path, mon
     assert [row["status"] for row in receipt["supplement"]["lanes"]] == ["captured"] * 3
     read_paths = {call["path"] for call in receipt["tool_calls"] if call["name"] == "read_file"}
     assert "tests/a.py" in read_paths
+
+
+def test_integrity_error_outranks_a_budget_stop_seen_first(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+    gate = asyncio.Event()
+
+    async def hook(target, result):
+        if target == "tests/a.py":
+            stop = SideCallBudgetExhausted("window closed")
+            stop.hard_deadline = True
+            stop.stop_reason = "window_budget_exhausted"
+            gate.set()
+            raise stop
+        if target == "tests/b.py":
+            await gate.wait()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                pass
+            raise SideCallIntegrityError("frozen source changed")
+        await asyncio.Event().wait()
+
+    worker.lane_hook = hook
+    output = tmp_path / "model"
+    with pytest.raises(SideCallIntegrityError):
+        run_model(snapshot, worker, output)
+
+
+def test_ledger_finish_failure_keeps_the_lane_turn_in_usage(triple, tmp_path):
+    _, snapshot = triple
+    workspace = snapshot_workspace(snapshot)
+    worker = FanWorker(workspace, synthesis=[unavailable()])
+
+    class FinishFails(WindowStopAdmission):
+        def try_admit_optional(self, stage):
+            return Ticket()
+
+        def finish(self, ticket, *, status, detail=""):
+            if status == "completed" and getattr(ticket, "lane", False):
+                raise OSError("ledger write failed")
+
+        def raise_if_optional_stopped(self, stage):
+            return None
+
+    class LaneTicket(Ticket):
+        lane = True
+
+    admission = FinishFails()
+    admission.try_admit_optional = lambda stage: LaneTicket() if "investigation" in stage else Ticket()
+    output = tmp_path / "model"
+    with pytest.raises(PublicEvidenceUnavailable):
+        run_model(snapshot, worker, output, admission=admission)
+    receipt = receipt_for(output)
+    # Each lane's real turn is still counted although its ledger close failed.
+    assert len(lane_turns(receipt)) == 3
+    assert receipt["usage"]["input_tokens"] >= 300
