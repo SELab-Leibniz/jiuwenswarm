@@ -1808,6 +1808,36 @@ class NativeStageRunner:
                     selected = self._selected_public_failure({index: replay_error})
                     raise selected if selected is not None else replay_error
 
+            # A criterion whose own native call failed to run proved nothing
+            # about its requirement. When another original criterion completed
+            # a new reviewed check after that failure, the shared runtime is
+            # known to answer again, so the criterion is asked once more on a
+            # fresh runner instead of leaving the whole contract incomplete.
+            # Retries run serially after every lane has joined; the first
+            # retry that fails again, or too little admitted time, keeps every
+            # remaining original failure exactly as before.
+            for index, epoch in list(local_failures):
+                if index not in unavailable or genuine_epoch <= epoch:
+                    continue
+                active_deadline = self.active_deadline
+                if (
+                    active_deadline is None
+                    or active_deadline - self.clock() <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
+                ):
+                    break
+                self.guard()
+                criterion = criteria[index - 1]
+                try:
+                    await evaluate(index, criterion, allow_defer=False)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as retry_error:
+                    if self._public_failure_priority(retry_error) in (0, 1, 2):
+                        raise
+                    break
+                del unavailable[index]
+                parked.discard(criterion.id)
+
             # The full contract stays incomplete while any original criterion
             # lacks a reviewed check. Every other criterion has had its lane by
             # now; the original failures are selected exactly as before.
