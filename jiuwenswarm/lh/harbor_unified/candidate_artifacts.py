@@ -482,6 +482,29 @@ class EvidenceWorkRuntime(WorkRuntime):
         )
         return owned
 
+    def _stop_workdir_leftovers(self, handle) -> bool:
+        """Stop leftovers of the finished turn in *handle*'s worktree; True if any stopped."""
+        from ..reviewer_execution import terminate_workdir_leftovers
+
+        try:
+            stopped = terminate_workdir_leftovers(Path(handle.workdir))
+        except Exception as error:
+            stopped = set()
+            self.candidate_archive.record(
+                "save_admission_leftovers_failed",
+                work_id=handle.work_id,
+                operation_id=handle.operation_id,
+                error=type(error).__name__,
+            )
+            return False
+        self.candidate_archive.record(
+            "save_admission_leftovers_stopped",
+            work_id=handle.work_id,
+            operation_id=handle.operation_id,
+            pids=sorted(stopped),
+        )
+        return bool(stopped)
+
     def _admit_candidate(self, handle, evidence_root: Path) -> None:
         """Run the pre-save admission; a pressure refusal gets one bounded second try.
 
@@ -509,7 +532,12 @@ class EvidenceWorkRuntime(WorkRuntime):
         except ControllerMemoryPressure as error:
             refusal = error
         if not self._headroom_returned(handle, refusal):
-            raise refusal
+            # The Worker turn has ended, so processes still running inside its
+            # worktree (orphaned test runners after a killed Worker) are not
+            # controller memory. Stop them and give the save one more bounded
+            # wait; the pressure threshold itself is unchanged.
+            if not self._stop_workdir_leftovers(handle) or not self._headroom_returned(handle, refusal):
+                raise refusal
         prepare_checkpoint(
             handle.workdir,
             evidence_root,
