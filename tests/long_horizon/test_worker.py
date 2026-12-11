@@ -22,7 +22,7 @@ from jiuwenswarm.long_horizon import benchmark_write_guard as guard_module
 from jiuwenswarm.long_horizon.worker import (
     BASE_COMMIT, JiuwenWorker, READ_ONLY_TOOLS, WorkerBudgetExhaustedError,
     WorkerConfigurationError, WorkerExecutionError, WorkerProtocolError,
-    WorkerTimeoutError, _PUBLIC_REGRESSION_CHECK_GUIDANCE,
+    WorkerTimeoutError, _PUBLIC_REGRESSION_CHECK_GUIDANCE, _PROCESS_POOL_GUIDANCE,
     normalize_tool_events, select_native_final_response,
 )
 
@@ -862,11 +862,14 @@ class BenchmarkPromptGuidanceTests(unittest.TestCase):
                 text = self.prompt(*cell)
                 self.assertEqual(self.digest(text), expected)
                 self.assertNotIn(_PUBLIC_REGRESSION_CHECK_GUIDANCE, text)
+                self.assertNotIn(_PROCESS_POOL_GUIDANCE, text)
         for cell, expected in self.FROZEN_WRITABLE_BASELINE.items():
             with self.subTest(cell=cell):
                 text = self.prompt(*cell)
                 self.assertEqual(text.count(_PUBLIC_REGRESSION_CHECK_GUIDANCE), 1)
+                self.assertEqual(text.count(_PROCESS_POOL_GUIDANCE), 1)
                 stripped = text.replace(_PUBLIC_REGRESSION_CHECK_GUIDANCE, "", 1)
+                stripped = stripped.replace(_PROCESS_POOL_GUIDANCE, "", 1)
                 self.assertEqual(self.digest(stripped), expected)
 
     def test_original_request_suffix_is_verbatim_in_all_eight_cells(self):

@@ -26,6 +26,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 import yaml
@@ -49,6 +50,15 @@ _PROCESS_KILL_GUIDANCE = (
     "such as pkill -f, killall, or pgrep -f ... | xargs kill; these can match this Agent or the framework. "
     "Stop only a process you started and whose PID you recorded, or its process group. For a background "
     "service, write its PID to a file and stop it later using that PID.\n"
+)
+_PROCESS_POOL_GUIDANCE = (
+    "\nMemory and parallel test runners: this sandbox has a hard memory limit, but it reports every CPU of "
+    "the host, so runners that size their pool from the CPU count can start dozens of workers and get "
+    "this role killed. Bound the pool explicitly whenever you run tests or builds, using the size in "
+    "$JIUWENSWARM_LH_WORKER_PARALLELISM (default 2): for example `npx jest --maxWorkers=2`, "
+    "`npx vitest run --maxWorkers=2` (or `--pool=forks --poolOptions.forks.maxForks=2` on older Vitest), "
+    "`pytest -n 2`, `make -j2`. Prefer running only the test files you changed or added before a full "
+    "suite, and run a full suite at most once per turn.\n"
 )
 _PUBLIC_REGRESSION_CHECK_GUIDANCE = (
     "When adding a regression check, put it in a new checks/ directory in the owning package "
@@ -2410,6 +2420,60 @@ def _redact_native_state(state: Path, redactor: _Redactor) -> int:
 
 # Marks processes started by a writing Worker turn with the worktree it owns.
 WORKER_WORKSPACE_ENV = "JIUWENSWARM_LH_WORKER_WORKSPACE"
+# A container limited by CPU quota still reports every host CPU, so test
+# runners that size their worker pool from the CPU count (Jest, Vitest, pytest
+# -n auto, cargo, go, make -j) fork dozens of memory-heavy workers and can
+# exhaust the container's memory limit. Tools the Worker starts get a small
+# default pool; a value the task environment already sets is kept.
+WORKER_PARALLELISM_ENV_VAR = "JIUWENSWARM_LH_WORKER_PARALLELISM"
+_DEFAULT_WORKER_PARALLELISM = 2
+
+
+def _worker_parallelism(environment: Mapping[str, str]) -> int:
+    """Return the tool pool size: an explicit override, else the CPU quota, else 2."""
+    raw = environment.get(WORKER_PARALLELISM_ENV_VAR, "")
+    if raw.strip().isdigit() and int(raw) >= 1:
+        return int(raw)
+    quota = _cgroup_cpu_quota()
+    if quota is not None:
+        return max(1, min(_DEFAULT_WORKER_PARALLELISM * 2, quota))
+    return _DEFAULT_WORKER_PARALLELISM
+
+
+def _cgroup_cpu_quota() -> int | None:
+    """Whole CPUs granted by the cgroup v2 CPU quota, or ``None`` when unlimited/unknown."""
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text(encoding="ascii").split()[:2]
+    except (OSError, ValueError):
+        return None
+    if quota == "max":
+        return None
+    try:
+        value = int(quota) // max(1, int(period))
+    except ValueError:
+        return None
+    return max(1, value)
+
+
+def _bounded_parallelism_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """Add tool pool limits the task environment does not already set.
+
+    Only variables the tools themselves read are set. Jest and Vitest size
+    their pools from the CPU count and have no such variable; the author is
+    told to bound them on the command line instead (_PROCESS_POOL_GUIDANCE).
+    """
+    workers = str(_worker_parallelism(environment))
+    defaults = {
+        WORKER_PARALLELISM_ENV_VAR: workers,
+        "PYTEST_XDIST_AUTO_NUM_WORKERS": workers,
+        "CARGO_BUILD_JOBS": workers,
+        "GOMAXPROCS": workers,
+        "MAKEFLAGS": f"-j{workers}",
+    }
+    merged = dict(environment)
+    for key, value in defaults.items():
+        merged.setdefault(key, value)
+    return merged
 
 
 async def _terminate_group(process: asyncio.subprocess.Process, *, grace: float = 1.0) -> None:
@@ -2899,6 +2963,8 @@ class JiuwenWorker:
                 "edit source files and report your changes without managing Git metadata.\n"
             )
         instruction += _PROCESS_KILL_GUIDANCE
+        if not read_only:
+            instruction += _PROCESS_POOL_GUIDANCE
         if read_only:
             instruction += (
                 f"The authoritative frozen source view is the absolute path {workspace}. "
@@ -4297,6 +4363,7 @@ class JiuwenWorker:
                 # Inherited by every tool the Worker starts, so the controller
                 # can later find exactly this turn's leftovers in its worktree.
                 environment = {**environment, WORKER_WORKSPACE_ENV: str(workspace)}
+                environment = _bounded_parallelism_environment(environment)
             spawning = asyncio.create_task(asyncio.create_subprocess_exec(
                 *command, cwd=state, env=environment,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
