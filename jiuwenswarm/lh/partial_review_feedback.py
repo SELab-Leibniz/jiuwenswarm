@@ -127,6 +127,13 @@ SELF_CHECK = "self_check"
 SELF_CHECK_MIN_PASSED_SHARE = 0.75
 SELF_CHECK_MAX_UNVERIFIED = 4
 SELF_CHECK_CLASSES = ("environment", "unknown")
+# Closed reasons a self-check that was asked for, or refused admission, records.
+SELF_CHECK_REASONS = (
+    "resolved", "not_resolved", "regressed", "not_comparable", "observation_incomplete", "unchanged_draft",
+    "round_not_started", "insufficient_time", "invocation_stopped", "window_budget_exhausted", "cutoff_reached",
+    "turn_window_spent", "trial_budget_exhausted", "role_budget_exhausted", "candidate_reserved",
+    "review_reserved",
+)
 STOPS = frozenset(
     {
         "all_reviewed_checks_passed",
@@ -907,27 +914,61 @@ def decide_self_check(before: dict[str, Any], after: dict[str, Any]) -> dict[str
     return {"selected": True, "reason": "resolved", "fixed": fixed, "lost": lost}
 
 
-def self_check_eligible(marker: dict[str, Any], observation: dict[str, Any], names: list[str]) -> bool:
-    """Whether a draft blocked only by a few unverified checks earns its one self-check turn."""
+# Why a draft blocked by unverified checks got no self-check turn: closed labels
+# a terminal block may carry.
+SELF_CHECK_STATUSES = ("selected", "kept", "not_attempted", "ineligible")
+SELF_CHECK_INELIGIBLE = (
+    "already_used", "observation_unavailable", "repeated_failure", "other_unverified", "over_limit",
+    "below_share", "environment_only", "routed_failure",
+)
+
+
+def unattributed_failure(row: object) -> bool:
+    """A check whose own runs failed and that no reading could place.
+
+    Its runs executed and failed, but the reading asked where the failure
+    belongs returned no route, so the stage left it ``unknown``. A failure a
+    reading did place keeps that answer and is not one of these.
+    """
+    if not isinstance(row, dict) or row.get("class") != "unknown":
+        return False
+    failed = row.get("observed_class") in REPEATED_FAILURES or any(
+        isinstance(run, dict) and run.get("observed_result") == "failed" for run in row.get("runs", ())
+    )
+    routing = row.get("routing")
+    return failed and isinstance(routing, dict) and routing.get("route") is None
+
+
+def self_check_refusal(marker: dict[str, Any], observation: dict[str, Any], names: list[str]) -> str | None:
+    """Why a draft blocked only by a few unverified checks does not earn its one self-check turn, or None."""
     if any(isinstance(row, dict) and row.get("kind") == SELF_CHECK for row in marker.get("rounds", ())):
-        return False
+        return "already_used"
     if observation.get("unavailable") or not names:
-        return False
+        return "observation_unavailable"
     tally = counts(observation)
+    if any(tally[label] for label in REPEATED_FAILURES):
+        return "repeated_failure"
+    if any(tally[label] for label in UNVERIFIED_CLASSES if label not in SELF_CHECK_CLASSES):
+        return "other_unverified"
     unverified = sum(tally[label] for label in SELF_CHECK_CLASSES)
-    # A command whose tool this environment lacks says nothing a draft can change.
+    if not 0 < unverified <= SELF_CHECK_MAX_UNVERIFIED:
+        return "over_limit"
+    if tally["passed"] < SELF_CHECK_MIN_PASSED_SHARE * len(names):
+        return "below_share"
     rows = [row for row in observation.get("checks", {}).values() if isinstance(row, dict)]
     if any(
         row.get("class") in SELF_CHECK_CLASSES
+        and not unattributed_failure(row)
         and (
             row.get("observed_class") in REPEATED_FAILURES
             or any(isinstance(run, dict) and run.get("observed_result") == "failed" for run in row.get("runs", ()))
         )
         for row in rows
     ):
-        # A check whose own runs failed is an unattributed failure, not a
-        # missing verification: a self-check turn is not the way to hand it on.
-        return False
+        # A failure a reading placed keeps that answer; a self-check turn is
+        # not a second way to hand it on.
+        return "routed_failure"
+    # A command whose tool this environment lacks says nothing a draft can change.
     actionable = [
         row for row in rows
         if row.get("class") in SELF_CHECK_CLASSES
@@ -937,14 +978,14 @@ def self_check_eligible(marker: dict[str, Any], observation: dict[str, Any], nam
             for run in row.get("runs", ())
         )
     ]
-    others = sum(tally[label] for label in UNVERIFIED_CLASSES if label not in SELF_CHECK_CLASSES)
-    return (
-        not any(tally[label] for label in REPEATED_FAILURES)
-        and others == 0
-        and 0 < unverified <= SELF_CHECK_MAX_UNVERIFIED
-        and bool(actionable)
-        and tally["passed"] >= SELF_CHECK_MIN_PASSED_SHARE * len(names)
-    )
+    if not actionable:
+        return "environment_only"
+    return None
+
+
+def self_check_eligible(marker: dict[str, Any], observation: dict[str, Any], names: list[str]) -> bool:
+    """Whether a draft blocked only by a few unverified checks earns its one self-check turn."""
+    return self_check_refusal(marker, observation, names) is None
 
 
 def self_check_prompt(state: Any, marker: dict[str, Any], observation: dict[str, Any]) -> str:
@@ -958,14 +999,15 @@ def self_check_prompt(state: Any, marker: dict[str, Any], observation: dict[str,
         return diagnosis.redact(command) if isinstance(command, str) else command
 
     passed = sorted(name for name, row in checks.items() if row.get("class") == "passed")
-    unverified = []
+    unverified, unattributed = [], []
     for name, row in sorted(checks.items()):
         if row.get("class") not in SELF_CHECK_CLASSES:
             continue
+        target = unattributed if unattributed_failure(row) else unverified
         runs = row.get("runs", [])
         last = next((run for run in reversed(runs) if "stdout_tail" in run or "stderr_tail" in run), None)
         evidence = next((run.get("evidence") for run in runs if isinstance(run.get("evidence"), dict)), {})
-        unverified.append(
+        target.append(
             {
                 "name": name,
                 "command": command_of(name),
@@ -989,6 +1031,10 @@ def self_check_prompt(state: Any, marker: dict[str, Any], observation: dict[str,
         "provide, a runner that does not find the tests, a module that fails to load, or a missing tool), and "
         "complete or repair what your implementation is responsible for. Re-read the original requirement and "
         "complete any part of it your draft does not yet implement.",
+        "A check listed as an unattributed failure executed its assertion and failed on every run, but it was not "
+        "established whether the original requirement promises what it asserts. Change the implementation for it "
+        "only when the original requirement really requires that behavior. If you judge that the check asserts "
+        "more than the requirement states, say so and why in your final message, and do not change behavior for it.",
         "Keep every check that passes passing: a draft that breaks one of them is not delivered. Do not edit or "
         "remove a registered check, do not weaken the task, and do not change working behavior on account of a "
         "missing tool alone. No interactive user is available. Keep all changes in this checkout.",
@@ -997,6 +1043,7 @@ def self_check_prompt(state: Any, marker: dict[str, Any], observation: dict[str,
         f"Explicit constraints:\n{json.dumps(list(state.constraints), ensure_ascii=False)}",
         f"Registered checks that passed in every run:\n{json.dumps(passed, ensure_ascii=False)}",
         f"Unverified checks:\n{json.dumps(unverified, ensure_ascii=False, indent=2)}",
+        f"Unattributed failures:\n{json.dumps(unattributed, ensure_ascii=False, indent=2)}",
         "",
         build_runtime_handoff_instructions(),
     ]
@@ -2593,12 +2640,15 @@ class _Stage:
                     state, retested = self._environment_retest(state, marker, observation)
                     if retested:
                         continue
-                    if self_check_eligible(marker, observation, self.names):
+                    refusal = self_check_refusal(marker, observation, self.names)
+                    if refusal is None:
                         state, ran, chosen = self._self_check(state, marker, observation)
                         if ran:
                             turns += 1
                         if chosen:
                             continue
+                    elif not isinstance(marker.get("self_check"), dict):
+                        marker["self_check"] = {"status": "ineligible", "reason": refusal}
                 return self._finish(state, marker, stop), turns
             failures = sorted(
                 # A failure that repeats itself is identified by what it
@@ -2837,7 +2887,17 @@ def projection(marker: dict[str, Any] | None) -> dict[str, Any] | None:
         # How many failures a reading was asked about and where they went; the
         # quotes, commands and output of that reading stay in the private record.
         **({"failure_routing": routed} if routed is not None else {}),
+        **({"self_check": _self_check_label(marker.get("self_check"))} if marker.get("self_check") else {}),
     }
+
+
+def _self_check_label(value: Any) -> dict[str, str] | None:
+    """The self-check outcome as a status and one closed reason label."""
+    if type(value) is not dict or value.get("status") not in SELF_CHECK_STATUSES:
+        return None
+    reason = value.get("reason")
+    allowed = SELF_CHECK_INELIGIBLE if value["status"] == "ineligible" else SELF_CHECK_REASONS
+    return {"status": value["status"], "reason": reason if reason in allowed else "other"}
 
 
 def sanitize_projection(value: Any) -> dict[str, Any] | None:
@@ -2892,6 +2952,9 @@ def sanitize_projection(value: Any) -> dict[str, Any] | None:
     routed = _sanitized_routing(value.get("failure_routing"), count)
     if routed is not None:
         result["failure_routing"] = routed
+    checked = _self_check_label(value.get("self_check"))
+    if checked is not None:
+        result["self_check"] = checked
     return result
 
 
