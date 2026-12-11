@@ -1686,6 +1686,73 @@ def terminate_reviewer_processes(
     return remaining
 
 
+def _worker_workspace_marker(pid: int) -> bytes | None:
+    """The worktree a writing Worker turn stamped on *pid*'s environment, if any."""
+    from jiuwenswarm.long_horizon.worker import WORKER_WORKSPACE_ENV
+
+    try:
+        rows = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    key = os.fsencode(WORKER_WORKSPACE_ENV) + b"="
+    for row in rows:
+        if row.startswith(key):
+            return row[len(key):]
+    return None
+
+
+def terminate_workdir_leftovers(workdir: Path, *, allowed: Callable[[], bool] = lambda: True) -> set[int]:
+    """Stop processes the finished Worker turn for *workdir* left running.
+
+    Only processes that inherited the Worker's own workspace marker for
+    exactly this worktree are candidates, so a verifier, archiver or another
+    trial that merely reads the directory is never selected. Each PID is
+    signalled on its own (never its process group) and only while its start
+    time is unchanged and ``allowed()`` still holds. Returns stopped PIDs.
+    """
+    if sys.platform != "linux":
+        return set()
+    needle = os.fsencode(str(Path(workdir).expanduser().absolute()))
+    me = os.getpid()
+    targets: dict[int, int] = {}
+    for pid in _process_rows():
+        if pid == me or _worker_workspace_marker(pid) != needle:
+            continue
+        started = _process_start_time(pid)
+        if started is not None:
+            targets[pid] = started
+    stopped: set[int] = set()
+    for number in (signal.SIGTERM, signal.SIGKILL):
+        live = [pid for pid, started in targets.items()
+                if pid not in stopped and _process_start_time(pid) == started]
+        if not live:
+            break
+        if not allowed():
+            return stopped
+        for pid in live:
+            try:
+                os.kill(pid, number)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.monotonic() + (_TERM_GRACE_SECONDS if number == signal.SIGTERM else _KILL_WAIT_SECONDS)
+        while time.monotonic() < deadline:
+            for pid in live:
+                if _process_start_time(pid) != targets[pid] or _is_zombie(pid):
+                    stopped.add(pid)
+            if all(pid in stopped for pid in live):
+                break
+            time.sleep(0.02)
+    return stopped
+
+
+def _is_zombie(pid: int) -> bool:
+    try:
+        text = (Path("/proc") / str(pid) / "stat").read_text()
+        return text[text.rindex(")") + 2 :].split()[0] == "Z"
+    except (OSError, ValueError, IndexError):
+        return True
+
+
 def terminate_reviewer_descendants(root_pid: int) -> set[int]:
     """Clean every descendant of a shared Reviewer process before it closes."""
     after = _process_rows()
@@ -1739,15 +1806,62 @@ def _roots_overlap(left: Iterable[Path], right: Iterable[Path]) -> bool:
 
 
 def _root_fingerprint(root: Path) -> str:
-    # Imported lazily: side_calls imports this module for its wrapper types.
+    # side_calls is imported lazily inside: it imports this module.
+    return _fingerprint_for_version(root, _FINGERPRINT_VERSION)
+
+
+# Fingerprint versions. Unprefixed digests (v1) hash raw .git/index bytes,
+# which include Git's stat cache: any read-only `git status` may rewrite it.
+# v2 hashes every other byte of the view plus the logical index entries
+# (mode, blob, stage, path, skip-worktree/assume-unchanged flag) and ignores
+# only the stat cache. Guards persisted as v1 are verified with v1.
+_FINGERPRINT_VERSION = "v2"
+_FINGERPRINT_PREFIX = _FINGERPRINT_VERSION + ":"
+
+
+def _digest_version(digest: str) -> str:
+    return _FINGERPRINT_VERSION if digest.startswith(_FINGERPRINT_PREFIX) else "v1"
+
+
+def _logical_git_index(root: Path) -> bytes:
+    """Canonical staged entries of *root*'s repository, without the stat cache."""
+    if not (root / ".git").exists():
+        return b"no-git"
+    environment = {
+        **current_environment(),
+        "GIT_OPTIONAL_LOCKS": "0",
+        "LC_ALL": "C",
+    }
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--stage", "-v", "-z"],
+            capture_output=True, check=False, timeout=60, stdin=subprocess.DEVNULL, env=environment,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        result = None
+    if result is not None and result.returncode == 0:
+        return b"entries\x00" + result.stdout
+    # An unreadable index cannot be summarised; fall back to its raw bytes so
+    # the guard stays conservative rather than blind.
+    try:
+        return b"raw\x00" + (root / ".git" / "index").read_bytes()
+    except OSError:
+        return b"missing"
+
+
+def _fingerprint_for_version(root: Path, version: str) -> str:
     from types import SimpleNamespace
 
     from .side_calls import view_identity
 
-    snapshot = SimpleNamespace(
-        roots=(SimpleNamespace(view_root=str(Path(root).expanduser().absolute())),)
-    )
-    return view_identity(snapshot, ignore_git_index=False)
+    root = Path(root).expanduser().absolute()
+    snapshot = SimpleNamespace(roots=(SimpleNamespace(view_root=str(root)),))
+    if version == "v1":
+        return view_identity(snapshot, ignore_git_index=False)
+    digest = hashlib.sha256()
+    digest.update(view_identity(snapshot, ignore_git_index=True).encode() + b"\x00")
+    digest.update(_logical_git_index(root))
+    return _FINGERPRINT_PREFIX + digest.hexdigest()
 
 
 def _fingerprints_for_roots(roots: Iterable[Path]) -> tuple[tuple[str, str], ...]:
@@ -1822,9 +1936,29 @@ def _guard_changed(guard: _RecoveredViewGuard) -> bool:
     present = _present_guard_fingerprints(guard)
     if not present:
         return False
-    expected = _identity_from_fingerprints(present)
-    current = recovered_view_identity(Path(root) for root, _digest in present)
-    return current != expected
+    for root, digest in present:
+        if _fingerprint_for_version(Path(root), _digest_version(digest)) != digest:
+            return True
+    if any(_digest_version(digest) != _FINGERPRINT_VERSION for _root, digest in present):
+        _migrate_guard(guard)
+    return False
+
+
+def _migrate_guard(guard: _RecoveredViewGuard) -> None:
+    """Re-record a guard verified under an old fingerprint with the current version."""
+    key = tuple(str(root) for root in guard.roots)
+    with _RECOVERED_VIEWS_LOCK:
+        if _RECOVERED_VIEWS.get(key) is not guard:
+            return
+        fingerprints = tuple(
+            (root, digest if _digest_version(digest) == _FINGERPRINT_VERSION
+             else _fingerprint_for_version(Path(root), _FINGERPRINT_VERSION))
+            for root, digest in _guard_fingerprints(guard)
+        )
+        _RECOVERED_VIEWS[key] = _RecoveredViewGuard(
+            guard.roots, _identity_from_fingerprints(fingerprints), fingerprints
+        )
+        _persist_recovery_state_locked()
 
 
 def _release_guard(guard: _RecoveredViewGuard, *, event: str | None = None) -> bool:

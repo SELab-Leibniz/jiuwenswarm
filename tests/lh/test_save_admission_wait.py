@@ -1206,3 +1206,163 @@ async def test_a_closed_model_window_leaves_no_time_to_wait(
     [wait] = run.waits
     assert (wait["wait"]["status"], wait["wait"]["reason"]) == ("not_waited", "no_allowance")
     assert wait["wait"]["samples"] == 0
+
+
+# -- leftovers of the finished Worker turn inside its worktree --------------
+
+
+def _sleeper(cwd: Path, *, marker: Path | None = None) -> subprocess.Popen:
+    from jiuwenswarm.long_horizon.worker import WORKER_WORKSPACE_ENV
+
+    environment = {key: value for key, value in os.environ.items() if key != WORKER_WORKSPACE_ENV}
+    if marker is not None:
+        environment[WORKER_WORKSPACE_ENV] = str(marker)
+    return subprocess.Popen(
+        ["sleep", "60"], cwd=cwd, env=environment, start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def _reap(*processes: subprocess.Popen) -> None:
+    for process in processes:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="reads /proc environ")
+
+
+@linux_only
+def test_workdir_leftovers_stops_only_the_workers_own_marked_processes(tmp_path):
+    from jiuwenswarm.lh.reviewer_execution import terminate_workdir_leftovers
+
+    worktree = tmp_path / "worktree"
+    other = tmp_path / "other-trial"
+    worktree.mkdir()
+    other.mkdir()
+    # A verifier reading the worktree: same cwd, no Worker marker.
+    reader = _sleeper(worktree)
+    # Another trial's Worker tool: marker for a different worktree.
+    foreign = _sleeper(other, marker=other)
+    # One process group holding a marked leftover and an unmarked sibling.
+    from jiuwenswarm.long_horizon.worker import WORKER_WORKSPACE_ENV
+
+    group = subprocess.Popen(
+        ["sh", "-c", f'{WORKER_WORKSPACE_ENV}="$1" sleep 60 & echo $!; exec sleep 60', "sh", str(worktree)],
+        cwd=worktree, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True,
+        env={k: v for k, v in os.environ.items() if k != WORKER_WORKSPACE_ENV},
+    )
+    leftover_pid = int(group.stdout.readline())
+    sibling = group
+    try:
+        stopped = terminate_workdir_leftovers(worktree)
+        assert stopped == {leftover_pid}
+        assert reader.poll() is None and foreign.poll() is None and sibling.poll() is None
+    finally:
+        try:
+            os.kill(leftover_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        _reap(reader, foreign, sibling)
+
+
+@linux_only
+def test_workdir_leftovers_signal_nothing_once_permission_is_gone(tmp_path):
+    from jiuwenswarm.lh.reviewer_execution import terminate_workdir_leftovers
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    leftover = _sleeper(worktree, marker=worktree)
+    try:
+        assert terminate_workdir_leftovers(worktree, allowed=lambda: False) == set()
+        assert leftover.poll() is None
+    finally:
+        _reap(leftover)
+
+
+@linux_only
+def test_orphaned_test_runner_in_the_worktree_no_longer_drops_the_draft(entry, fast_wait, monkeypatch):
+    from jiuwenswarm.lh import reviewer_execution
+
+    fast_wait(limit=0.2)
+    entry.runtime.save_admission_allowance = lambda: 30.0
+    handle = entry.draft()
+    # A killed Worker left a test runner in its worktree; that runner holds the pressure.
+    runner = _sleeper(handle.workdir, marker=Path(handle.workdir).absolute())
+    entry.cgroup.pressure()
+    real = reviewer_execution.terminate_workdir_leftovers
+
+    def stop_and_release(workdir, **named):
+        stopped = real(workdir, **named)
+        if runner.pid in stopped:
+            entry.cgroup.calm()
+        return stopped
+
+    monkeypatch.setattr(reviewer_execution, "terminate_workdir_leftovers", stop_and_release)
+    try:
+        state = entry.save(handle)
+    finally:
+        _reap(runner)
+
+    assert entry.sealed_source(state) == RETRY_SOURCE
+    assert entry.core_saves == [handle.operation_id]
+    [stopped] = _archive_events(entry.archive, "save_admission_leftovers_stopped")
+    assert runner.pid in stopped["pids"]
+    assert _archive_events(entry.archive, "memory_pressure") == []
+
+
+@linux_only
+def test_pressure_not_held_by_worktree_leftovers_still_refuses(entry, fast_wait):
+    fast_wait(limit=0.2)
+    entry.runtime.save_admission_allowance = lambda: 30.0
+    handle = entry.draft()
+    entry.cgroup.pressure()
+
+    with pytest.raises(ControllerMemoryPressure):
+        entry.save(handle)
+
+    assert entry.core_saves == []
+    [stopped] = _archive_events(entry.archive, "save_admission_leftovers_stopped")
+    assert stopped["pids"] == []
+    assert len(entry.waits()) == 1
+
+
+@linux_only
+def test_a_withdrawn_wait_never_stops_worktree_processes(entry, fast_wait):
+    fast_wait(limit=0.2)
+    entry.runtime.save_admission_allowance = lambda: 0.0
+    handle = entry.draft()
+    runner = _sleeper(handle.workdir, marker=Path(handle.workdir).absolute())
+    entry.cgroup.pressure()
+    try:
+        with pytest.raises(ControllerMemoryPressure):
+            entry.save(handle)
+        assert runner.poll() is None
+    finally:
+        _reap(runner)
+    assert _archive_events(entry.archive, "save_admission_leftovers_stopped") == []
+
+
+@linux_only
+def test_a_wait_that_ended_without_running_out_of_time_never_stops_worktree_processes(
+    entry, fast_wait, monkeypatch
+):
+    fast_wait(limit=0.2)
+    entry.runtime.save_admission_allowance = lambda: 30.0
+    handle = entry.draft()
+    runner = _sleeper(handle.workdir, marker=Path(handle.workdir).absolute())
+    entry.cgroup.pressure()
+
+    def unassessable(refusal, **named):
+        return {"schema": checkpoint_guard.SAVE_ADMISSION_SCHEMA, "status": "refused", "reason": "unassessable"}
+
+    monkeypatch.setattr(candidate_artifacts, "wait_for_save_admission", unassessable)
+    try:
+        with pytest.raises(ControllerMemoryPressure):
+            entry.save(handle)
+        assert runner.poll() is None
+    finally:
+        _reap(runner)
+    assert _archive_events(entry.archive, "save_admission_leftovers_stopped") == []

@@ -271,6 +271,7 @@ class EvidenceWorkRuntime(WorkRuntime):
         # The operation whose save a wait last held open. Only its refusal
         # has to ask whose marker it is about to reset.
         self._waited_save: str | None = None
+        self._last_wait_reason: tuple[object, object] | None = None
         # The controller-private dependency input captured for this Work. Every
         # verification checkout of a candidate that still has the captured
         # manifests and lock files receives its own copy before its checks run.
@@ -458,6 +459,7 @@ class EvidenceWorkRuntime(WorkRuntime):
                 "reason": "wait_failed",
                 "error": type(error).__name__,
             }
+        self._last_wait_reason = (wait.get("status"), wait.get("reason"))
         if wait["status"] != "not_waited":
             self._waited_save = handle.operation_id
         # A stop request can land inside the sample that ends the wait, so
@@ -481,6 +483,33 @@ class EvidenceWorkRuntime(WorkRuntime):
             withheld=withheld,
         )
         return owned
+
+    def _stop_workdir_leftovers(self, handle) -> bool:
+        """Stop leftovers of the finished turn in *handle*'s worktree; True if any stopped."""
+        from ..reviewer_execution import terminate_workdir_leftovers
+
+        if self._save_withheld(handle) is not None:
+            return False
+        try:
+            stopped = terminate_workdir_leftovers(
+                Path(handle.workdir), allowed=lambda: self._save_withheld(handle) is None
+            )
+        except Exception as error:
+            stopped = set()
+            self.candidate_archive.record(
+                "save_admission_leftovers_failed",
+                work_id=handle.work_id,
+                operation_id=handle.operation_id,
+                error=type(error).__name__,
+            )
+            return False
+        self.candidate_archive.record(
+            "save_admission_leftovers_stopped",
+            work_id=handle.work_id,
+            operation_id=handle.operation_id,
+            pids=sorted(stopped),
+        )
+        return bool(stopped)
 
     def _admit_candidate(self, handle, evidence_root: Path) -> None:
         """Run the pre-save admission; a pressure refusal gets one bounded second try.
@@ -509,7 +538,18 @@ class EvidenceWorkRuntime(WorkRuntime):
         except ControllerMemoryPressure as error:
             refusal = error
         if not self._headroom_returned(handle, refusal):
-            raise refusal
+            # The Worker turn has ended, so processes still running inside its
+            # worktree (orphaned test runners after a killed Worker) are not
+            # controller memory. Stop them and give the save one more bounded
+            # wait; the pressure threshold itself is unchanged.
+            # Only when the wait simply ran out of time: a cancelled,
+            # withdrawn or re-owned save stops nothing.
+            if (
+                self._last_wait_reason != ("refused", "time_limit")
+                or not self._stop_workdir_leftovers(handle)
+                or not self._headroom_returned(handle, refusal)
+            ):
+                raise refusal
         prepare_checkpoint(
             handle.workdir,
             evidence_root,

@@ -2408,6 +2408,10 @@ def _redact_native_state(state: Path, redactor: _Redactor) -> int:
     return count
 
 
+# Marks processes started by a writing Worker turn with the worktree it owns.
+WORKER_WORKSPACE_ENV = "JIUWENSWARM_LH_WORKER_WORKSPACE"
+
+
 async def _terminate_group(process: asyncio.subprocess.Process, *, grace: float = 1.0) -> None:
     """Terminate our own group, including children retaining stdout pipes."""
     try:
@@ -4289,6 +4293,10 @@ class JiuwenWorker:
                                     config_path.read_text(encoding="utf-8"), environment))
                 _json_write(output_dir / "native-write-guard.json", write_guard.receipt, redactor)
                 _json_write(output_dir / "metadata.json", metadata, redactor)
+            if not read_only:
+                # Inherited by every tool the Worker starts, so the controller
+                # can later find exactly this turn's leftovers in its worktree.
+                environment = {**environment, WORKER_WORKSPACE_ENV: str(workspace)}
             spawning = asyncio.create_task(asyncio.create_subprocess_exec(
                 *command, cwd=state, env=environment,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
