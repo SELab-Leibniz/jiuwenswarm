@@ -121,3 +121,27 @@ def test_old_fingerprint_guard_still_detects_a_real_change(git_repo_factory, tmp
     (repo / "src/README.md").write_text("tampered\n")
     with pytest.raises(RecoveredViewIntegrityError):
         verify_recovered_views()
+
+
+def test_old_fingerprint_guard_released_at_handback_is_unregistered(git_repo_factory, tmp_path: Path) -> None:
+    import json
+
+    from jiuwenswarm.lh import reviewer_execution as module
+
+    repo = git_repo_factory(tmp_path / "repo").absolute()
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({
+        "schema": module.SIDE_CALL_INTEGRITY_STATE_SCHEMA,
+        "work_id": "w",
+        "recoveries": 1,
+        "guards": [{"roots": [str(repo)], "fingerprints": [
+            {"root": str(repo), "digest": module._fingerprint_for_version(repo, "v1")}]}],
+        "events": [],
+    }))
+    module.configure_side_call_integrity_state(state, work_id="w")
+    # First use of the old guard is the handback itself.
+    module.release_recovered_views((repo,))
+    assert json.loads(state.read_text())["guards"] == []
+    # The legitimate writer that follows is unconstrained.
+    (repo / "src/README.md").write_text("worker edit\n")
+    verify_recovered_views()
