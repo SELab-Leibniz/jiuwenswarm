@@ -342,7 +342,8 @@ class Script:
     # Criteria whose reviewed check is never readable, so their own repair turns run out.
     unrepairable: tuple[str, ...] = ()
     # The first author process is killed after it wrote its draft, before its own result.
-    first_turn_killed: bool = False
+    # A native failure code instead of True raises that code as an execution failure.
+    first_turn_killed: bool | str = False
     # Criteria whose check generation starts only after those repair turns are all spent.
     after_repairs_spent: tuple[str, ...] = ()
     # What a criterion's verification returns once a repair turn asked to repair its rejected reply.
@@ -518,6 +519,12 @@ class ScriptedNative:
             (workspace / name).write_text(text)
         if turn > 1 and self.script.on_later_turn is not None:
             self.script.on_later_turn(turn)
+        if turn == 1 and isinstance(self.script.first_turn_killed, str):
+            from jiuwenswarm.long_horizon.worker import WorkerExecutionError
+
+            raise WorkerExecutionError(
+                "native turn failed", code=self.script.first_turn_killed, output_dir=Path(kwargs["output_dir"]),
+            )
         if turn == 1 and self.script.first_turn_killed:
             from jiuwenswarm.long_horizon.worker import WorkerProtocolError
 

@@ -801,23 +801,30 @@ def test_receipt_carries_only_a_typed_timer_owner() -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "tree", "extended"),
+    ("status", "tree", "code", "extended"),
     [
         # The P0 author was killed mid-turn after it changed the draft.
-        ("spawn_failed", "candidate", True),
-        ("output_missing", "candidate", True),
-        ("timeout", "candidate", True),
+        ("spawn_failed", "candidate", "MISSING_OR_INCONSISTENT_RESULT", True),
+        ("spawn_failed", "candidate", "MEMORY_PRESSURE", True),
+        ("output_missing", "candidate", "MISSING_OR_INCONSISTENT_RESULT", True),
+        ("timeout", "candidate", "MISSING_OR_INCONSISTENT_RESULT", True),
         # Nothing changed since S0, or the turn ended for an unknown reason.
-        ("spawn_failed", "s0-tree", False),
-        ("cancelled", "candidate", False),
-        ("error", "candidate", False),
+        ("spawn_failed", "s0-tree", "MISSING_OR_INCONSISTENT_RESULT", False),
+        ("cancelled", "candidate", "MISSING_OR_INCONSISTENT_RESULT", False),
+        ("error", "candidate", "MISSING_OR_INCONSISTENT_RESULT", False),
+        # An integrity failure or an interruption keeps its own outcome.
+        ("spawn_failed", "candidate", "NATIVE_WRITE_GUARD_INTEGRITY_FAILED", False),
+        ("spawn_failed", "candidate", "INTERRUPTED", False),
+        ("spawn_failed", "candidate", None, False),
     ],
 )
 def test_window_extends_for_a_changed_draft_whose_author_ended_without_a_result(
-    tmp_path: Path, status: str, tree: str, extended: bool
+    tmp_path: Path, status: str, tree: str, code: str | None, extended: bool
 ) -> None:
     controller = _controller(tmp_path, tree=tree)
-    controller._progress = lambda state: {"p0": {"status": status, "executed": True, "stopped": None}}
+    controller._progress = lambda state: {
+        "p0": {"status": status, "executed": True, "stopped": None, "native_failure_code": code}
+    }
     planning = controller._public_review_window(
         _state(tree), _budget(now=1100.0), _window(deadline=2000.0), soft_deadline=1300.0, owner=OWNER
     )

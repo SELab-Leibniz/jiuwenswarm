@@ -167,6 +167,10 @@ class RoleBoundary:
     def last_native_status(self) -> str | None:
         return getattr(self.native, "last_native_status", None)
 
+    @property
+    def last_failure_code(self) -> str | None:
+        return getattr(self.native, "last_failure_code", None)
+
     def probe(self) -> Any:
         return self.native.probe()
 

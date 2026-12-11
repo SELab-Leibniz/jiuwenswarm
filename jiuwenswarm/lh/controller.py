@@ -3573,6 +3573,11 @@ class LongHorizonBenchmark:
                     last_worker_status=result.status,
                 )
             p0 = {"status": result.status, "executed": executed, "stopped": wrapped.stopped}
+            if executed and result.status != "completed":
+                # The typed native code tells a killed author from an integrity
+                # failure or an interruption that the same status hides.
+                code = getattr(self._adapters[0], "last_failure_code", None)
+                p0["native_failure_code"] = code if isinstance(code, str) else None
             if dependency_report is not None:
                 p0["dependency_environment"] = dependency_report
             if self._args.retry_unchanged_draft and not unchanged_draft_retry:
@@ -4056,11 +4061,11 @@ class LongHorizonBenchmark:
         p0 = progress.get("p0")
         if not isinstance(p0, dict) or p0.get("executed") is not True:
             return None
-        # A P0 author whose process ended without its own result still counts
-        # when its sealed draft changed; the S0 comparison below requires that.
-        if p0.get("status") not in ("completed", "spawn_failed", "output_missing", "timeout"):
-            return None
-        if p0.get("stopped") is not None:
+        from .partial_review_feedback import p0_draft_judgeable
+
+        # A P0 author killed before its own result still counts when its sealed
+        # draft changed; the S0 comparison below requires that.
+        if not p0_draft_judgeable(p0):
             return None
         stages = self._stages(state)
         s0_record, p0_record = stages.get("s0"), stages.get("p0")
