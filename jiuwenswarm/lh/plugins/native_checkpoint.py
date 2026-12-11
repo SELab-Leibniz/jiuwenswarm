@@ -309,6 +309,13 @@ def _delivered_lane_records(root: Path, receipt: dict, stage: str) -> list[tuple
     return out
 
 
+def proof_matches(current: dict, proof: Any) -> bool:
+    """Exact match, or a pre-lane-pinning proof of the same re-verified origin."""
+    if current == proof:
+        return True
+    return isinstance(proof, dict) and "lane_references" not in proof and legacy_lane_proof(current) == proof
+
+
 def legacy_lane_proof(current: dict) -> dict:
     """Project a version 2 proof onto the shape written before lane pinning."""
     if "lane_references" not in current:
@@ -793,9 +800,7 @@ class NativeStageRunner:
                     current = origin(value, Path(proof["native_root"]))
                     # A checkpoint saved before fan-out lanes were pinned has
                     # no lane keys; the lanes were just re-verified above.
-                    if current != proof and (
-                        "lane_references" in proof or legacy_lane_proof(current) != proof
-                    ):
+                    if not proof_matches(current, proof):
                         raise PlanningCheckpointError("reviewed native origin no longer matches")
                 self.guard()
                 return value, {}
@@ -1105,7 +1110,14 @@ class NativeStageRunner:
             if stop is None:
                 return True
             if stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
-                return False
+                # An authoritative deadline found by the projection propagates
+                # like one raised by the original stop check above.
+                from jiuwenswarm.long_horizon.clarification.budget import SideCallBudgetExhausted
+
+                hard = SideCallBudgetExhausted(f"public supplement replay projection: {stop}")
+                hard.hard_deadline = True
+                hard.stop_reason = stop
+                raise hard
         return False
 
     @classmethod
@@ -1499,8 +1511,16 @@ class NativeStageRunner:
         """
         full = [criterion.model_dump(mode="json") for criterion in acceptance_criteria]
         checks: list[dict] = []
-        for index, criterion in enumerate(acceptance_criteria, 1):
-            value = self._validated_public_value(prompt, full, criterion)
+        proofs: list[dict] = []
+        values = [
+            self._validated_public_value(prompt, full, criterion, proofs)
+            for criterion in acceptance_criteria
+        ]
+        # A partial result must meet the same cross-criterion separation as a
+        # complete review: no shared native root, session or receipt path.
+        if self.public_runner_factory is not None and len(proofs) > 1:
+            self._validate_public_separation(proofs)
+        for index, (criterion, value) in enumerate(zip(acceptance_criteria, values), 1):
             if value is None:
                 continue
             for number, check in enumerate(value.checks, 1):
@@ -1519,7 +1539,9 @@ class NativeStageRunner:
                 )
         return tuple(checks)
 
-    def _validated_public_value(self, prompt: str, full: list[dict], criterion: Any) -> Any | None:
+    def _validated_public_value(
+        self, prompt: str, full: list[dict], criterion: Any, proofs: list[dict] | None = None,
+    ) -> Any | None:
         """Return the proven typed value of one criterion checkpoint, if one exists."""
         key = self._public_key(self._public_inputs(prompt, full, criterion.model_dump(mode="json")))
         row = self.checkpoint.read(key)
@@ -1554,8 +1576,10 @@ class NativeStageRunner:
             current = reviewed_origin(
                 root, criterion, value, self.store_type, self.public_identity(prompt, criterion)
             )
-            if current != proof:
+            if not proof_matches(current, proof):
                 raise PlanningCheckpointError("reviewed native origin no longer matches")
+            if proofs is not None:
+                proofs.append(current)
             return value
         except PlanningCheckpointError:
             raise
