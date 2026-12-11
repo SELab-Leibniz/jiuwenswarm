@@ -490,13 +490,16 @@ def test_a_new_reviewed_check_between_two_execution_failures_keeps_the_queue(tmp
     assert seen["completed"] == seen["reviewed_checkpoints"] == reviewed
     for criterion in reviewed:
         assert seen["calls"][criterion] == ORDINARY
-    assert seen["calls"]["ac1"] == seen["calls"]["ac3"] == [GEN_INV, GEN_SYNTH]
-    assert seen["failed"] == [["ac1", GEN_SYNTH], ["ac3", GEN_SYNTH]]
+    # New checks completed after ac1 failed, so ac1 is asked once more after
+    # the lanes joined; it fails again and ac3 is not retried.
+    assert seen["calls"]["ac1"] == [GEN_INV, GEN_SYNTH, GEN_INV, GEN_SYNTH]
+    assert seen["calls"]["ac3"] == [GEN_INV, GEN_SYNTH]
+    assert seen["failed"] == [["ac1", GEN_SYNTH], ["ac3", GEN_SYNTH], ["ac1", GEN_SYNTH]]
     assert seen["cancelled"] == [] and seen["never_called"] == []
     # Both original failures stand; the full contract stays incomplete.
     assert isinstance(seen["error"], WorkerExecutionError)
     assert seen["outcome"]["metadata"][2] == 1 and seen["outcome"]["also_failed"] == [3]
-    assert seen["role_calls"] == {"completed": 22, "error": 2}
+    assert seen["role_calls"] == {"completed": 23, "error": 3}
     assert joined(seen)
 
 
@@ -518,7 +521,8 @@ def test_two_execution_failures_without_a_new_reviewed_check_end_the_review(tmp_
 @pytest.mark.parametrize("stage", [GEN_INV, REVIEW_SYNTH])
 def test_each_new_reviewed_check_keeps_the_next_execution_failure_local(tmp_path, git_repo_factory, stage):
     seen = run(serial_failures_and_checks, tmp_path, stage, git_repo_factory)
-    assert seen["failed"] == [["ac1", stage], ["ac3", stage], ["ac5", stage]]
+    # ac1 is retried once after the lanes joined and fails again.
+    assert seen["failed"] == [["ac1", stage], ["ac3", stage], ["ac5", stage], ["ac1", stage]]
     assert seen["completed"] == seen["reviewed_checkpoints"] == ["ac2", "ac4", "ac6"]
     assert seen["never_called"] == [] and seen["cancelled"] == []
     assert isinstance(seen["error"], WorkerExecutionError)
@@ -614,6 +618,151 @@ def test_the_review_entry_reports_every_reviewed_criterion_and_the_first_failure
     assert progress["completed_criteria"] == ["ac2", "ac4", "ac5", "ac6", "ac7"]
     assert (progress["completed_count"], progress["required_count"]) == (5, 7)
     assert seen["reviewed_checkpoint_count"] == 5
-    assert seen["failed"] == [["ac1", GEN_SYNTH], ["ac3", GEN_SYNTH]]
+    assert seen["failed"] == [["ac1", GEN_SYNTH], ["ac3", GEN_SYNTH], ["ac1", GEN_SYNTH]]
     assert seen["cancelled"] == [] and seen["never_called"] == []
+    assert joined(seen)
+
+
+class OnceFailingWorker(FailingWorker):
+    """FailingWorker whose scripted failures each happen only on the first call."""
+
+    def failure(self, criterion: str, stage: str, output: Path) -> BaseException:
+        self.failing.pop(criterion, None)
+        return super().failure(criterion, stage, output)
+
+
+async def transient_failure_then_checks(tmp_path: Path, repository=make_repository) -> dict[str, Any]:
+    """One lane: ac1's native call fails once, then ac2 and ac3 complete new reviewed checks."""
+    worker = OnceFailingWorker(tmp_path, failing={"ac1": GEN_SYNTH})
+    arm = await Arm(tmp_path, repository, count=3, limit=None, worker=worker).prepare()
+    arm.runner.public_concurrency = 1
+    error = await outcome(asyncio.create_task(arm.run()))
+    return observe(arm, worker, error, {})
+
+
+async def failure_without_later_check(tmp_path: Path, repository=make_repository) -> dict[str, Any]:
+    """One lane: ac1 and ac2 complete, then ac3's native call fails once with nothing after it."""
+    worker = OnceFailingWorker(tmp_path, failing={"ac3": GEN_SYNTH})
+    arm = await Arm(tmp_path, repository, count=3, limit=None, worker=worker).prepare()
+    arm.runner.public_concurrency = 1
+    error = await outcome(asyncio.create_task(arm.run()))
+    return observe(arm, worker, error, {})
+
+
+def test_a_transient_local_failure_is_asked_again_once_the_runtime_answers(tmp_path, git_repo_factory):
+    seen = run(transient_failure_then_checks, tmp_path, git_repo_factory)
+    # ac2 and ac3 completed new reviewed checks after ac1's call failed to run,
+    # so ac1 is asked once more on a fresh runner and the review completes.
+    assert seen["failed"] == [["ac1", GEN_SYNTH]]
+    assert seen["error"] is None
+    assert seen["completed"] == seen["reviewed_checkpoints"] == ["ac1", "ac2", "ac3"]
+    assert seen["calls"]["ac1"] == [GEN_INV, GEN_SYNTH, *ORDINARY]
+    assert joined(seen)
+
+
+def test_a_local_failure_with_no_later_check_is_not_asked_again(tmp_path, git_repo_factory):
+    seen = run(failure_without_later_check, tmp_path, git_repo_factory)
+    # Nothing completed after ac3 failed: nothing shows the runtime answers again.
+    assert seen["failed"] == [["ac3", GEN_SYNTH]]
+    assert seen["calls"]["ac3"] == [GEN_INV, GEN_SYNTH]
+    assert isinstance(seen["error"], WorkerExecutionError)
+    assert seen["completed"] == ["ac1", "ac2"]
+    assert joined(seen)
+
+
+@pytest.mark.parametrize(
+    ("message", "retryable"),
+    [
+        (
+            "[181001] model call failed, reason: openAI API async stream error: RemoteProtocolError: "
+            "peer closed connection without sending complete message body (incomplete chunked read)",
+            True,
+        ),
+        ("[181001] model call failed, reason: openAI API async stream error: ReadError", True),
+        ("[181001] model call failed, reason: openAI API async stream error: AuthenticationError", False),
+        ("RemoteProtocolError: peer closed connection", False),
+    ],
+)
+def test_a_peer_closed_stream_is_a_retryable_public_transport_failure(message, retryable):
+    from jiuwenswarm.lh.plugins.native_checkpoint import _RETRYABLE_STREAM
+
+    assert bool(_RETRYABLE_STREAM.match(message)) is retryable
+
+
+# -- settling a retried native failure ----------------------------------------
+
+
+class RetryKindWorker(FailingWorker):
+    """FailingWorker whose chosen criterion fails once, then meets ``retry`` on its next call."""
+
+    def __init__(self, tmp_path: Path, *, criterion: str, retry: BaseException | None, **kwargs) -> None:
+        super().__init__(tmp_path, failing={criterion: GEN_SYNTH}, **kwargs)
+        self.target = criterion
+        self.retry = retry
+        self.seen = 0
+
+    def failure(self, criterion: str, stage: str, output: Path) -> BaseException:
+        self.failing.pop(criterion, None)
+        return super().failure(criterion, stage, output)
+
+    async def run(self, **kwargs):
+        output = Path(kwargs["output_dir"])
+        criterion = self.names.get(output.parent) or criterion_prompt_id(kwargs["prompt"])
+        if criterion == self.target and self.target not in self.failing:
+            self.seen += 1
+            if self.seen == 1 and self.retry is not None:
+                self.calls.append((criterion, SHORT[kwargs["stage"]], False))
+                raise self.retry
+        return await super().run(**kwargs)
+
+
+async def retry_meets(tmp_path: Path, retry: BaseException | None, limit: int | None,
+                      repository=make_repository) -> dict[str, Any]:
+    """One lane: ac1 fails to run, ac2 and ac3 complete, then ac1's retry meets ``retry``."""
+    worker = RetryKindWorker(tmp_path, criterion="ac1", retry=retry)
+    arm = await Arm(tmp_path, repository, count=3, limit=limit, worker=worker).prepare()
+    arm.runner.public_concurrency = 1
+    error = await outcome(asyncio.create_task(arm.run()))
+    seen = observe(arm, worker, error, {})
+    seen["budget_calls"] = len(arm.budget.snapshot()["calls"])
+    seen["ac1_input_tokens"] = next(
+        (
+            row["payload"]["original_usage"].get("input_tokens")
+            for row in arm.outer_rows()
+            if row["stage"] == arm.outer_key(1)
+        ),
+        None,
+    )
+    return seen
+
+
+def test_a_new_failure_during_the_retry_is_not_reported_as_the_old_one(tmp_path, git_repo_factory):
+    denied = PermissionError("retry native root unavailable")
+    seen = run(retry_meets, tmp_path, denied, None, git_repo_factory)
+    # The retry met a failure of its own; it is not the first native failure again.
+    assert seen["error"] is denied
+    assert public_failure_metadata(seen["error"])[2] == 1
+    assert seen["completed"] == ["ac2", "ac3"]
+    assert joined(seen)
+
+
+def test_a_retry_that_cannot_afford_its_mandatory_calls_is_not_started(tmp_path, git_repo_factory):
+    # ac1's failed pair and the four calls of ac2 and ac3 leave fewer than the
+    # four a fresh generation and review need.
+    seen = run(retry_meets, tmp_path, None, 12, git_repo_factory)
+    assert seen["calls"]["ac1"] == [GEN_INV, GEN_SYNTH]
+    assert isinstance(seen["error"], WorkerExecutionError)
+    assert seen["completed"] == ["ac2", "ac3"]
+    assert seen["budget_calls"] <= 12
+    assert joined(seen)
+
+
+def test_a_successful_retry_keeps_the_failed_attempts_usage(tmp_path, git_repo_factory):
+    seen = run(retry_meets, tmp_path, None, None, git_repo_factory)
+    assert seen["error"] is None
+    assert seen["completed"] == ["ac1", "ac2", "ac3"]
+    assert seen["calls"]["ac1"] == [GEN_INV, GEN_SYNTH, *ORDINARY]
+    # Every completed native call reports one input token. ac1's stored usage
+    # holds its four retried calls and the investigation of the failed attempt.
+    assert seen["ac1_input_tokens"] == len(ORDINARY) + 1
     assert joined(seen)
