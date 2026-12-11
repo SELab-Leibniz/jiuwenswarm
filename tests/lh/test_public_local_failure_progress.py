@@ -668,3 +668,22 @@ def test_a_local_failure_with_no_later_check_is_not_asked_again(tmp_path, git_re
     assert isinstance(seen["error"], WorkerExecutionError)
     assert seen["completed"] == ["ac1", "ac2"]
     assert joined(seen)
+
+
+@pytest.mark.parametrize(
+    ("message", "retryable"),
+    [
+        (
+            "[181001] model call failed, reason: openAI API async stream error: RemoteProtocolError: "
+            "peer closed connection without sending complete message body (incomplete chunked read)",
+            True,
+        ),
+        ("[181001] model call failed, reason: openAI API async stream error: ReadError", True),
+        ("[181001] model call failed, reason: openAI API async stream error: AuthenticationError", False),
+        ("RemoteProtocolError: peer closed connection", False),
+    ],
+)
+def test_a_peer_closed_stream_is_a_retryable_public_transport_failure(message, retryable):
+    from jiuwenswarm.lh.plugins.native_checkpoint import _RETRYABLE_STREAM
+
+    assert bool(_RETRYABLE_STREAM.match(message)) is retryable

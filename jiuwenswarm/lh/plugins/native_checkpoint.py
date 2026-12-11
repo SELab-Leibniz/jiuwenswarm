@@ -89,8 +89,8 @@ def owned_file(root: Path, path: Path, *, limit: int | None = None) -> bytes:
 _RETRYABLE_STREAM = re.compile(
     r"^\[181001\] model call failed, reason: (?:"
     r"LLM stream timeout: stream frame timeout: stage=(?:idle_chunk|first_chunk),"
-    r"|openAI API async stream error: (?:ReadError|APIConnectionError|APITimeoutError|ReadTimeout)\b"
-    r"|openAI API async invoke error: (?:ReadError|APIConnectionError|APITimeoutError|ReadTimeout)\b)"
+    r"|openAI API async stream error: (?:ReadError|APIConnectionError|APITimeoutError|ReadTimeout|RemoteProtocolError)\b"
+    r"|openAI API async invoke error: (?:ReadError|APIConnectionError|APITimeoutError|ReadTimeout|RemoteProtocolError)\b)"
 )
 _REPEATED_OUTPUT = re.compile(
     r"\[181001\] model call failed, reason: LLM repeated stream output detected: "

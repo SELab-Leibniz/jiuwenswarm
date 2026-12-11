@@ -50,7 +50,8 @@ def _read_failure(error: BaseException | None) -> bool:
     # Never turn an HTTP rejection or cancellation into a transport retry.
     if any(not isinstance(item, Exception) or isinstance(item, httpx.HTTPStatusError) for item in chain):
         return False
-    return any(isinstance(item, httpx.ReadError) for item in chain)
+    # A peer that closes the stream mid-body is the same interrupted read.
+    return any(isinstance(item, (httpx.ReadError, httpx.RemoteProtocolError)) for item in chain)
 
 
 def build_transport_retry_rail(config: Mapping[str, Any]) -> Any | None:
