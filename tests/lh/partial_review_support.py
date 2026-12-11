@@ -341,6 +341,8 @@ class Script:
     failing_generators: tuple[str, ...] = ()
     # Criteria whose reviewed check is never readable, so their own repair turns run out.
     unrepairable: tuple[str, ...] = ()
+    # The first author process is killed after it wrote its draft, before its own result.
+    first_turn_killed: bool = False
     # Criteria whose check generation starts only after those repair turns are all spent.
     after_repairs_spent: tuple[str, ...] = ()
     # What a criterion's verification returns once a repair turn asked to repair its rejected reply.
@@ -516,6 +518,13 @@ class ScriptedNative:
             (workspace / name).write_text(text)
         if turn > 1 and self.script.on_later_turn is not None:
             self.script.on_later_turn(turn)
+        if turn == 1 and self.script.first_turn_killed:
+            from jiuwenswarm.long_horizon.worker import WorkerProtocolError
+
+            raise WorkerProtocolError(
+                "native process was killed before its terminal result",
+                code="MISSING_OR_INCONSISTENT_RESULT", output_dir=Path(kwargs["output_dir"]),
+            )
         return self._reply(kwargs, "Implemented truncate_words.\nPACT_REVIEW_READY\n")
 
     def _coverage(self, kwargs, prompt):

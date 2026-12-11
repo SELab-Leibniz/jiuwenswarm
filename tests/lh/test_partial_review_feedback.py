@@ -148,6 +148,19 @@ async def test_reproduced_failure_reaches_the_caller_as_a_repaired_patch(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_a_killed_first_author_still_gets_the_reviewed_failures_and_the_repair_is_delivered(tmp_path):
+    # The first author process is killed after it wrote its draft; the draft is
+    # sealed as P0 with no completed result. The closed review still judges it.
+    script = Script(later_drafts=(SUFFIX_REPAIRED,), first_turn_killed=True)
+    run = await run_hosted(tmp_path, script)
+
+    assert run.report["long_horizon"]["p0"]["status"] == "spawn_failed"
+    assert len(run.worker.author_prompts) == 2
+    assert run.feedback["rounds"][0]["decision"] == "later_draft_selected"
+    assert run.delivered_words() == SUFFIX_REPAIRED
+
+
+@pytest.mark.asyncio
 async def test_first_draft_that_passes_is_not_handed_back(tmp_path):
     run = await run_hosted(tmp_path, Script(first_draft=SUFFIX_REPAIRED, later_drafts=(COMPLETE,)))
 
@@ -973,10 +986,13 @@ def gate_controller(**changes):
     plugin = {"requires_complete_public_review": True}
     extra = {"_gate": None, "_rpc_public_check": False, "aborted": False}
     sealed = changes.pop("sealed", "checkpoint")
+    s0_tree = changes.pop("s0_tree", "s0-tree")
     for key, value in changes.items():
         next(group for group in (args, review, invocation, progress, plugin, extra) if key in group)[key] = value
     candidate = SimpleNamespace(tree="tree", checkpoint="checkpoint")
     stages = {"p0": {"candidate_tree": "tree", "candidate_checkpoint": sealed}}
+    if s0_tree is not None:
+        stages["s0"] = {"candidate_tree": s0_tree, "candidate_checkpoint": "s0-checkpoint"}
     controller = SimpleNamespace(
         _args=SimpleNamespace(**args),
         _gate=extra["_gate"],
@@ -996,6 +1012,34 @@ def test_stage_applies_to_the_closed_review_of_a_hosted_suite_only():
     controller, state, check = gate_controller()
     assert feedback.reviewed_checks(controller, state) == [check]
 
+
+@pytest.mark.parametrize("status", ["spawn_failed", "output_missing", "timeout"])
+def test_stage_applies_to_a_changed_draft_whose_author_process_ended_without_a_result(status):
+    # The P0 author was killed mid-turn but its sealed draft moved away from S0:
+    # the reviewed checks still judge later turns instead of delivering P0 as it is.
+    controller, state, check = gate_controller(p0={"executed": True, "status": status, "stopped": None})
+    assert feedback.reviewed_checks(controller, state) == [check]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Nothing changed since S0, or S0 is not known.
+        {"s0_tree": "tree"},
+        {"s0_tree": None},
+        # A stop, a missing run or an unknown label keep the stage closed.
+        {"stopped": "cutoff_reached"},
+        {"executed": False},
+        {"status": "cancelled"},
+        {"status": "error"},
+    ],
+)
+def test_stage_stays_out_for_an_ended_draft_without_progress(change):
+    p0 = {"executed": True, "status": "spawn_failed", "stopped": None}
+    s0 = change.pop("s0_tree", "s0-tree")
+    p0.update(change)
+    controller, state, _check = gate_controller(p0=p0, s0_tree=s0)
+    assert feedback.reviewed_checks(controller, state) is None
 
 @pytest.mark.parametrize(
     "change",
@@ -1017,6 +1061,7 @@ def test_stage_applies_to_the_closed_review_of_a_hosted_suite_only():
         {"reason": "storage_capacity"},
         {"phase": "brief_bound"},
         {"p0": {"executed": True, "status": "failed", "stopped": None}},
+        {"p0": {"executed": True, "status": "spawn_failed", "stopped": None}, "s0_tree": "tree"},
         {"p0": {"executed": True, "status": "completed", "stopped": "cutoff_reached"}},
         {"sealed": "another checkpoint"},
         {"reviewed_checks": ()},
@@ -1025,6 +1070,7 @@ def test_stage_applies_to_the_closed_review_of_a_hosted_suite_only():
         {"reviewed_checks": ({"id": "../x", "command": "true", "criterion_id": "export", "criterion_index": 1},)},
     ],
 )
+
 def test_stage_stays_out_of_every_other_path(change):
     controller, state, _check = gate_controller(**change)
     assert feedback.reviewed_checks(controller, state) is None

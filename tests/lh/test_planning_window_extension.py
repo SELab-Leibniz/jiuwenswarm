@@ -798,3 +798,27 @@ def test_receipt_carries_only_a_typed_timer_owner() -> None:
         timer_owner="free prose",
     )
     assert "timer_owner" not in malformed.receipt()
+
+
+@pytest.mark.parametrize(
+    ("status", "tree", "extended"),
+    [
+        # The P0 author was killed mid-turn after it changed the draft.
+        ("spawn_failed", "candidate", True),
+        ("output_missing", "candidate", True),
+        ("timeout", "candidate", True),
+        # Nothing changed since S0, or the turn ended for an unknown reason.
+        ("spawn_failed", "s0-tree", False),
+        ("cancelled", "candidate", False),
+        ("error", "candidate", False),
+    ],
+)
+def test_window_extends_for_a_changed_draft_whose_author_ended_without_a_result(
+    tmp_path: Path, status: str, tree: str, extended: bool
+) -> None:
+    controller = _controller(tmp_path, tree=tree)
+    controller._progress = lambda state: {"p0": {"status": status, "executed": True, "stopped": None}}
+    planning = controller._public_review_window(
+        _state(tree), _budget(now=1100.0), _window(deadline=2000.0), soft_deadline=1300.0, owner=OWNER
+    )
+    assert (planning is not None) is extended

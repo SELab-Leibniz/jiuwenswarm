@@ -160,6 +160,9 @@ _CRITERION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _MAX_COUNT = 1_000_000
 # The Goal Contract bounds one criterion's text; a carriage may not exceed it.
 _MAX_CRITERION_CHARS = 2000
+# P0 outcomes whose turn ran and ended without a completed native result. A
+# stop, a refusal or an unknown label keeps the stage closed.
+_ENDED_DRAFT_STATUSES = ("spawn_failed", "output_missing", "timeout")
 # Checks one generated criterion reply may carry, so the ids a complete review
 # publishes for a criterion are ``check1`` .. ``check100``.
 MAX_GENERATED_CHECKS_PER_CRITERION = 100
@@ -208,9 +211,10 @@ def reviewed_checks(controller: Any, state: Any) -> list[dict[str, Any]] | None:
     p0 = progress.get("p0")
     if not isinstance(p0, dict) or p0.get("executed") is not True:
         return None
-    if p0.get("status") != "completed" or p0.get("stopped") is not None:
+    if p0.get("stopped") is not None:
         return None
-    sealed = controller._stages(state).get("p0")
+    stages = controller._stages(state)
+    sealed = stages.get("p0")
     candidate = state.candidate
     if (
         not isinstance(sealed, dict)
@@ -218,6 +222,18 @@ def reviewed_checks(controller: Any, state: Any) -> list[dict[str, Any]] | None:
         or sealed.get("candidate_checkpoint") != candidate.checkpoint
     ):
         return None
+    if p0.get("status") not in ("completed", *_ENDED_DRAFT_STATUSES):
+        return None
+    if p0.get("status") != "completed":
+        # The author's process ended without its own terminal result (for
+        # example it was killed while running the project's tests), yet the
+        # sealed draft already moved away from the frozen S0 tree. That draft
+        # is what would be delivered anyway; the reviewed checks may still
+        # judge later turns. A draft that never changed has nothing to judge.
+        s0 = stages.get("s0")
+        s0_tree = s0.get("candidate_tree") if isinstance(s0, dict) else None
+        if type(s0_tree) is not str or not s0_tree or s0_tree == candidate.tree:
+            return None
     checks: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in getattr(review, "reviewed_checks", ()) or ():
