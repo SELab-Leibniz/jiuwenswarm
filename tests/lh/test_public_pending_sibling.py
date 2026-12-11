@@ -48,6 +48,14 @@ from test_public_criterion_lanes import (
     write,
 )
 
+
+@pytest.fixture(autouse=True)
+def _single_candidate_supplement(monkeypatch):
+    """These cases pin the single-candidate supplement rule; fan-out is covered separately."""
+    from jiuwenswarm.long_horizon.clarification import model as clarification_model
+
+    monkeypatch.setattr(clarification_model, "_PUBLIC_SUPPLEMENT_FANOUT", 1)
+
 PROMPT = "Original full public task"
 
 

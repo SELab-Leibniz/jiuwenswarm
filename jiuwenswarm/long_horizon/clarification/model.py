@@ -965,6 +965,9 @@ class JiuwenClarificationModel(ClarificationModelRunner):
         # sequence is globally unique, unlike an object id that CPython may reuse
         # after a later stage releases its result.
         optional_failed_sequences: set[int] = set()
+        # Results of parallel supplement lanes (by id; each is kept alive in
+        # ``results`` for the whole stage, so the id cannot be reused here).
+        lane_results: set[int] = set()
         investigation_events: list[dict] = []
         notes: list[str] = []
         steps: list[dict] = []
@@ -1121,7 +1124,11 @@ class JiuwenClarificationModel(ClarificationModelRunner):
         decision_history_consumed = supplement_used
 
         def record(status: str, extra: dict[str, Any] | None = None) -> dict:
-            turns = [self._turns[id(item)] for item in results]
+            # Parallel supplement lanes run in their own sessions. They are
+            # audited and counted in usage, but they are not turns of the
+            # stage's investigation/synthesis session chain.
+            chain = [item for item in results if id(item) not in lane_results]
+            turns = [self._turns[id(item)] for item in chain]
             failed_turns: list[dict] = []
             if status == "completed":
                 # The completed receipt is strict provenance. Only a turn that
@@ -1129,7 +1136,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 # the separate audit list; any non-completed mandatory turn
                 # stays in native_turns so the reader still fails closed.
                 completed_turns = []
-                for item in results:
+                for item in chain:
                     turn = self._turns[id(item)]
                     if turn["sequence"] in optional_failed_sequences:
                         failed_turns.append(turn)
@@ -1158,6 +1165,10 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 payload.update(extra)
             if failed_turns:
                 payload["failed_turns"] = failed_turns
+            if lane_results:
+                payload["supplement_lane_turns"] = [
+                    self._turns[id(item)] for item in results if id(item) in lane_results
+                ]
             self._record(receipt_name, payload)
             return payload
 
@@ -1475,7 +1486,8 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         if extra is not None and id(extra) in self._turns and all(extra is not item for item in results):
                             results.append(extra)
                     if extra is not None and id(extra) in self._turns:
-                        optional_failed_sequences.add(self._turns[id(extra)]["sequence"])
+                        lane_results.add(id(extra))
+                        row["sequence"] = self._turns[id(extra)]["sequence"]
                     row.update(status="failed", reason=getattr(error, "reason", None) or type(error).__name__)
                     lane_rows.append(row)
                     continue
@@ -1485,6 +1497,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                     continue
                 row["sequence"] = self._turns[id(result)]["sequence"]
                 results.append(result)
+                lane_results.add(id(result))
                 notes.append(result.final_text)
                 candidate_id = _public_target_identity(root, path)
                 lane_calls = investigation_tool_calls(result.events, self.snapshot, retain=None)

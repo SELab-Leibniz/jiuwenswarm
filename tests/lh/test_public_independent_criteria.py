@@ -41,6 +41,14 @@ from test_public_criterion_lanes import (
 )
 from test_public_pending_sibling import PROMPT, Arm, _assert_joined
 
+
+@pytest.fixture(autouse=True)
+def _single_candidate_supplement(monkeypatch):
+    """These cases pin the single-candidate supplement rule; fan-out is covered separately."""
+    from jiuwenswarm.long_horizon.clarification import model as clarification_model
+
+    monkeypatch.setattr(clarification_model, "_PUBLIC_SUPPLEMENT_FANOUT", 1)
+
 GENERATION = "public-verification-ac1"
 REVIEW = "public-verification-review-ac1"
 SHORT = {
@@ -480,6 +488,34 @@ def test_parked_criterion_does_not_block_a_siblings_supplement(tmp_path, git_rep
         assert arm.runner.public_review_completed == {"ac2"}
         assert {row["stage"] for row in arm.outer_rows()} == reviewed_keys(arm, (2,))
         assert set(unavailable_rows(arm)) == {1}
+
+    asyncio.run(main())
+
+
+def test_ambiguous_gap_fans_out_and_its_review_completes(tmp_path, git_repo_factory, monkeypatch):
+    """With fan-out, two unread candidates no longer park the criterion.
+
+    The lanes run in their own sessions; the completed stage receipt keeps
+    only its own investigation/synthesis chain, so the checkpoint reader
+    accepts the reviewed criterion on the same run and on a resume.
+    """
+    from jiuwenswarm.long_horizon.clarification import model as clarification_model
+
+    monkeypatch.setattr(clarification_model, "_PUBLIC_SUPPLEMENT_FANOUT", 4)
+
+    async def main():
+        worker = EventWorker(tmp_path, gaps={"ac1": "generation"}, candidates={"ac1": 2})
+        arm = await Arm(tmp_path, git_repo_factory, count=2, limit=None, worker=worker).prepare()
+        await asyncio.wait_for(arm.run(), 20)
+        assert arm.runner.public_review_completed == {"ac1", "ac2"}
+        assert arm.runner.public_supplement_decision("ac1", "generation") == "new_evidence"
+        assert len(stages(worker, "ac1", supplement=True)) == 2
+        assert set(unavailable_rows(arm)) == set()
+        assert {row["stage"] for row in arm.outer_rows()} == reviewed_keys(arm, (1, 2))
+        await resumed(arm)
+        before = len(worker.calls)
+        await asyncio.wait_for(arm.run(), 20)
+        assert len(worker.calls) == before
 
     asyncio.run(main())
 
