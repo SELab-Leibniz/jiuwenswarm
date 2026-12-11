@@ -28,6 +28,7 @@ from jiuwenswarm.long_horizon.clarification.budget import SideCallBudgetExhauste
 from jiuwenswarm.long_horizon.clarification.event_evidence import (
     discovered_source_paths, iter_discovered_source_paths,
 )
+from jiuwenswarm.long_horizon.clarification import model as clarification_model
 from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable
 from jiuwenswarm.long_horizon.clarification.public_checkpoint import PublicCriterionStore
 from jiuwenswarm.long_horizon.clarification.types import PactAcceptanceCriterion
@@ -1027,7 +1028,7 @@ def test_typed_negative_after_250_is_not_supplemented(boundary, tmp_path):
     assert any(step.get("reason") == "no_candidate" for step in supplement_steps(receipt))
 
 
-def test_unavailable_does_not_treat_early_candidate_as_unique_across_250(straddling, tmp_path):
+def test_unavailable_does_not_treat_early_candidate_as_unique_across_250(straddling, tmp_path, monkeypatch):
     _, snapshot = straddling
     workspace = snapshot_workspace(snapshot)
     # Hidden hints are discovered by the ordinary helper and rejected by the
@@ -1039,6 +1040,9 @@ def test_unavailable_does_not_treat_early_candidate_as_unique_across_250(straddl
     assert list(iter_discovered_source_paths(events, snapshot)) == [
         STRADDLING_EARLY, STRADDLING_LATE,
     ]
+    # With fan-out disabled the single-candidate rule still holds: two
+    # eligible targets are ambiguous and no supplement runs.
+    monkeypatch.setattr(clarification_model, "_PUBLIC_SUPPLEMENT_FANOUT", 1)
     worker = ScriptedWorker(
         workspace,
         synthesis=[unavailable()],
@@ -1059,6 +1063,92 @@ def test_unavailable_does_not_treat_early_candidate_as_unique_across_250(straddl
                  if step.get("reason") == "ambiguous_candidate"]
     assert len(ambiguous) == 1
     assert ambiguous[0]["candidates"] == 2
+
+
+class LaneWorker(ScriptedWorker):
+    """Each supplement lane reads only the file its prompt names."""
+
+    async def run(self, *, stage, prompt, workspace, output_dir, **kwargs):
+        if stage == INVESTIGATION and "parallel lane" in prompt:
+            self.calls.append({"stage": stage, "prompt": prompt, "session_id": kwargs.get("session_id"),
+                               "tool_policy": kwargs.get("tool_policy", "configured")})
+            target = next(path for path in (STRADDLING_EARLY, STRADDLING_LATE) if json.dumps([path]) in prompt)
+            session = f"lane-{len(self.calls)}"
+            record = Path(output_dir)
+            record.mkdir(parents=True, exist_ok=True)
+            (record / "metadata.json").write_text(json.dumps({
+                "stage": stage, "status": "completed", "session_id": session,
+                "read_only": True, "tool_policy": "configured",
+            }))
+            (record / "terminal-result.json").write_text(json.dumps({"status": "completed", "session_id": session}))
+            return SimpleNamespace(
+                final_text=f"lane notes for {target}",
+                events=evidence(workspace, grep_paths=[], read_paths=[target],
+                                tag=f"lane{len(self.calls)}", session=session, request=session),
+                session_id=session, usage={"input_tokens": 10, "output_tokens": 5},
+                status="completed", exit_code=0,
+            )
+        return await super().run(stage=stage, prompt=prompt, workspace=workspace, output_dir=output_dir, **kwargs)
+
+
+def test_unavailable_with_several_candidates_fans_out_parallel_lanes(straddling, tmp_path):
+    _, snapshot = straddling
+    workspace = snapshot_workspace(snapshot)
+    grep_order = [STRADDLING_EARLY, *STRADDLING_HIDDEN, STRADDLING_LATE]
+    worker = LaneWorker(
+        workspace,
+        synthesis=[unavailable(), payload("python3 -m pytest tests/test_api.py")],
+        investigation_grep=grep_order,
+        investigation_reads=["src/api.py", "tests/test_api.py"],
+    )
+    output = tmp_path / "model"
+    value, _usage = asyncio.run(model_for(snapshot, worker, output).generate_public_verification(
+        "Verify value", acceptance_criteria=(CRITERION,)))
+    assert value.status == "ready"
+
+    lanes = [call for call in worker.calls
+             if call["stage"] == INVESTIGATION and "parallel lane" in call["prompt"]]
+    # One fresh session per candidate, never the investigation session.
+    assert len(lanes) == 2
+    assert all(call["session_id"] is None for call in lanes)
+    assert any(json.dumps([STRADDLING_EARLY]) in call["prompt"] for call in lanes)
+    assert any(json.dumps([STRADDLING_LATE]) in call["prompt"] for call in lanes)
+    receipt = receipt_for(output)
+    assert receipt["supplement_used"] is True
+    captured = [step for step in supplement_steps(receipt) if step.get("status") == "captured"]
+    assert len(captured) == 1 and captured[0]["captured_files"] == 2
+    # The follow-up synthesis received both lanes' reads in one block.
+    follow = next(call["prompt"] for call in worker.calls if "<supplement-evidence" in call["prompt"])
+    assert STRADDLING_EARLY in follow and STRADDLING_LATE in follow
+    assert [step["status"] for step in synthesis_steps(receipt)][-1] == "accepted"
+
+
+def test_parallel_lanes_without_new_reads_keep_the_unavailable(straddling, tmp_path):
+    _, snapshot = straddling
+    workspace = snapshot_workspace(snapshot)
+    grep_order = [STRADDLING_EARLY, *STRADDLING_HIDDEN, STRADDLING_LATE]
+
+    class EmptyLanes(LaneWorker):
+        async def run(self, *, stage, prompt, workspace, output_dir, **kwargs):
+            if stage == INVESTIGATION and "parallel lane" in prompt:
+                result = await super().run(stage=stage, prompt=prompt, workspace=workspace,
+                                           output_dir=output_dir, **kwargs)
+                result.events = []
+                return result
+            return await super().run(stage=stage, prompt=prompt, workspace=workspace,
+                                     output_dir=output_dir, **kwargs)
+
+    worker = EmptyLanes(
+        workspace, synthesis=[unavailable()],
+        investigation_grep=grep_order, investigation_reads=["src/api.py", "tests/test_api.py"],
+    )
+    output = tmp_path / "model"
+    with pytest.raises(PublicEvidenceUnavailable):
+        asyncio.run(model_for(snapshot, worker, output).generate_public_verification(
+            "Verify value", acceptance_criteria=(CRITERION,)))
+    receipt = receipt_for(output)
+    assert receipt["status"] == "unavailable"
+    assert any(step.get("status") == "no_progress" for step in supplement_steps(receipt))
 
 
 def test_directory_discovery_uses_relative_or_absolute_genuine_names(basename_collision):
