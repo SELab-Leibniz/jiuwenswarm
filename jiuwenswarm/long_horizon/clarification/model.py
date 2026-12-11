@@ -708,7 +708,18 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             detail = type(exc).__name__
             raise
         finally:
-            admission.finish(ticket, status=status, detail=detail)
+            try:
+                admission.finish(ticket, status=status, detail=detail)
+            except BaseException as finish_error:
+                # The native turn already ran; keep it reachable so the stage
+                # can still account its usage after a ledger failure.
+                remembered = locals().get("result")
+                if remembered is not None and getattr(finish_error, "result", None) is None:
+                    try:
+                        finish_error.result = remembered
+                    except AttributeError:
+                        pass
+                raise
 
     def _raise_optional_hard_stop(self, admission: Any, stage: str) -> None:
         """Surface an authoritative stop/deadline before any local skip.
@@ -1579,16 +1590,26 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 # that did run before re-raising the original exception.
                 for task in tasks:
                     task.cancel()
-                for outcome in await asyncio.gather(*tasks, return_exceptions=True):
+                joined = await asyncio.gather(*tasks, return_exceptions=True)
+                for outcome in joined:
                     remembered(outcome)
                 remembered(exc)
+                if not isinstance(exc, asyncio.CancelledError):
+                    # Lanes may fail together; an integrity or interrupt stop
+                    # outranks whichever budget/timeout stop gather saw first.
+                    exc = next(
+                        (item for kind in (SideCallIntegrityError, SideCallInterrupted)
+                         for item in joined if isinstance(item, kind)),
+                        exc,
+                    )
                 stop_lanes(exc)
                 if isinstance(exc, asyncio.CancelledError):
                     # The stage's Exception handler does not see a
                     # cancellation; settle the receipt and usage here.
                     exc.usage_details = tuple(dict(item.usage) for item in results)
                     self._preserve_failure(exc, lambda: record("cancelled", {"error": "CancelledError"}))
-                raise
+                    raise
+                raise exc
             for outcome in outcomes:
                 remembered(outcome)
             try:
