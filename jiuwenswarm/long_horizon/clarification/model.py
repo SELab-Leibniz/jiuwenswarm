@@ -697,6 +697,10 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 raise _OptionalCallSkipped(
                     "native_budget", result=getattr(exc, "result", None),
                 ) from exc
+            if getattr(exc, "optional_stop", False):
+                # The invocation owner's stop keeps its own exception type;
+                # the outer layer forces a stop only for that type.
+                raise
             wrapped = SideCallBudgetExhausted("trial side-call budget exhausted")
             # Keep the typed stop: a rewrapped hard deadline or user stop must
             # still outrank an optional caller's local skip.
@@ -711,6 +715,16 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             try:
                 admission.finish(ticket, status=status, detail=detail)
             except BaseException as finish_error:
+                # Inside this handler sys.exc_info() is the ledger error; the
+                # call's own in-flight exception, if any, is its context.
+                primary = finish_error.__context__
+                if primary is not None and primary is not finish_error:
+                    # The call already failed; that outcome (integrity, stop,
+                    # timeout) stays authoritative over the ledger failure.
+                    primary.add_note(f"admission finish also failed: {type(finish_error).__name__}")
+                    return_primary = True
+                else:
+                    return_primary = False
                 # The native turn already ran; keep it reachable so the stage
                 # can still account its usage after a ledger failure.
                 remembered = locals().get("result")
@@ -719,7 +733,8 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         finish_error.result = remembered
                     except AttributeError:
                         pass
-                raise
+                if not return_primary:
+                    raise
 
     def _raise_optional_hard_stop(self, admission: Any, stage: str) -> None:
         """Surface an authoritative stop/deadline before any local skip.
@@ -1590,16 +1605,35 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 # that did run before re-raising the original exception.
                 for task in tasks:
                     task.cancel()
-                joined = await asyncio.gather(*tasks, return_exceptions=True)
+                recancelled = False
+                while True:
+                    try:
+                        joined = await asyncio.gather(*tasks, return_exceptions=True)
+                        break
+                    except asyncio.CancelledError:
+                        # Keep joining the already-cancelled lanes; settle
+                        # first and re-raise the cancellation afterwards.
+                        recancelled = True
+                        for task in tasks:
+                            task.cancel()
+                if recancelled and not isinstance(exc, asyncio.CancelledError):
+                    exc = asyncio.CancelledError()
                 for outcome in joined:
                     remembered(outcome)
                 remembered(exc)
                 if not isinstance(exc, asyncio.CancelledError):
                     # Lanes may fail together; an integrity or interrupt stop
                     # outranks whichever budget/timeout stop gather saw first.
+                    # The owner's stop comes first, then integrity, then a native
+                    # interrupt; a plain budget/timeout stop yields to all three.
+                    candidates_seen = (exc, *joined)
                     exc = next(
+                        (item for item in candidates_seen
+                         if isinstance(item, BaseException) and getattr(item, "optional_stop", False)),
+                        None,
+                    ) or next(
                         (item for kind in (SideCallIntegrityError, SideCallInterrupted)
-                         for item in joined if isinstance(item, kind)),
+                         for item in candidates_seen if isinstance(item, kind)),
                         exc,
                     )
                 stop_lanes(exc)
@@ -1608,7 +1642,6 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                     # cancellation; settle the receipt and usage here.
                     exc.usage_details = tuple(dict(item.usage) for item in results)
                     self._preserve_failure(exc, lambda: record("cancelled", {"error": "CancelledError"}))
-                    raise
                 raise exc
             for outcome in outcomes:
                 remembered(outcome)
@@ -1931,6 +1964,14 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 pair_stop = "role_budget_exhausted"
             elif remaining is not None and len(lanes) > 1:
                 lanes = tuple(candidates[:max(1, min(len(lanes), remaining - 1 - len(following_stages)))])
+            if pair_stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
+                # Single-lane and pair-only projections meet the same hard
+                # deadline as the multi-lane loop; it is never a capacity skip.
+                hard = SideCallBudgetExhausted(f"optional {investigation_stage} projection: {pair_stop}")
+                hard.hard_deadline = True
+                hard.stop_reason = pair_stop
+                record_hard_stop_decision(hard)
+                raise hard
             if pair_stop is not None:
                 record_supplement_decision(supplement_decision_for_pair_stop(pair_stop))
                 step = {"phase": "supplement", "attempt": attempt, "trigger": trigger,
