@@ -243,6 +243,85 @@ def reviewed_origin(root: Path, criterion: Any, value: Any, store_type: Any, exp
         raise PlanningCheckpointError("invalid independent native criterion provenance") from exc
 
 
+def _delivered_lane_records(root: Path, receipt: dict, stage: str) -> list[tuple[tuple[Path, ...], str]]:
+    """Independently verify every fan-out lane whose read reached synthesis.
+
+    A lane row names its native ``sequence``; the turn with that sequence
+    must be in ``supplement_lane_turns`` and pass the same small-record checks
+    as a chain turn, except that it owns a fresh session. Lanes that failed or
+    delivered nothing stay audit rows and are not provenance.
+    """
+    supplement = receipt.get("supplement")
+    rows = supplement.get("lanes") if isinstance(supplement, dict) else None
+    if not isinstance(rows, list):
+        return []
+    delivered = [
+        row for row in rows
+        if isinstance(row, dict) and (
+            row.get("delivered") is True
+            # Receipts written before lanes were marked delivered.
+            or ("delivered" not in row and row.get("status") == "captured"
+                and supplement.get("status") == "progressed")
+        )
+    ]
+    if not delivered:
+        return []
+    turns = receipt.get("supplement_lane_turns")
+    if not isinstance(turns, list):
+        raise PlanningCheckpointError("public supplement lane turns are missing")
+    by_sequence: dict[int, dict] = {}
+    for turn in turns:
+        sequence = turn.get("sequence") if isinstance(turn, dict) else None
+        if type(sequence) is not int or sequence in by_sequence:
+            raise PlanningCheckpointError("public supplement lane turn is invalid")
+        by_sequence[sequence] = turn
+    chain = {turn.get("sequence") for turn in receipt["native_turns"]}
+    out: list[tuple[tuple[Path, ...], str]] = []
+    seen: set[int] = set()
+    for row in delivered:
+        sequence = row.get("sequence")
+        turn = by_sequence.get(sequence) if type(sequence) is int else None
+        if turn is None or sequence in chain or sequence in seen:
+            raise PlanningCheckpointError("public supplement lane provenance is missing")
+        seen.add(sequence)
+        session = turn.get("session_id")
+        if (
+            turn.get("status") != "completed"
+            or turn.get("stage") != stage + "-investigation"
+            or not isinstance(session, str)
+            or not session
+            or ("session_id" in row and row["session_id"] != session)
+        ):
+            raise PlanningCheckpointError("invalid completed public supplement lane turn")
+        call = Path(turn["output_dir"])
+        metadata = receipt_json(root, call / "metadata.json")
+        terminal = receipt_json(root, call / "terminal-result.json")
+        if (
+            metadata.get("status") != "completed"
+            or metadata.get("stage") != turn["stage"]
+            or metadata.get("session_id") != session
+            or metadata.get("read_only") is not True
+            or terminal.get("status") != "completed"
+            or terminal.get("session_id") != session
+        ):
+            raise PlanningCheckpointError("public supplement lane record identity/status changed")
+        out.append(((call / "metadata.json", call / "terminal-result.json"), session))
+    return out
+
+
+def legacy_lane_proof(current: dict) -> dict:
+    """Project a version 2 proof onto the shape written before lane pinning."""
+    if "lane_references" not in current:
+        return current
+    lane_paths = {ref["path"] for ref in current["lane_references"]}
+    lane_sessions = set(current["lane_sessions"])
+    return {
+        "native_root": current["native_root"],
+        "references": [ref for ref in current["references"] if ref["path"] not in lane_paths],
+        "sessions": [session for session in current["sessions"] if session not in lane_sessions],
+    }
+
+
 def _reviewed_origin(root: Path, criterion: Any, value: Any, store_type: Any, expected_identity: dict) -> dict:
     """Use public artifacts and the public native store; no private model state."""
     criterion_value = criterion.model_dump(mode="json")
@@ -272,6 +351,8 @@ def _reviewed_origin(root: Path, criterion: Any, value: Any, store_type: Any, ex
         origin = record["provenance"]
         refs = [{"path": str(path), "sha256": loaded[1]["sha256"]}]
         sessions: set[str] = set()
+        lane_refs: list[dict] = []
+        lane_sessions: set[str] = set()
         for role, stage in (("generation", "public-verification-ac1"), ("review", "public-verification-review-ac1")):
             proof = origin[role]
             source = Path(proof["path"])
@@ -284,7 +365,11 @@ def _reviewed_origin(root: Path, criterion: Any, value: Any, store_type: Any, ex
             if receipt["synthesis_tool_policy"] != "none" or receipt["native_turns"] != proof["native_turns"]:
                 raise PlanningCheckpointError("native public stage policy/provenance mismatch")
             pair = {receipt["investigation_session_id"], receipt["synthesis_session_id"]}
-            if len(pair) != 2 or any(not isinstance(x, str) or not x for x in pair) or sessions & pair:
+            if (
+                len(pair) != 2
+                or any(not isinstance(x, str) or not x for x in pair)
+                or (sessions | lane_sessions) & pair
+            ):
                 raise PlanningCheckpointError("public generation and review sessions are not independent")
             sessions.update(pair)
             if any(proof[k] != receipt[k] for k in ("investigation_session_id", "synthesis_session_id")):
@@ -352,12 +437,31 @@ def _reviewed_origin(root: Path, criterion: Any, value: Any, store_type: Any, ex
                     refs.append({"path": str(target), "sha256": hashlib.sha256(owned_file(root, target)).hexdigest()})
             if observed != {"investigation", "synthesis"}:
                 raise PlanningCheckpointError("native public stage lacks both phases")
-        matches.append({"native_root": str(root), "references": refs, "sessions": sorted(sessions)})
+            for targets, session in _delivered_lane_records(root, receipt, stage):
+                if session in sessions or session in lane_sessions:
+                    raise PlanningCheckpointError("public supplement lane session is not independent")
+                lane_sessions.add(session)
+                lane_refs.extend(
+                    {"path": str(target), "sha256": hashlib.sha256(owned_file(root, target)).hexdigest()}
+                    for target in targets
+                )
+        proof = {"native_root": str(root), "references": refs, "sessions": sorted(sessions)}
+        if lane_refs:
+            # Version 2 provenance: lanes that delivered evidence are pinned
+            # and take part in every session independence check. A proof
+            # written before lanes were pinned lacks these keys.
+            proof["references"] = refs + lane_refs
+            proof["sessions"] = sorted(sessions | lane_sessions)
+            proof["lane_references"] = lane_refs
+            proof["lane_sessions"] = sorted(lane_sessions)
+        matches.append(proof)
     if len(matches) != 1:
         raise PlanningCheckpointError("native reviewed criterion origin is absent or ambiguous")
     return matches[0]
 
 
+# Upper bound accepted on a typed supplement gate's lane count.
+_PUBLIC_SUPPLEMENT_MAX_LANES = 8
 _PUBLIC_PENDING_STAGE = {
     "generation": "public-verification-ac1",
     "review": "public-verification-review-ac1",
@@ -687,7 +791,11 @@ class NativeStageRunner:
                         if hashlib.sha256(raw).hexdigest() != ref["sha256"]:
                             raise PlanningCheckpointError("reviewed native origin changed after checkpoint")
                     current = origin(value, Path(proof["native_root"]))
-                    if current != proof:
+                    # A checkpoint saved before fan-out lanes were pinned has
+                    # no lane keys; the lanes were just re-verified above.
+                    if current != proof and (
+                        "lane_references" in proof or legacy_lane_proof(current) != proof
+                    ):
                         raise PlanningCheckpointError("reviewed native origin no longer matches")
                 self.guard()
                 return value, {}
@@ -920,6 +1028,9 @@ class NativeStageRunner:
         phase = gate.phase
         if type(phase) is not str or phase not in _PUBLIC_PENDING_STAGE:
             return None
+        lanes = gate.lane_count
+        if type(lanes) is not int or not 1 <= lanes <= _PUBLIC_SUPPLEMENT_MAX_LANES:
+            return None
         snapshot = self.context.snapshot
         expected = PublicSupplementGate(
             criterion_id=criterion.id,
@@ -928,6 +1039,7 @@ class NativeStageRunner:
             snapshot_id=getattr(snapshot, "snapshot_id", None),
             manifest_hash=getattr(snapshot, "manifest_hash", None),
             child_token=id(child),
+            lane_count=lanes,
         )
         if gate != expected:
             return None
@@ -975,13 +1087,26 @@ class NativeStageRunner:
                       _PUBLIC_PENDING_STAGE["generation"] + "-synthesis")
         review = (_PUBLIC_PENDING_STAGE["review"] + "-investigation",
                   _PUBLIC_PENDING_STAGE["review"] + "-synthesis")
-        supplement = generation if record.phase == "generation" else review
-        stages = (
-            (*generation, *supplement, *review)
-            if record.phase == "generation"
-            else (*generation, *review, *supplement)
-        )
-        return project(stages[0], stages[1], following_stages=stages[2:]) is None
+        gate = getattr(record.error, "public_supplement_gate", None)
+        width = getattr(gate, "lane_count", 1)
+        if type(width) is not int or width < 1:
+            return False
+        own = generation if record.phase == "generation" else review
+        # The replay may fan out narrower than the gate, as the model narrows
+        # its own width against the same ledger; one lane is enough here.
+        for lanes in range(width, 0, -1):
+            supplement = (own[0],) * lanes + (own[1],)
+            stages = (
+                (*generation, *supplement, *review)
+                if record.phase == "generation"
+                else (*generation, *review, *supplement)
+            )
+            stop = project(stages[0], stages[1], following_stages=stages[2:])
+            if stop is None:
+                return True
+            if stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
+                return False
+        return False
 
     @classmethod
     def _public_unavailable_key(cls, inputs: dict) -> str:
