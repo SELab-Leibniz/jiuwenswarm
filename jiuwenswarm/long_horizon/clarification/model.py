@@ -720,25 +720,23 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             try:
                 admission.finish(ticket, status=status, detail=detail)
             except BaseException as finish_error:
-                # Only an authoritative call outcome (integrity, interrupt,
-                # owner stop, hard deadline, cancellation) outranks a ledger
-                # failure. A local optional skip or a success never hides it.
-                return_primary = in_flight is not None and (
-                    isinstance(in_flight, (SideCallIntegrityError, SideCallInterrupted, asyncio.CancelledError))
-                    or getattr(in_flight, "optional_stop", False)
-                    or getattr(in_flight, "hard_deadline", False)
-                )
-                if return_primary:
+                # The call's own failure stays authoritative over a ledger
+                # error, except a local optional skip: that would hide the
+                # ledger failure behind a quiet skip, so the ledger error wins.
+                if in_flight is not None and not isinstance(in_flight, _OptionalCallSkipped):
                     in_flight.add_note(f"admission finish also failed: {type(finish_error).__name__}")
-                # The native turn already ran; keep it reachable so the stage
-                # can still account its usage after a ledger failure.
-                remembered = locals().get("result")
-                if remembered is not None and getattr(finish_error, "result", None) is None:
-                    try:
-                        finish_error.result = remembered
-                    except AttributeError:
-                        pass
-                if not return_primary:
+                else:
+                    # The native turn already ran; keep it reachable so the
+                    # stage can still account its usage.
+                    remembered = locals().get("result")
+                    for source in (in_flight, getattr(in_flight, "__cause__", None)):
+                        if remembered is None:
+                            remembered = getattr(source, "result", None)
+                    if remembered is not None and getattr(finish_error, "result", None) is None:
+                        try:
+                            finish_error.result = remembered
+                        except AttributeError:
+                            pass
                     raise
 
     def _raise_optional_hard_stop(self, admission: Any, stage: str) -> None:
@@ -1926,16 +1924,10 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         if pair_stop is None:
                             lanes = tuple(candidates[:n])
                             break
-                        if type(pair_stop) is str and pair_stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
-                            # A hard limit does not shrink with the width, and
-                            # it is not a local capacity skip.
-                            hard = SideCallBudgetExhausted(
-                                f"optional {investigation_stage} projection: {pair_stop}"
-                            )
-                            hard.hard_deadline = True
-                            hard.stop_reason = pair_stop
-                            record_hard_stop_decision(hard)
-                            raise hard
+                        if isinstance(pair_stop, str) and pair_stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
+                            # A hard limit does not shrink with the width; the
+                            # shared check below raises it as a typed stop.
+                            break
                 elif following_stages and getattr(
                     admission, "supports_following_optional_projection", False,
                 ):
@@ -1969,7 +1961,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                 pair_stop = "role_budget_exhausted"
             elif remaining is not None and len(lanes) > 1:
                 lanes = tuple(candidates[:max(1, min(len(lanes), remaining - 1 - len(following_stages)))])
-            if type(pair_stop) is str and pair_stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
+            if isinstance(pair_stop, str) and pair_stop in {"trial_budget_exhausted", "window_budget_exhausted"}:
                 # Single-lane and pair-only projections meet the same hard
                 # deadline as the multi-lane loop; it is never a capacity skip.
                 hard = SideCallBudgetExhausted(f"optional {investigation_stage} projection: {pair_stop}")
