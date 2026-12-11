@@ -4056,7 +4056,11 @@ class LongHorizonBenchmark:
         p0 = progress.get("p0")
         if not isinstance(p0, dict) or p0.get("executed") is not True:
             return None
-        if p0.get("status") != "completed" or p0.get("stopped") is not None:
+        # A P0 author whose process ended without its own result still counts
+        # when its sealed draft changed; the S0 comparison below requires that.
+        if p0.get("status") not in ("completed", "spawn_failed", "output_missing", "timeout"):
+            return None
+        if p0.get("stopped") is not None:
             return None
         stages = self._stages(state)
         s0_record, p0_record = stages.get("s0"), stages.get("p0")
