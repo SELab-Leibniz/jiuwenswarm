@@ -1211,35 +1211,78 @@ async def test_a_closed_model_window_leaves_no_time_to_wait(
 # -- leftovers of the finished Worker turn inside its worktree --------------
 
 
-def _sleeper(cwd: Path) -> subprocess.Popen:
+def _sleeper(cwd: Path, *, marker: Path | None = None) -> subprocess.Popen:
+    from jiuwenswarm.long_horizon.worker import WORKER_WORKSPACE_ENV
+
+    environment = {key: value for key, value in os.environ.items() if key != WORKER_WORKSPACE_ENV}
+    if marker is not None:
+        environment[WORKER_WORKSPACE_ENV] = str(marker)
     return subprocess.Popen(
-        ["sleep", "60"], cwd=cwd, start_new_session=True,
+        ["sleep", "60"], cwd=cwd, env=environment, start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc cwd")
-def test_workdir_leftovers_stops_only_processes_inside_the_worktree(tmp_path):
+def _reap(*processes: subprocess.Popen) -> None:
+    for process in processes:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="reads /proc environ")
+
+
+@linux_only
+def test_workdir_leftovers_stops_only_the_workers_own_marked_processes(tmp_path):
     from jiuwenswarm.lh.reviewer_execution import terminate_workdir_leftovers
 
-    inside_dir = tmp_path / "worktree"
-    outside_dir = tmp_path / "elsewhere"
-    inside_dir.mkdir()
-    outside_dir.mkdir()
-    inside, outside = _sleeper(inside_dir), _sleeper(outside_dir)
+    worktree = tmp_path / "worktree"
+    other = tmp_path / "other-trial"
+    worktree.mkdir()
+    other.mkdir()
+    # A verifier reading the worktree: same cwd, no Worker marker.
+    reader = _sleeper(worktree)
+    # Another trial's Worker tool: marker for a different worktree.
+    foreign = _sleeper(other, marker=other)
+    # One process group holding a marked leftover and an unmarked sibling.
+    from jiuwenswarm.long_horizon.worker import WORKER_WORKSPACE_ENV
+
+    group = subprocess.Popen(
+        ["sh", "-c", f'{WORKER_WORKSPACE_ENV}="$1" sleep 60 & echo $!; exec sleep 60', "sh", str(worktree)],
+        cwd=worktree, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True,
+        env={k: v for k, v in os.environ.items() if k != WORKER_WORKSPACE_ENV},
+    )
+    leftover_pid = int(group.stdout.readline())
+    sibling = group
     try:
-        stopped = terminate_workdir_leftovers(inside_dir)
-        assert inside.pid in stopped
-        assert inside.wait(timeout=5) is not None
-        assert outside.poll() is None
+        stopped = terminate_workdir_leftovers(worktree)
+        assert stopped == {leftover_pid}
+        assert reader.poll() is None and foreign.poll() is None and sibling.poll() is None
     finally:
-        for process in (inside, outside):
-            if process.poll() is None:
-                process.kill()
-            process.wait()
+        try:
+            os.kill(leftover_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        _reap(reader, foreign, sibling)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc cwd")
+@linux_only
+def test_workdir_leftovers_signal_nothing_once_permission_is_gone(tmp_path):
+    from jiuwenswarm.lh.reviewer_execution import terminate_workdir_leftovers
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    leftover = _sleeper(worktree, marker=worktree)
+    try:
+        assert terminate_workdir_leftovers(worktree, allowed=lambda: False) == set()
+        assert leftover.poll() is None
+    finally:
+        _reap(leftover)
+
+
+@linux_only
 def test_orphaned_test_runner_in_the_worktree_no_longer_drops_the_draft(entry, fast_wait, monkeypatch):
     from jiuwenswarm.lh import reviewer_execution
 
@@ -1247,12 +1290,12 @@ def test_orphaned_test_runner_in_the_worktree_no_longer_drops_the_draft(entry, f
     entry.runtime.save_admission_allowance = lambda: 30.0
     handle = entry.draft()
     # A killed Worker left a test runner in its worktree; that runner holds the pressure.
-    runner = _sleeper(handle.workdir)
+    runner = _sleeper(handle.workdir, marker=Path(handle.workdir).absolute())
     entry.cgroup.pressure()
     real = reviewer_execution.terminate_workdir_leftovers
 
-    def stop_and_release(workdir):
-        stopped = real(workdir)
+    def stop_and_release(workdir, **named):
+        stopped = real(workdir, **named)
         if runner.pid in stopped:
             entry.cgroup.calm()
         return stopped
@@ -1261,9 +1304,7 @@ def test_orphaned_test_runner_in_the_worktree_no_longer_drops_the_draft(entry, f
     try:
         state = entry.save(handle)
     finally:
-        if runner.poll() is None:
-            runner.kill()
-        runner.wait()
+        _reap(runner)
 
     assert entry.sealed_source(state) == RETRY_SOURCE
     assert entry.core_saves == [handle.operation_id]
@@ -1272,7 +1313,7 @@ def test_orphaned_test_runner_in_the_worktree_no_longer_drops_the_draft(entry, f
     assert _archive_events(entry.archive, "memory_pressure") == []
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc cwd")
+@linux_only
 def test_pressure_not_held_by_worktree_leftovers_still_refuses(entry, fast_wait):
     fast_wait(limit=0.2)
     entry.runtime.save_admission_allowance = lambda: 30.0
@@ -1286,3 +1327,42 @@ def test_pressure_not_held_by_worktree_leftovers_still_refuses(entry, fast_wait)
     [stopped] = _archive_events(entry.archive, "save_admission_leftovers_stopped")
     assert stopped["pids"] == []
     assert len(entry.waits()) == 1
+
+
+@linux_only
+def test_a_withdrawn_wait_never_stops_worktree_processes(entry, fast_wait):
+    fast_wait(limit=0.2)
+    entry.runtime.save_admission_allowance = lambda: 0.0
+    handle = entry.draft()
+    runner = _sleeper(handle.workdir, marker=Path(handle.workdir).absolute())
+    entry.cgroup.pressure()
+    try:
+        with pytest.raises(ControllerMemoryPressure):
+            entry.save(handle)
+        assert runner.poll() is None
+    finally:
+        _reap(runner)
+    assert _archive_events(entry.archive, "save_admission_leftovers_stopped") == []
+
+
+@linux_only
+def test_a_wait_that_ended_without_running_out_of_time_never_stops_worktree_processes(
+    entry, fast_wait, monkeypatch
+):
+    fast_wait(limit=0.2)
+    entry.runtime.save_admission_allowance = lambda: 30.0
+    handle = entry.draft()
+    runner = _sleeper(handle.workdir, marker=Path(handle.workdir).absolute())
+    entry.cgroup.pressure()
+
+    def unassessable(refusal, **named):
+        return {"schema": checkpoint_guard.SAVE_ADMISSION_SCHEMA, "status": "refused", "reason": "unassessable"}
+
+    monkeypatch.setattr(candidate_artifacts, "wait_for_save_admission", unassessable)
+    try:
+        with pytest.raises(ControllerMemoryPressure):
+            entry.save(handle)
+        assert runner.poll() is None
+    finally:
+        _reap(runner)
+    assert _archive_events(entry.archive, "save_admission_leftovers_stopped") == []
