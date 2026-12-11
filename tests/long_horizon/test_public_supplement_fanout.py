@@ -226,11 +226,11 @@ def budget_admission(tmp_path, limit):
     return budget, PublicRepairCap(inner, SideCallBudgetExhausted, attempts=3)
 
 
-def fitting_limit(lanes: int) -> int:
+def fitting_limit(lanes: int, scratch: Path) -> int:
     """Smallest role limit whose projection fits ``lanes`` lanes, found on a fresh ledger."""
     for limit in range(4, 30):
         budget = BenchBudget(
-            Path(f"/tmp/fan-probe-{time.monotonic_ns()}"),
+            scratch / f"probe-{limit}",
             BenchConfig(task_id="fan", trial_id="t", budget_seconds=600, max_role_calls=limit),
             "work",
         )
@@ -256,7 +256,7 @@ def test_projection_narrows_width_so_the_synthesis_keeps_its_slot(triple, tmp_pa
     _, snapshot = triple
     workspace = snapshot_workspace(snapshot)
     worker = FanWorker(workspace, synthesis=[unavailable(), payload("python3 -m pytest tests/a.py")])
-    limit = fitting_limit(2)
+    limit = fitting_limit(2, tmp_path)
     _budget, admission = budget_admission(tmp_path, limit)
     output = tmp_path / "model"
     value, _usage = run_model(snapshot, worker, output, admission=admission)
