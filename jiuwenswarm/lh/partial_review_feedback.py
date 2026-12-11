@@ -119,6 +119,14 @@ _RESTORED_ENTRIES = 20
 REPEATED_FAILURES = ("reproduced", "inconsistent")
 # No draft can be called verified while one of these remains.
 UNVERIFIED_CLASSES = ("environment", "unknown", "method_pending", "not_run", "unreliable")
+# A draft that passes most of its reviewed checks, has no failure a turn can act
+# on and leaves only a few checks without test evidence gets one self-check turn
+# per Work. Its draft is taken only when it passes a check the kept draft could
+# not verify and loses no check that passes.
+SELF_CHECK = "self_check"
+SELF_CHECK_MIN_PASSED_SHARE = 0.75
+SELF_CHECK_MAX_UNVERIFIED = 4
+SELF_CHECK_CLASSES = ("environment", "unknown")
 STOPS = frozenset(
     {
         "all_reviewed_checks_passed",
@@ -820,6 +828,116 @@ def decide(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     return {"selected": True, "reason": "repaired", "fixed": fixed, "lost": lost}
 
 
+def decide_self_check(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Judge the draft of a self-check turn against the kept draft.
+
+    It is chosen only when a check the kept draft could not verify now passes
+    in every run and no check that passed before does anything else.
+    """
+    earlier, later = before.get("checks", {}), after.get("checks", {})
+    if before.get("check_scope") != after.get("check_scope") or set(earlier) != set(later):
+        return {"selected": False, "reason": "not_comparable", "fixed": [], "lost": []}
+    lost = sorted(
+        name for name, row in earlier.items() if row.get("class") == "passed" and later[name].get("class") != "passed"
+    )
+    fixed = sorted(
+        name
+        for name, row in earlier.items()
+        if row.get("class") in SELF_CHECK_CLASSES and later[name].get("class") == "passed"
+    )
+    if after.get("unavailable"):
+        return {"selected": False, "reason": "observation_incomplete", "fixed": fixed, "lost": lost}
+    if lost:
+        return {"selected": False, "reason": "regressed", "fixed": fixed, "lost": lost}
+    if not fixed:
+        return {"selected": False, "reason": "not_resolved", "fixed": fixed, "lost": lost}
+    return {"selected": True, "reason": "resolved", "fixed": fixed, "lost": lost}
+
+
+def self_check_eligible(marker: dict[str, Any], observation: dict[str, Any], names: list[str]) -> bool:
+    """Whether a draft blocked only by a few unverified checks earns its one self-check turn."""
+    if any(isinstance(row, dict) and row.get("kind") == SELF_CHECK for row in marker.get("rounds", ())):
+        return False
+    if observation.get("unavailable") or not names:
+        return False
+    tally = counts(observation)
+    unverified = sum(tally[label] for label in SELF_CHECK_CLASSES)
+    # A command whose tool this environment lacks says nothing a draft can change.
+    actionable = [
+        row for row in observation.get("checks", {}).values()
+        if isinstance(row, dict) and row.get("class") in SELF_CHECK_CLASSES
+        and not any(
+            isinstance(run, dict)
+            and (isinstance(run.get("method_prerequisite"), dict) or isinstance(run.get("dependency_prerequisite"), dict))
+            for run in row.get("runs", ())
+        )
+    ]
+    others = sum(tally[label] for label in UNVERIFIED_CLASSES if label not in SELF_CHECK_CLASSES)
+    return (
+        not any(tally[label] for label in REPEATED_FAILURES)
+        and others == 0
+        and 0 < unverified <= SELF_CHECK_MAX_UNVERIFIED
+        and bool(actionable)
+        and tally["passed"] >= SELF_CHECK_MIN_PASSED_SHARE * len(names)
+    )
+
+
+def self_check_prompt(state: Any, marker: dict[str, Any], observation: dict[str, Any]) -> str:
+    """The self-check turn: the original task, the passing checks, and what the unverified ones printed."""
+    review = marker.get("review", {})
+    checks = observation.get("checks", {})
+    definitions = {row["name"]: row for row in state.checks}
+
+    def command_of(name: str) -> object:
+        command = definitions.get(name, {}).get("command")
+        return diagnosis.redact(command) if isinstance(command, str) else command
+
+    passed = sorted(name for name, row in checks.items() if row.get("class") == "passed")
+    unverified = []
+    for name, row in sorted(checks.items()):
+        if row.get("class") not in SELF_CHECK_CLASSES:
+            continue
+        runs = row.get("runs", [])
+        last = next((run for run in reversed(runs) if "stdout_tail" in run or "stderr_tail" in run), None)
+        evidence = next((run.get("evidence") for run in runs if isinstance(run.get("evidence"), dict)), {})
+        unverified.append(
+            {
+                "name": name,
+                "command": command_of(name),
+                "class": row.get("class"),
+                "runs": [run.get("result") for run in runs],
+                **({"exit_code": last.get("exit_code")} if last is not None else {}),
+                **({"stdout_tail": last.get("stdout_tail", "")} if last is not None else {}),
+                **({"stderr_tail": last.get("stderr_tail", "")} if last is not None else {}),
+                **({"first_cause": evidence.get("first_cause")} if evidence.get("first_cause") else {}),
+            }
+        )
+    lines = [
+        "Continue the fixed benchmark task in this isolated checkout. Preserve the useful work of your saved draft.",
+        "The public review of this task closed before every acceptance criterion had been reviewed, so the "
+        f"registered checks below cover only {review.get('reviewed_count')} of {review.get('required_count')} "
+        "criteria. No registered check fails on your saved draft in a way that repeats, but the checks listed as "
+        "unverified ran without evidence that a test or an assertion executed, so the behavior they cover is not "
+        "known to work.",
+        "Self-check your draft against the original requirement. For each unverified check, run its command in "
+        "this checkout, establish why it shows no executed test (a test file or export your draft does not "
+        "provide, a runner that does not find the tests, a module that fails to load, or a missing tool), and "
+        "complete or repair what your implementation is responsible for. Re-read the original requirement and "
+        "complete any part of it your draft does not yet implement.",
+        "Keep every check that passes passing: a draft that breaks one of them is not delivered. Do not edit or "
+        "remove a registered check, do not weaken the task, and do not change working behavior on account of a "
+        "missing tool alone. No interactive user is available. Keep all changes in this checkout.",
+        "",
+        f"Original requirement:\n{json.dumps(state.contract, ensure_ascii=False, indent=2)}",
+        f"Explicit constraints:\n{json.dumps(list(state.constraints), ensure_ascii=False)}",
+        f"Registered checks that passed in every run:\n{json.dumps(passed, ensure_ascii=False)}",
+        f"Unverified checks:\n{json.dumps(unverified, ensure_ascii=False, indent=2)}",
+        "",
+        build_runtime_handoff_instructions(),
+    ]
+    return "\n".join(lines) + worker_evidence_guidance()
+
+
 def follow_up(record: dict[str, Any], scope: str, candidate: Any) -> dict[str, Any] | None:
     """The rejected draft of a finished turn, when it has earned one more turn from there.
 
@@ -1438,7 +1556,7 @@ class _Stage:
                         ),
                     }
         checks = {}
-        quoted = 0
+        quoted = unverified_quoted = 0
         for name in self.names:
             entries = per_check[name]
             label = _classify(entries, required)
@@ -1464,6 +1582,15 @@ class _Stage:
             if label in REPEATED_FAILURES and quoted < MAX_QUOTED_FAILURES:
                 quoted += 1
                 kept = entries[-1:] if label == "reproduced" else entries
+            elif label in SELF_CHECK_CLASSES and unverified_quoted < SELF_CHECK_MAX_UNVERIFIED:
+                # What an unverified check printed is what a self-check turn is shown.
+                last = entries[-1] if entries else None
+                row = row_of.get((name, last["run"])) if last is not None else None
+                if row is not None:
+                    unverified_quoted += 1
+                    last.setdefault("stdout_tail", _tail(diagnosis.redact(row.get("stdout_tail"))))
+                    last.setdefault("stderr_tail", _tail(diagnosis.redact(row.get("stderr_tail"))))
+                    kept = [last]
             for entry in entries:
                 if not any(entry is row for row in kept):
                     entry.pop("stdout_tail", None)
@@ -2121,10 +2248,15 @@ class _Stage:
 
     def _round(
         self, state: Any, marker: dict[str, Any], basis: str, observation: dict[str, Any], deadline: float,
-        *, evidence: str, follow: dict[str, Any] | None = None,
+        *, evidence: str, follow: dict[str, Any] | None = None, kind: str | None = None,
     ) -> tuple[Any, bool, str | None]:
         controller, runtime, budget = self.controller, self.runtime, self.budget
-        prompt = feedback_prompt(state, marker, observation, follow)
+        if kind == SELF_CHECK:
+            prompt = self_check_prompt(state, marker, observation)
+            handed_classes: tuple[str, ...] = SELF_CHECK_CLASSES
+        else:
+            prompt = feedback_prompt(state, marker, observation, follow)
+            handed_classes = REPEATED_FAILURES
         record: dict[str, Any] = {
             "round": len(marker["rounds"]) + 1,
             "admission_id": uuid.uuid4().hex,
@@ -2140,8 +2272,9 @@ class _Stage:
             "feedback_checks": {
                 name: row.get("class")
                 for name, row in sorted(observation["checks"].items())
-                if row.get("class") in REPEATED_FAILURES
+                if row.get("class") in handed_classes
             },
+            **({"kind": kind} if kind is not None else {}),
             "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
             "deadline_unix": deadline,
         }
@@ -2255,7 +2388,8 @@ class _Stage:
             observation = None
         else:
             state, observation = self._observe(state, confirm_passes=True)
-            decision = decide(before, observation)
+            judge = decide_self_check if record.get("kind") == SELF_CHECK else decide
+            decision = judge(before, observation)
         # The delivery is judged against the selected draft. Progress is a check
         # this turn was handed, failing in every run of the draft it started
         # from, that passes in every run now.
@@ -2394,6 +2528,12 @@ class _Stage:
                     state, retested = self._environment_retest(state, marker, observation)
                     if retested:
                         continue
+                    if self_check_eligible(marker, observation, self.names):
+                        state, ran, chosen = self._self_check(state, marker, observation)
+                        if ran:
+                            turns += 1
+                        if chosen:
+                            continue
                 return self._finish(state, marker, stop), turns
             failures = sorted(
                 # A failure that repeats itself is identified by what it
@@ -2433,6 +2573,31 @@ class _Stage:
             if not chosen and follow is None:
                 return self._finish(state, marker, marker["rounds"][-1].get("reason", "unknown")), turns
 
+    def _self_check(
+        self, state: Any, marker: dict[str, Any], observation: dict[str, Any],
+    ) -> tuple[Any, bool, bool]:
+        """One self-check turn on a draft blocked only by a few unverified checks.
+
+        Returns the state, whether the turn ran and whether its draft was chosen.
+        A refused or rejected turn leaves the kept draft selected, and the stage
+        ends the way it would have without the turn.
+        """
+        selected = marker["selected"]
+        refusal, deadline = self._admission(observation)
+        if refusal is not None or not self._retain(state, selected):
+            marker["self_check"] = {"status": "not_attempted", "reason": refusal or "round_not_started"}
+            return state, False, False
+        basis = _digest([state.work_id, selected["candidate_tree"], self.scope, SELF_CHECK])
+        state, ran, refusal = self._round(
+            state, marker, basis, observation, deadline, evidence=_digest([self.scope, SELF_CHECK]), kind=SELF_CHECK
+        )
+        if not ran:
+            marker["self_check"] = {"status": "not_attempted", "reason": refusal or "round_not_started"}
+            return state, False, False
+        state, chosen = self._settle(state, marker)
+        marker["self_check"] = {"status": "selected" if chosen else "kept", "reason": marker["rounds"][-1].get("reason")}
+        return state, True, chosen
+
     def resume(self, state: Any) -> tuple[Any, bool]:
         """Settle what an earlier invocation left; no review and no author is needed for it."""
         marker = self.marker
@@ -2465,6 +2630,8 @@ class _Stage:
             if chosen:
                 # The saved draft is the selected one now: the Work continues like any other.
                 return state, False
+            if rounds[-1].get("kind") == SELF_CHECK:
+                return self._finish(state, marker, "verification_blocked"), True
             return self._finish(state, marker, rounds[-1].get("reason", "unknown")), True
         # An earlier invocation kept the draft before the current one. The
         # current candidate is not judged again and nothing is built on it.
