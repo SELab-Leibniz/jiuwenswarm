@@ -339,6 +339,10 @@ class Script:
     extra_checks: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Criteria whose check generation fails to execute: the native call raises a worker execution error.
     failing_generators: tuple[str, ...] = ()
+    # Criteria whose reviewed check is never readable, so their own repair turns run out.
+    unrepairable: tuple[str, ...] = ()
+    # Criteria whose check generation starts only after those repair turns are all spent.
+    after_repairs_spent: tuple[str, ...] = ()
     # What a criterion's verification returns once a repair turn asked to repair its rejected reply.
     repaired_checks: dict[str, str] = field(default_factory=dict)
     # Supplemental commands the scripted check method offers when it is asked to
@@ -737,7 +741,7 @@ class ScriptedNative:
         if criterion == UNOBSERVABLE or criterion in script.without_method:
             # Close the review only after every other criterion left its reviewed checkpoint.
             waited_until = time.monotonic() + 120
-            expected = len([name for name in script.reviewed if name not in script.failing_generators])
+            expected = len([name for name in script.reviewed if name not in script.failing_generators and name not in script.unrepairable])
             while self._reviewed_rows(output) < expected:
                 assert time.monotonic() < waited_until, "the other criteria were never reviewed"
                 await asyncio.sleep(0.02)
@@ -761,6 +765,13 @@ class ScriptedNative:
                      "checks": []}
                 ),
             )
+        if criterion in script.after_repairs_spent and "-review-" not in stage:
+            waited_until = time.monotonic() + 120
+            while len(self.repair_prompts) < 5 * len(script.unrepairable):
+                assert time.monotonic() < waited_until, "the repair turns were never spent"
+                await asyncio.sleep(0.02)
+            # Let the spent criterion's last reply be rejected first.
+            await asyncio.sleep(0.5)
         if script.failing_generators and self._generator_failed is None:
             self._generator_failed = asyncio.Event()
         if criterion in script.failing_generators and "-review-" not in stage:

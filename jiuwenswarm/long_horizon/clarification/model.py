@@ -2485,6 +2485,8 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         stop = SideCallBudgetExhausted(
                             "Public verifier repair budget exhausted; preserve reviewed criteria and continue "
                             f"this stage from {receipt_name}: {exc}", result=result, output_dir=self.output_dir)
+                        # Only this criterion's own repair turns are spent.
+                        stop.public_criterion_local = True
                         self._preserve_failure(stop, lambda: self._record(f"rejected-{synthesis_stage}-{sequence:04d}.json", rejection))
                         raise stop from exc
                     self._record(f"rejected-{synthesis_stage}-{sequence:04d}.json", rejection)
@@ -2517,6 +2519,8 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                         stop = SideCallBudgetExhausted(
                             "Public verifier repair budget exhausted; preserve reviewed criteria and continue "
                             f"this stage from {receipt_name}: {exc}", result=result, output_dir=self.output_dir)
+                        # Only this criterion's own repair turns are spent.
+                        stop.public_criterion_local = True
                         self._preserve_failure(stop, lambda: self._record(f"rejected-{synthesis_stage}-{sequence:04d}.json", rejection))
                         raise stop from exc
                     self._record(f"rejected-{synthesis_stage}-{sequence:04d}.json", rejection)
