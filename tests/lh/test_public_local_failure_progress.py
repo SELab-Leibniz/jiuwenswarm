@@ -766,3 +766,57 @@ def test_a_successful_retry_keeps_the_failed_attempts_usage(tmp_path, git_repo_f
     # holds its four retried calls and the investigation of the failed attempt.
     assert seen["ac1_input_tokens"] == len(ORDINARY) + 1
     assert joined(seen)
+
+
+class _Projection:
+    """An admission whose projection answers for one deadline and records each stage plan."""
+
+    supports_following_optional_projection = True
+
+    def __init__(self, deadline: float, now: float, *, stop: BaseException | None = None) -> None:
+        self.deadline, self.now, self.stop = deadline, now, stop
+        self.plans: list[tuple[str, ...]] = []
+
+    def raise_if_optional_stopped(self, stage: str) -> None:
+        if self.stop is not None:
+            raise self.stop
+
+    def optional_pair_stop(self, first: str, second: str, *, following_stages=()) -> str | None:
+        self.plans.append((first, second, *following_stages))
+        return None if self.now < self.deadline else "window_budget_exhausted"
+
+
+def _retry_runner(context_admission: _Projection, now: float, ceiling: float) -> SimpleNamespace:
+    from jiuwenswarm.lh.plugins.native_checkpoint import NativeStageRunner
+
+    runner = SimpleNamespace(
+        guard=lambda: None,
+        active_deadline=ceiling,
+        clock=lambda: now,
+        context=SimpleNamespace(admission=context_admission),
+    )
+    return lambda child: NativeStageRunner._native_retry_allowed(runner, child)
+
+
+def test_a_retry_is_projected_in_the_extended_review_window():
+    # The original soft deadline 100 has passed at 110; the review was extended to 200.
+    soft, review = _Projection(100.0, 110.0), _Projection(200.0, 110.0)
+    allowed = _retry_runner(soft, 110.0, 200.0)
+    assert allowed(SimpleNamespace(side_call_admission=review)) is True
+    assert review.plans == [(
+        "public-verification-ac1-investigation", "public-verification-ac1-synthesis",
+        "public-verification-review-ac1-investigation", "public-verification-review-ac1-synthesis",
+    )]
+    assert soft.plans == []
+    # Without a failed child the planning admission still decides, as before.
+    assert allowed(None) is False
+
+
+def test_a_hard_stop_of_the_review_window_propagates_from_the_retry_check():
+    stopped = SideCallBudgetExhausted("trial budget exhausted")
+    review = _Projection(200.0, 110.0, stop=stopped)
+    allowed = _retry_runner(_Projection(100.0, 110.0), 110.0, 200.0)
+    with pytest.raises(SideCallBudgetExhausted) as raised:
+        allowed(SimpleNamespace(side_call_admission=review))
+    assert raised.value is stopped
+    assert review.plans == []
