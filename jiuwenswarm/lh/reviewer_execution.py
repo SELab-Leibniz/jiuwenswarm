@@ -1747,7 +1747,12 @@ def _root_fingerprint(root: Path) -> str:
     snapshot = SimpleNamespace(
         roots=(SimpleNamespace(view_root=str(Path(root).expanduser().absolute())),)
     )
-    return view_identity(snapshot, ignore_git_index=False)
+    # Raw .git/index bytes are Git's stat cache: any read-only `git status`
+    # or `git diff` by the controller or a later turn may rewrite them without
+    # changing tracked content, HEAD, refs or the worktree. Hashing them made
+    # benign post-recovery Git reads look like tampering. Every other .git
+    # entry and all source bytes stay in the guard.
+    return view_identity(snapshot, ignore_git_index=True)
 
 
 def _fingerprints_for_roots(roots: Iterable[Path]) -> tuple[tuple[str, str], ...]:
