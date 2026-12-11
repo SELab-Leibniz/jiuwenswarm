@@ -129,3 +129,12 @@ def test_eligibility_and_decision_rules():
     lost = _observation(a="unknown", b="passed", c="passed", d="passed", e="passed")
     assert feedback.decide_self_check(ok, lost)["reason"] == "regressed"
     assert feedback.decide_self_check(ok, ok)["reason"] == "not_resolved"
+
+
+def test_a_missing_tool_alone_earns_no_self_check():
+    names = ["a", "b", "c", "d"]
+    witnessed = _observation(a="passed", b="passed", c="passed", d="environment")
+    witnessed["checks"]["d"]["runs"] = [{"method_prerequisite": {"kind": "tool_lookup", "value": "x"}}]
+    assert not feedback.self_check_eligible({"rounds": []}, witnessed, names)
+    witnessed["checks"]["d"]["runs"] = [{"result": "environment"}]
+    assert feedback.self_check_eligible({"rounds": []}, witnessed, names)

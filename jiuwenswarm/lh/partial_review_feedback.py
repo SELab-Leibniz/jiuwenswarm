@@ -862,11 +862,22 @@ def self_check_eligible(marker: dict[str, Any], observation: dict[str, Any], nam
         return False
     tally = counts(observation)
     unverified = sum(tally[label] for label in SELF_CHECK_CLASSES)
+    # A command whose tool this environment lacks says nothing a draft can change.
+    actionable = [
+        row for row in observation.get("checks", {}).values()
+        if isinstance(row, dict) and row.get("class") in SELF_CHECK_CLASSES
+        and not any(
+            isinstance(run, dict)
+            and (isinstance(run.get("method_prerequisite"), dict) or isinstance(run.get("dependency_prerequisite"), dict))
+            for run in row.get("runs", ())
+        )
+    ]
     others = sum(tally[label] for label in UNVERIFIED_CLASSES if label not in SELF_CHECK_CLASSES)
     return (
         not any(tally[label] for label in REPEATED_FAILURES)
         and others == 0
         and 0 < unverified <= SELF_CHECK_MAX_UNVERIFIED
+        and bool(actionable)
         and tally["passed"] >= SELF_CHECK_MIN_PASSED_SHARE * len(names)
     )
 
