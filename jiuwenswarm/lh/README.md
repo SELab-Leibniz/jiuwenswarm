@@ -220,10 +220,15 @@ arena 中所有外层 `node_modules`。pnpm 工程只有每个 root 都具备被
 入库 `package.json`（入库 `pnpm-workspace.yaml`）的工作区，根 `node_modules` 必须是纯虚拟 store（只有
 `.modules.yaml`、`.pnpm`、`.pnpm-workspace-state-v1.json`），其余每个根都是 importer；importer 链接、store 包及其依赖
 链接、`.modules.yaml` 记录的私有提升链接和每个 `.bin` shim 都由锁文件与 pnpm 10 的 store 命名推出并与磁盘核对。
+npm 别名（位置名与条目 `name` 不同，说明符为 `npm:<真名>@<范围>`）按真名和范围核对；npm 自己容忍的 peer 边
+（找不到落点或版本不满足范围）只记录，落点存在时仍要求版本等于锁文件；workspace 包提供的命令其构建未产生文件时可以
+没有 `.bin` 项；同一层有多个直接子包提供同名命令时，链接逐字指向其中任一个即可，指向更深层的包仍拒绝；`node_modules`
+顶层以 `.` 开头的目录（运行器缓存，没有包名以 `.` 开头）照常复制并监控，以 `.` 开头的文件仍算遮蔽。
 pnpm 用哈希缩短的 store 名、推不出的别名、固定语法（精确版本、`^`、`~`、比较符、交集、`||`、`x`/`*`、连字符区间；
-从不调用项目自己的 `semver`）之外的范围，以及 `NODE_PATH` 指向已捕获根之外的 pnpm shim，都在支持范围之外。
-此前已支持的布局中，这些解析结论只记录（`resolution_warnings`）不拒绝，只有锁文件声明的 workspace 链接执行新的链接
-契约。将被材料化的每个路径都必须被入库的 `.gitignore` 忽略（一次批量 `check-ignore --stdin -z -v -n`；匹配规则是
+从不调用项目自己的 `semver`）之外的范围，以及写了绝对 `NODE_PATH` 的 pnpm 10 shim（`pnpm_shim_absolute_node_path`：
+它指向调用方原始的树，不在检出内、也不受监控），都在支持范围之外。
+此前已支持的布局中，这些解析结论只记录（`resolution_warnings`，peer 警告在所有布局都记于此）不拒绝，只有锁文件声明的
+workspace 链接执行新的链接契约。将被材料化的每个路径都必须被入库的 `.gitignore` 忽略（一次批量 `check-ignore --stdin -z -v -n`；匹配规则是
 取反规则即「未忽略」，`info/exclude` 和用户级 excludes 不是合法来源）。否则整组拒绝，任何角色都不会获得工具。接受的 root 会移入控制器私有存储，仅在对应 P0/P1
 调用期间私有复制到该 writer checkout，并在 Core 捕获候选前删除。捕获被跳过时会保留调用方受跟踪文件；
 仅角色本地的依赖副本是可选的，调用方原始 checkout 不会被修改。依赖清单以紧凑 JSON 写入，写入前就按读取上限
@@ -337,11 +342,14 @@ mtime）。每条派生检查结束时及下一条派生检查开始前逐项比
 进入布局检查之前，先对选项副本执行控制器完整的 `BenchmarkArguments` / `BenchConfig` 校验（不建目录、不写任务文件）。
 预检读的是调用方 HEAD，而 LH 实际从工作区副本新建的 S0 出发，所以可能路由的结论还要证明两边一致，否则判为
 `inspection_failed`（`worktree_diverges`）：工作区是仓库根；一次读出的全部 Git 配置记录中 `core.autocrlf` 只能为
-`false`，没有 `core.eol`、`core.excludesFile`、`core.attributesFile`、`attr.tree`、`init.templateDir`、`include.*`、
-`includeIf.*`，用户级 ignore/attributes 与仓库 `info/exclude`、`info/attributes` 没有有效规则；manifest、锁文件、
+`false`，没有 `core.eol`、`core.attributesFile`、`attr.tree`、`init.templateDir`、`include.*`、
+`includeIf.*`，用户级 attributes 与仓库 `info/attributes` 没有有效规则；manifest、锁文件、
 `.gitignore`、`.gitattributes` 在磁盘（不运行 clean 过滤器的 blob）、索引与 HEAD 三处相同；依赖根下没有索引条目；
-磁盘上未入库的 manifest/锁文件与依赖根下的全部文件都被入库且未改动的 `.gitignore` 忽略；忽略与属性的答案在
-`core.ignoreCase` 为 true/false 时相同，且这些入库文件没有转换属性。
+磁盘上未入库的 manifest/锁文件与依赖根下的全部文件都被忽略；只靠 `info/exclude` 或用户级 excludes 才被忽略、因而新仓库的
+`git add -A` 会多收录的文件（只用入库 `.gitignore` 的 `ls-files --others` 减去调用方视角的结果）不在依赖根下，也不是
+manifest、npm/pnpm 锁文件、workspace 文件或规则文件（其他包管理器的锁文件只会让捕获更倾向拒绝，允许）；忽略与属性的
+答案在 `core.ignoreCase` 为 true/false 时相同；这些入库文件没有 `filter`、`ident`、`working-tree-encoding`，带 `text`、
+`eol`、`crlf` 的文件磁盘字节里没有 CR（入库时只把 CRLF 规范成 LF，没有 CR 就是恒等）。
 
 预检耗时计入同一预算。路由时先写一条 `lh.routed` 事件（封闭字段 `decision`、`stage`、`status`、`reason_code`、
 `layout`、`roots_count`、`controller_rev`），stderr 另留一行说明，然后在同一 JSONL 流中运行普通单次运行；其主截止为

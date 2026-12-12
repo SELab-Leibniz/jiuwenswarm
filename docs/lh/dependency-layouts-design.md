@@ -1,9 +1,73 @@
 # Hosted dependency capture：多 npm 根与未入库 lock 的设计（#93）
 
-状态：调查与设计（rev 10），未改产品代码。**gpt-6.3-astra 第 10 轮复审结论：Approve with changes，阻塞项 0；
+状态：调查与设计（rev 11：阶段 0、1 已实现，本版补实现反馈，待复审）。**gpt-6.3-astra 第 10 轮复审结论：Approve with changes，阻塞项 0；
 阶段 0、1 可以按本版进入实施，剩余 8 个非阻塞项在实施评审中处理（`lh-review/codex-review-rev10-astra63.md`）。**基线：`research/lh-dependency-layouts` @ `2e47cb5f6`。
 对应 issue：SELab-Leibniz/long-horizon-controller#93。本设计是 #93 的**部分修复**：阶段 1 的 4 题、阶段 2 的 4 题为目标，
 它们都要先通过完整资格检查和真实镜像验证才算「接住」；另 2 题需单独开关评审，2 题继续路由并单独跟踪。
+
+## rev 11 相对 rev 10 的变化：实现反馈（待 Codex 复审）
+
+阶段 0、1 实现后（`eb83cb9b`），在 14 题的真实 DeepSWE 镜像里对 `/app` 副本跑捕获与预检（探针 `lh-review/probes/p93c.py`、
+`p93d.py`、`p93e.py`）：kea、koota（旧 pnpm）`ready`，katex、sql-formatter 按 `foreign_lock` 路由，testem ×2 按
+`npm_untracked_lock` 路由，与设计一致；其余题暴露了 8 处与真实树不符的判据。本版只改这 8 处语义，逐条说明为什么不削弱
+评审已确认的安全目标。每处都有正反例测试（`tests/lh/test_dependency_preflight.py`、`test_dependency_layouts.py`、
+`test_dependency_handoff_phase1.py`），变异脚本 `mutations-deps93-phase1.sh` 增加对应变异。
+
+**A. 预检一致性（§4.2 前提 4）。** 下面两处是回归：这几题在 `2e47cb5f6` 会路由，阶段 0 后判 `worktree_diverges` 不路由，
+会在 LH 下无依赖地运行。
+
+1. **换行属性（meriyah、ink-grid）。** 仓库入库 `* text=auto eol=lf`（极常见），rev 10 把 `text`/`eol` 一律视为转换属性。
+   改为：`filter`、`ident`、`working-tree-encoding` 照旧判不一致；只涉及 `text`、`eol`、`crlf` 的文件，若磁盘字节中**没有 CR**
+   则一致，含 CR 仍不一致。理由：`core.autocrlf` 已限定为未设置或 `false`、`core.eol` 不能设置，此时入库侧（clean）对这三个属性
+   唯一的作用是把 CRLF 规范成 LF；没有 CR 的字节入库后就是原字节，`--no-filters` 的原始比较仍然成立，S0 中的 blob 与预检读到的
+   HEAD blob 相同。两种大小写语义下属性必须相同的要求不变。
+2. **`info/exclude` 与用户级 excludes（delegation）。** 镜像向 `info/exclude` 写入了 `backend/bun.lock`、`frontend/bun.lock`。
+   rev 10 只要这些文件有有效规则就判不一致；改为直接计算「S0 会多收录的文件」：
+   `git -c core.excludesFile=/dev/null ls-files -z --others --exclude-per-directory=.gitignore`（只用入库的 per-directory 规则，
+   即 S0 的 `git add -A` 视角；不计用户级 excludes 只会让集合更大）减去 `git ls-files -z --others --exclude-standard`（调用方视角）。
+   差集中每个文件都不在依赖根下、且文件名不是 manifest、npm/pnpm lock、`pnpm-workspace.*`、`.gitignore`、`.gitattributes` 时一致。
+   其他包管理器的 lock（`yarn.lock`、`bun.lock`、`bun.lockb`）允许：它们只会让 S0 上的捕获走「有其他 lock」的拒绝分支，
+   永远不能让结论变成 `ready`。因此 `core.excludesFile` 不再列入禁止的配置，用户级与仓库的 **attributes** 文件仍禁止。
+   未入库的 identity 文件与依赖根下的文件仍必须被忽略；rev 10 第 9 轮复审要求的「规则来源合法」改由差集表达：只靠非入库来源才被忽略
+   的相关文件必然出现在差集中并判不一致（`lock-only-in-info-exclude`、`tools/package.json` 只被 `info/exclude` 或用户级 ignore 忽略、
+   依赖根只被 `info/exclude` 忽略，都仍判 `worktree_diverges`）。
+
+**B. 规则 B 对真实 npm 树（happy-dom ×2、quill、eicrud）。**
+
+3. **npm 别名。** lock 条目 key 的包名与条目 `name` 不同（如 `node_modules/string-width-cjs` 的 `name: string-width`），
+   边的说明符为 `npm:<真名>@<范围>`。改为支持：磁盘 `package.json` 的 `name` 与条目 `name` 比较；范围取 `npm:` 之后、
+   真名之后的部分，对落点版本判断；说明符点名的真名与落点条目的 `name` 不同则拒绝。别名不再报 `npm_alias_unsupported`。
+   位置、版本、三方核对都不变，所以 T4 不变。
+4. **peer 边。** npm（含 `--legacy-peer-deps`）会装出 peer 不满足的树，lock 记录的就是这个状态（实测：`rxjs` 不满足
+   `@angular/*` 的 `^6.5.3`、`vitest` 不满足 `@vitest/ui`、`picomatch` 不满足 `fdir` 的可选 peer、`@webref/css` 的 peer
+   `css-tree` 缺失）。改为：**只有 peer 边**（必需或可选）的「找不到落点」「未安装」「范围不满足」降为警告，记入
+   `resolution_warnings`；落点存在时三方核对照旧要求磁盘版本等于 lock。普通、dev、optional 边完全不变：**第 4 轮复审的反例**
+   （workspace 要 `x@2.0.0`、自己的子根缺了、根上有 `x@1`）走的是普通边，仍被拒（`range-not-met-by-the-root-copy`、
+   `transitive-dependency-missing` 两个用例，及变异 `peer-only`）。第 5 轮复审 2.1（lock 不能把必需 peer 降成可选）仍成立：
+   声明与 lock 源码条目逐项相同（含 `peerDependenciesMeta.optional`）的要求没有放宽，用例 `peer-required-in-source-optional-in-lock`
+   仍被拒。放宽后，装出的仍是 lock 锁定的那棵树（T4），只是不再要求它满足 npm 自己都不强制的 peer 范围。
+5. **workspace 包提供的 bin。** `happy-dom-sr` 由 workspace 包（`link: true`）提供，包未构建时 npm 不建 `.bin` 链接。改为：提供者是
+   workspace 链接时不要求 `.bin` 条目存在；条目存在时仍按 readlink 逐字核对（用例 `workspace-bin-entry-names-another-file` 仍拒）。
+   该命令在检出里不存在，检查找不到它时按现有的缺工具归因处理，不会落到别的版本。
+6. **同层多个提供者。** 根 `.bin/jest`、`.bin/playwright` 各有两个**直接子包**提供同名命令，rev 10 判歧义。改为：readlink 逐字等于
+   同一 `node_modules` 层任一提供者的 bin 文件即接受，并记录被选中的提供者；指向更深层的包或非提供者仍拒绝。**第 5 轮复审**（rev 4
+   复审 5）的反例——根 `.bin/rimraf` 指向 `../fstream/node_modules/rimraf/bin.js`——仍被拒（`bin-links-another-version`、
+   `two-providers-but-a-deeper-file`，及变异 `p2-bin-target`）；交接后「实际可执行」的核对（rev 5 复审 3）不变。
+7. **`node_modules` 顶层的点目录（eicrud 的 `.cache`）。** npm 包名不能以 `.` 开头，任何依赖都不会解析到这类目录，它们是运行器缓存。
+   改为：任一 `node_modules` 层以 `.` 开头的**目录**不算遮蔽，照常复制、由 guard 监控（其改动按缓存处理，不计入安装放置的条目）；
+   以 `.` 开头的**文件**仍按白名单判遮蔽（用例 `dot-file-next-to-the-packages`，变异 `p3-shadow`）。CommonJS 查找 `x.js`、`x.json`
+   与 `x/` 并存的遮蔽问题只涉及合法包名，不受影响。改完后 eicrud 判为可路由的 `unsafe` / `install_drift`（80 处真实偏差）。
+
+**C. 规则 D（optique）。**
+
+8. **pnpm 10 shim 的真实模板。** pnpm 10.26.1 写出的 shim 与 rev 10 实现所按的模板不同（cygpath 段是多行的 `*CYGWIN*|*MINGW*|*MSYS*`
+   分支，`else` 后没有空格），真实字节样例存于 `lh-review/probes/pnpm10-shim-sample.txt`，测试中的生成函数与之逐字节相同。改为按真实
+   模板解析。shim 中的 `NODE_PATH` 是绝对路径（`/app/node_modules/.pnpm/...`），指向调用方原始的树，不在检出内、也不受 guard 监控，
+   **仍然拒绝**，新原因码 `pnpm_shim_absolute_node_path`，归 `unsupported_layout`（可路由）。所以 optique 在阶段 1 仍会被路由，与阶段 0
+   相同；放宽需要另行设计 shim 改写，不在本版范围内。
+
+不变的部分：P2 的链接目标核对与 `.bin` 实际可执行、P3 的反向检查、P4 的 Git mode、P5 的三类根与恢复边界、P6 的取反判定与规则来源、
+C1 的交接状态表，以及决策表的优先级。
 
 ## rev 10 相对 rev 9 的变化
 

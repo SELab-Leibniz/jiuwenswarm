@@ -288,14 +288,24 @@ tracked), keeps a root `node_modules` that is a pure virtual store
 (`.modules.yaml`, `.pnpm`, `.pnpm-workspace-state-v1.json` only) and every
 importer root: importer links, store packages and their dependency links, the
 private hoisted links `.modules.yaml` records and every `.bin` shim are derived
-from the lock and pnpm 10's store naming and compared with the disk. A store
-name pnpm shortens with a hash, an npm alias the lock cannot derive, a range
-outside the fixed grammar (exact, `^`, `~`, comparisons, intersections, `||`,
-`x`/`*`, hyphen ranges; never a project's own `semver`) and a pnpm shim whose
-`NODE_PATH` names directories outside the captured roots are outside the
-supported range. In the layouts supported before, these resolution findings are
-only recorded (`resolution_warnings`), and only the workspace links the lock
-declares carry the new link contract. Every path the copy will materialize must
+from the lock and pnpm 10's store naming and compared with the disk. An npm
+alias (a location named apart from its entry's `name`, specified as
+`npm:<name>@<range>`) is checked by its real name and range; a peer edge npm
+itself tolerates (resolving to nothing, or outside its range) is only recorded,
+and one that resolves is still held to the lock's version; a command a
+workspace package names but whose build produced no file may lack its `.bin`
+entry; where several direct children offer one command, the link must name
+exactly one of their files, never a deeper package's; a dot-directory at a
+`node_modules` level (a runner's cache: no package name starts with a dot) is
+copied and guarded, while a dot-file is still a shadow. A store name pnpm
+shortens with a hash, an npm alias the lock cannot derive, a range outside the
+fixed grammar (exact, `^`, `~`, comparisons, intersections, `||`, `x`/`*`,
+hyphen ranges; never a project's own `semver`) and a pnpm 10 shim that exports
+an absolute `NODE_PATH` (`pnpm_shim_absolute_node_path`: it names the caller's
+original tree, outside the checkout and unguarded) are outside the supported
+range. In the layouts supported before, these resolution findings are only
+recorded (`resolution_warnings`, where peer warnings of every layout go too),
+and only the workspace links the lock declares carry the new link contract. Every path the copy will materialize must
 be ignored by a tracked `.gitignore` (one batch `check-ignore --stdin -z -v -n`;
 a negation decides "not ignored", and `info/exclude` or a user-level excludes
 file is no legitimate source). Otherwise the whole set is rejected and no role
@@ -503,16 +513,22 @@ an S0 built from a copy of the workspace, so a decision that could route must
 also prove the two agree, or it becomes `inspection_failed`
 (`worktree_diverges`): the workspace is the repository root; in one listing of
 every Git configuration record `core.autocrlf` is only ever `false` and there
-is no `core.eol`, `core.excludesFile`, `core.attributesFile`, `attr.tree`,
-`init.templateDir`, `include.*` or `includeIf.*`, and the user-level
-ignore/attributes files and the repository's `info/exclude` and
-`info/attributes` have no rules; manifests, lock files, `.gitignore` and
-`.gitattributes` are the same on disk (blob without clean filters), in the
-index and in HEAD; no index entry lies below a dependency root; untracked
-manifests and lock files and every file below a dependency root are ignored by
-a tracked, unmodified `.gitignore`; ignore and attribute answers are the same
-with `core.ignoreCase` true and false, and those tracked files carry no
-conversion attribute.
+is no `core.eol`, `core.attributesFile`, `attr.tree`, `init.templateDir`,
+`include.*` or `includeIf.*`, and the user-level attributes file and the
+repository's `info/attributes` have no rules; manifests, lock files,
+`.gitignore` and `.gitattributes` are the same on disk (blob without clean
+filters), in the index and in HEAD; no index entry lies below a dependency
+root; untracked manifests and lock files and every file below a dependency
+root are ignored; the files a fresh repository's `git add -A` would take in
+because only `info/exclude` or a user-level excludes file hides them (the
+untracked files under the tracked `.gitignore` rules alone, less the caller's
+own view) lie below no dependency root and are no manifest, npm or pnpm lock,
+workspace file or rule file (another package manager's lock is allowed: it can
+only make the capture reject); ignore and attribute answers are the same with
+`core.ignoreCase` true and false; those tracked files carry no `filter`,
+`ident` or `working-tree-encoding`, and one with `text`, `eol` or `crlf` holds
+no CR byte (adding a file only turns CRLF into LF, so without a CR it is
+stored as it is).
 
 The preflight's time counts against the same budget. A routed request first
 writes one `lh.routed` event (closed fields `decision`, `stage`, `status`,
