@@ -699,3 +699,13 @@ def test_a_negation_in_info_exclude_cannot_hide_an_inherited_rule(tmp_path, isol
     write(repo / ".git/info/exclude", "!.gitignore\n")
 
     assert diverges(decide(repo))
+
+
+def test_a_negation_after_a_byte_order_mark_is_still_a_negation(tmp_path, isolated_git_configuration):
+    """Review round 13: Git reads a UTF-8 BOM on the first line of a rule file as no part of the rule."""
+    repo = meriyah(tmp_path)
+    write(isolated_git_configuration / ".config/git/ignore", ".gitignore\n")
+    git(repo, "config", "core.excludesFile", os.devnull)
+    (repo / ".git/info/exclude").write_bytes(b"\xef\xbb\xbf!.gitignore\n")
+
+    assert diverges(decide(repo))

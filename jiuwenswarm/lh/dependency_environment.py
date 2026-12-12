@@ -510,7 +510,8 @@ def _validate_roots(
             for tracked_path in tracked
         ):
             _note(findings, _Reject(f"tracked file exists under dependency root: {relative}", code="tracked_under_root"))
-        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        real_root = stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+        if not real_root:
             _note(findings, _Reject(f"dependency root is not a real directory: {relative}", code="root_not_directory"))
         _passes(findings, _assert_safe_parents, workspace, relative)
         for lock in _OTHER_LOCKFILES:
@@ -526,6 +527,12 @@ def _validate_roots(
             or os.path.lexists(workspace / parent / "pnpm-lock.yaml")
         ):
             _note(findings, _Reject(f"nested package has an independent pnpm lock: {parent}", code="independent_lock"))
+        _passes(findings, _assert_ignored, workspace, relative, deadline=deadline, clock=clock)
+        if not real_root:
+            # Nothing below a root that is not a real directory is looked at: that would
+            # follow the link (review round 13).
+            accepted.append(relative)
+            continue
         nested_marker = workspace / (f"{parent}/node_modules" if parent else "node_modules")
         for marker in _MANAGER_MARKERS:
             if os.path.lexists(nested_marker / marker):
@@ -533,7 +540,6 @@ def _validate_roots(
                     findings,
                     _Reject(f"ambiguous package-manager marker under {relative}: {marker}", code="ambiguous_marker"),
                 )
-        _passes(findings, _assert_ignored, workspace, relative, deadline=deadline, clock=clock)
         if not parent and not (
             _is_real_directory(workspace / "node_modules") and _is_real_directory(workspace / "node_modules/.pnpm")
         ):
@@ -1218,7 +1224,7 @@ def _qualify_npm_workspace_roots(
                     _Reject(f"workspace package has its own lock: {parent}/{lock}", code="nested_install_record")
                 )
         for marker in (*_PNPM_MARKERS, *_YARN_MARKERS):
-            if os.path.lexists(workspace / relative / marker):
+            if _is_real_directory(workspace / relative) and os.path.lexists(workspace / relative / marker):
                 findings.append(
                     _Reject(f"ambiguous package-manager marker under {relative}: {marker}", code="ambiguous_marker")
                 )
@@ -1624,7 +1630,7 @@ def _qualify_pnpm_no_root(
             if parent and (f"{parent}/{lock}" in tracked_set or os.path.lexists(workspace / parent / lock)):
                 _note(findings, _Reject(f"independent package-manager lock at {parent}: {lock}", code="independent_lock"))
         for marker in _MANAGER_MARKERS:
-            if os.path.lexists(workspace / relative / marker):
+            if _is_real_directory(workspace / relative) and os.path.lexists(workspace / relative / marker):
                 _note(findings, _Reject(f"ambiguous package-manager marker under {relative}: {marker}", code="ambiguous_marker"))
     for lock in _OTHER_LOCKFILES:
         if lock in tracked_set or os.path.lexists(workspace / lock):
@@ -1757,7 +1763,7 @@ def _assess_layout(
         _common_root_checks(workspace, found, tracked, **common)
         for relative, _info in found:
             for marker in _PNPM_MARKERS:
-                if os.path.lexists(workspace / relative / marker):
+                if _is_real_directory(workspace / relative) and os.path.lexists(workspace / relative / marker):
                     findings.append(
                         _Reject(f"ambiguous package-manager marker under {relative}: {marker}", code="ambiguous_marker")
                     )
@@ -1845,9 +1851,11 @@ def _negates(path: Path) -> bool:
     if not _effective_rules(path):
         return False
     try:
-        lines = path.read_bytes()[: _MAX_TREE_BYTES].splitlines()
+        data = path.read_bytes()[: _MAX_TREE_BYTES]
     except OSError as exc:
         raise _Skip(f"cannot read a Git rule file: {exc}", code="read_failed") from exc
+    # Git drops a UTF-8 byte order mark at the start of a rule file (review round 13).
+    lines = data.removeprefix(b"\xef\xbb\xbf").splitlines()
     return any(line.strip().startswith(b"!") for line in lines)
 
 
