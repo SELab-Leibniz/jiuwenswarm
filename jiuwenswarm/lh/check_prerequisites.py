@@ -840,6 +840,68 @@ def resolution_roots(manifest: dict | None) -> set[str] | None:
 _LINK_HOPS = 32
 
 
+def _resolved_before_copy(root: str, path: str, entries: dict[str, tuple[str, str | None]], roots: list[str]) -> str | None:
+    """Where ``path`` will really lead once the copy is placed, relative to the checkout; ``None`` if nowhere.
+
+    Components are resolved one at a time, as the file system will: an entry
+    inside a captured root is read from the manifest's own entries (the copy
+    is not there yet; a link by its recorded target), anything else from the
+    candidate's checkout (its links followed). So a path may leave the copy
+    through a workspace link, come back through a link of the candidate and
+    leave again. A path outside the checkout, or beyond the hop bound, is ``None``.
+    """
+    real_root = os.path.realpath(root)
+    pending = [part for part in path.split("/") if part not in ("", ".")]
+    done: list[str] = []
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part == "..":
+            if not done:
+                return None
+            done.pop()
+            continue
+        current = "/".join([*done, part])
+        literal: str | None = None
+        if any(current == item or current.startswith(item + "/") for item in roots):
+            entry = entries.get(current)
+            if entry is None:
+                return None
+            if entry[0] == "link":
+                literal = entry[1]
+                if not isinstance(literal, str) or os.path.isabs(literal):
+                    return None
+        else:
+            full = os.path.join(root, current)
+            try:
+                info = os.lstat(full)
+            except OSError:
+                return None
+            if stat.S_ISLNK(info.st_mode):
+                try:
+                    literal = os.readlink(full)
+                except OSError:
+                    return None
+                if os.path.isabs(literal):
+                    inside = os.path.normpath(literal)
+                    if os.path.commonpath([inside, real_root]) != real_root:
+                        return None
+                    pending = [p for p in os.path.relpath(inside, real_root).split(os.sep) if p not in ("", ".")] + pending
+                    done = []
+                    hops += 1
+                    if hops > _LINK_HOPS:
+                        return None
+                    continue
+        if literal is not None:
+            hops += 1
+            if hops > _LINK_HOPS:
+                return None
+            pending = [p for p in literal.split("/") if p not in ("", ".")] + pending
+            continue
+        done.append(part)
+    return "/".join(done)
+
+
 def command_resolution_roots(root: str, manifest: dict | None) -> set[str]:
     """Outer ``node_modules`` a handed workspace command searches before its own package's.
 
@@ -847,50 +909,35 @@ def command_resolution_roots(root: str, manifest: dict | None) -> set[str]:
     own directory: ``tools/bin/sub/node_modules``, ``tools/bin/node_modules``
     and ``tools/node_modules`` answer before the package's ``node_modules``,
     where the captured edges of that importer start. Taken before the copy is
-    placed: a path through a captured link (``packages/cli/node_modules/@demo/
-    core``) is read through the link's recorded target, the rest from the sealed
-    candidate's real paths, as the commands will run.
+    placed, with every path resolved as it will be once it is
+    (``_resolved_before_copy``): the copy's entries from the manifest, the
+    candidate's own links from the checkout, in whatever order a path meets them.
     """
     if not _manifest_is_v2(manifest):
         return set()
-    links = sorted(
-        (
-            (str(item["path"]), str(item["target"]))
-            for item in manifest.get("expected", ())
-            if "link" in item and isinstance(item.get("path"), str) and isinstance(item.get("target"), str)
-        ),
-        key=lambda pair: -len(pair[0]),
-    )
-
-    def through_links(path: str) -> str:
-        for _ in range(_LINK_HOPS):
-            for link, target in links:
-                if path == link or path.startswith(link + "/"):
-                    path = target + path[len(link) :]
-                    break
-            else:
-                return path
-        return path
-
-    real_root = os.path.realpath(root)
-    real_roots = [_strict_path(os.path.join(root, str(item))) for item in manifest.get("roots", ())]
+    roots = [str(item) for item in manifest.get("roots", ())]
+    entries = {
+        str(item["path"]): (str(item.get("kind")), item.get("target"))
+        for item in manifest.get("entries", ())
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
     found: set[str] = set()
     for item in manifest.get("expected", ()):
         if item.get("bin") not in ("link", "shim"):
             continue
-        resolved = _strict_path(os.path.join(root, through_links(str(item.get("file")))))
-        provider = _strict_path(os.path.join(root, through_links(str(item.get("package")))))
+        resolved = _resolved_before_copy(root, str(item.get("file")), entries, roots)
+        provider = _resolved_before_copy(root, str(item.get("package")), entries, roots)
         if resolved is None or provider is None:
             continue
-        if any(base is not None and os.path.commonpath([resolved, base]) == base for base in real_roots):
+        if any(resolved == base or resolved.startswith(base + "/") for base in roots):
+            # A file of the copy: its lookups are the captured edges'.
             continue
-        if os.path.commonpath([resolved, provider]) != provider or os.path.commonpath([provider, real_root]) != real_root:
+        if not (provider == "" or resolved.startswith(provider + "/")):
             # Not the provider's own file: the expected-layout check refuses it.
             continue
-        package = os.path.relpath(provider, real_root).replace(os.sep, "/")
-        own = "node_modules" if package == "." else package + "/node_modules"
-        directory = os.path.relpath(os.path.dirname(resolved), real_root).replace(os.sep, "/")
-        for searched in lookup_directories("" if directory == "." else directory):
+        own = provider + "/node_modules" if provider else "node_modules"
+        directory = posixpath.dirname(resolved)
+        for searched in lookup_directories(directory):
             if searched == own:
                 break
             if "node_modules" not in searched.split("/")[:-1]:

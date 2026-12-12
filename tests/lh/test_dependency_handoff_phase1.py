@@ -649,3 +649,64 @@ def test_a_candidate_root_between_a_workspace_command_and_its_package_blocks_the
     assert (row["dependency_handoff"]["status"], row["dependency_handoff"]["state"]) == (
         "skipped", "candidate_resolution_root",
     ), row["dependency_handoff"]
+
+
+def _command_through_the_copy(repo: Path) -> None:
+    """dist/cli.js is a tracked link back through the workspace link in the copy (review round 16)."""
+    from dependency_layout_support import write as write_file
+
+    core = json.loads((repo / "packages/core/package.json").read_text())
+    core["bin"] = {"core-cli": "dist/cli.js"}
+    write_file(repo / "packages/core/package.json", json.dumps(core, indent=2) + "\n")
+    write_file(repo / "packages/core/tools/bin/sub/core-cli", "#!/usr/bin/env node\nrequire('tiny');\n", 0o755)
+    link(repo / "packages/core/dist/cli.js", "../../cli/node_modules/@demo/core/tools/bin/sub/core-cli")
+
+
+def _null_bin_command_turned_into_a_link(repo: Path) -> None:
+    """`bin: null` and directories.bin; the candidate later points the command back through the copy."""
+    from dependency_layout_support import write as write_file
+
+    core = json.loads((repo / "packages/core/package.json").read_text())
+    core.update(bin=None, directories={"bin": "./tools/bin"})
+    write_file(repo / "packages/core/package.json", json.dumps(core, indent=2) + "\n")
+    for path in ("tools/bin/sub/core-cli", "tools/src/cli.js"):
+        write_file(repo / "packages/core" / path, "#!/usr/bin/env node\nrequire('tiny');\n", 0o755)
+
+
+COMMANDS_THROUGH_THE_COPY = {
+    "tracked-link-back-through-the-copy": (_command_through_the_copy, "../@demo/core/dist/cli.js", None),
+    "null-bin-command-turned-into-a-link": (
+        _null_bin_command_turned_into_a_link,
+        "../@demo/core/tools/bin/sub/core-cli",
+        ("packages/core/tools/bin/sub/core-cli", "../../../../cli/node_modules/@demo/core/tools/src/cli.js"),
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(COMMANDS_THROUGH_THE_COPY))
+def test_a_command_resolved_back_through_the_copy_still_counts_its_lookup_roots(tmp_path, shape):
+    """Review round 16: the candidate's links and the captured links are followed in turn before the copy."""
+    from dependency_layout_support import pnpm_shim, write as write_file
+
+    prepare, shim_target, relink = COMMANDS_THROUGH_THE_COPY[shape]
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    prepare(repo)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "core ships a command")
+    write_file(repo / "packages/cli/node_modules/.bin/core-cli", pnpm_shim(shim_target), 0o755)
+    record = captured(repo, tmp_path)
+    if relink is not None:
+        (repo / relink[0]).unlink()
+        link(repo / relink[0], relink[1])
+    write_file(repo / "packages/core/tools/node_modules/tiny.js", "module.exports = 'candidate';\n")
+    git(repo, "add", "-A")
+    git(repo, "add", "-f", "packages/core/tools/node_modules/tiny.js")
+    git(repo, "commit", "-q", "-m", "the candidate's own tiny")
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+
+    (row,) = run_wrapper(tmp_path, checkout, candidate, [derived("bare", "true")], handed(record))
+
+    assert (row["dependency_handoff"]["status"], row["dependency_handoff"]["state"]) == (
+        "skipped", "candidate_resolution_root",
+    ), row["dependency_handoff"]
