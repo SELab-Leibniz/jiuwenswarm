@@ -67,6 +67,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import runpy
 import shlex
@@ -184,8 +185,17 @@ _DEPENDENCY_IDENTITY_NAMES = frozenset(
         "bun.lockb",
     }
 )
-_DEPENDENCY_MANIFEST_SCHEMA = "long-horizon/dependency-manifest/v1"
+_DEPENDENCY_MANIFEST_SCHEMA = "long-horizon/dependency-manifest/v2"
+# A manifest written before the expected entries existed stays readable; it
+# carries bare blob ids as its identity and no expected entries or edges.
+_DEPENDENCY_MANIFEST_SCHEMA_V1 = "long-horizon/dependency-manifest/v1"
 _DEPENDENCY_MANIFEST_BYTES = 16 * 1024 * 1024
+# ``_receive_dependencies`` takes the initial outer-root state itself unless given one.
+_OBSERVE_OUTER = object()
+# One package.json read while checking an expected install location.
+_PACKAGE_JSON_BYTES = 1024 * 1024
+# How many entries the outer dependency roots of one checkout may hold (P5).
+_OUTER_ROOT_ENTRIES = 50_000
 _HANDOFF_SCHEMA = "long-horizon/dependency-handoff/v1"
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # The hand-over states after which no check of the observation may start: the
@@ -297,8 +307,14 @@ def _safe_relative(value: object) -> bool:
     return all(part not in ("", ".", "..") for part in value.split("/"))
 
 
-def _checkout_identity(root: str) -> dict[str, str] | None:
-    """Blob ids of the candidate's tracked manifests and lock files, as the capture records them."""
+def _checkout_identity(root: str, *, with_mode: bool = True) -> dict[str, str] | None:
+    """The candidate's tracked manifests and lock files, as the capture records them.
+
+    A current manifest records ``"<mode> <blob>"`` for each file, so a file
+    whose content is unchanged but whose Git mode changed is a different
+    identity (P4). ``with_mode=False`` reproduces the bare blob ids of a v1
+    manifest.
+    """
     listed = _git(["ls-tree", "-r", "-z", "HEAD"], root)
     if listed.returncode != 0:
         return None
@@ -311,7 +327,7 @@ def _checkout_identity(root: str) -> dict[str, str] | None:
         if not separator or len(parts) != 3:
             return None
         if parts[1] == "blob" and name.rsplit("/", 1)[-1] in _DEPENDENCY_IDENTITY_NAMES:
-            identity[name] = parts[2]
+            identity[name] = f"{parts[0]} {parts[2]}" if with_mode else parts[2]
     return identity
 
 
@@ -341,7 +357,7 @@ def _load_dependency_manifest(input_dir: Path, digest: object) -> dict:
         raise ValueError("dependency manifest is malformed")
     roots, entries, identity = manifest.get("roots"), manifest.get("entries"), manifest.get("identity")
     if (
-        manifest.get("schema") != _DEPENDENCY_MANIFEST_SCHEMA
+        manifest.get("schema") not in (_DEPENDENCY_MANIFEST_SCHEMA, _DEPENDENCY_MANIFEST_SCHEMA_V1)
         or not isinstance(roots, list)
         or not roots
         or not all(_safe_relative(root) for root in roots)
@@ -357,7 +373,602 @@ def _load_dependency_manifest(input_dir: Path, digest: object) -> dict:
             raise ValueError("dependency manifest entry is outside its roots")
         if entry.get("kind") not in ("dir", "file", "link"):
             raise ValueError("dependency manifest entry kind is invalid")
+    if manifest["schema"] == _DEPENDENCY_MANIFEST_SCHEMA:
+        for field in ("expected", "bundled"):
+            items = manifest.get(field)
+            if not isinstance(items, list) or not all(
+                isinstance(item, dict) and _safe_relative(item.get("path")) for item in items
+            ):
+                raise ValueError(f"dependency manifest {field} is malformed")
+        edges = manifest.get("edges")
+        if not isinstance(edges, list) or not all(
+            isinstance(edge, dict)
+            and (edge.get("from") == "" or _safe_relative(edge.get("from")))
+            and isinstance(edge.get("name"), str)
+            and (edge.get("to") is None or _safe_relative(edge.get("to")))
+            and edge.get("kind") in ("required", "optional")
+            for edge in edges
+        ):
+            raise ValueError("dependency manifest edges are malformed")
+        if not isinstance(manifest.get("edges_complete"), bool):
+            raise ValueError("dependency manifest edges_complete is malformed")
     return manifest
+
+
+def _manifest_is_v2(manifest: dict | None) -> bool:
+    return isinstance(manifest, dict) and manifest.get("schema") == _DEPENDENCY_MANIFEST_SCHEMA
+
+
+def _git_bytes(arguments: list[str], root: str, data: bytes = b"") -> subprocess.CompletedProcess:
+    """Run Git in ``root`` with binary standard input and binary output."""
+    env = {key: value for key, value in os.environ.items() if key not in _GIT_REDIRECTS}
+    return subprocess.run(["git", *arguments], cwd=root, env=env, input=data, capture_output=True, check=False)
+
+
+# -- shared with the capture: which materialized paths the tracked rules ignore (P6) ------
+
+
+def parse_ignore_verdicts(output: bytes, paths: list[str]) -> dict[str, tuple[str, str]] | None:
+    """``path -> (source, pattern)`` from ``check-ignore --stdin -z -v -n``; ``("", "")`` for no rule.
+
+    ``None`` when the output is malformed or does not answer exactly the queried paths.
+    """
+    fields = output.split(b"\0")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    if len(fields) % 4:
+        return None
+    verdicts: dict[str, tuple[str, str]] = {}
+    for index in range(0, len(fields), 4):
+        source, _line, pattern, name = fields[index : index + 4]
+        verdicts[os.fsdecode(name)] = (os.fsdecode(source), os.fsdecode(pattern))
+    if set(verdicts) != set(paths):
+        return None
+    return verdicts
+
+
+def ignore_findings(verdicts: dict[str, tuple[str, str]], sources: set[str] | frozenset[str]) -> list[tuple[str, str]]:
+    """Each queried path that is not ignored, or whose deciding rule has no legitimate source.
+
+    A path is ignored exactly when a rule decides it and that rule is not a
+    negation: ``-v`` reports a deciding negation too, so the process status
+    says nothing. The deciding rule must come from one of ``sources`` (tracked
+    ``.gitignore`` files whose working copy is the committed one), never from
+    ``info/exclude``, a user-level excludes file or a ``.gitignore`` shipped
+    inside a dependency. Returns ``(path, "not_ignored" | "rule_source")``.
+    """
+    found: list[tuple[str, str]] = []
+    for path, (source, pattern) in verdicts.items():
+        if not pattern or pattern.startswith("!"):
+            found.append((path, "not_ignored"))
+        elif source not in sources:
+            found.append((path, "rule_source"))
+    return found
+
+
+def materialized_paths(entries: list) -> list[str]:
+    """The query form of every materialized entry: a directory carries a trailing slash."""
+    return [
+        str(entry["path"]) + "/" if entry.get("kind") == "dir" else str(entry["path"])
+        for entry in entries
+        if isinstance(entry, dict)
+    ]
+
+
+def _tracked_rule_files(root: str) -> set[str] | None:
+    """The tracked ``.gitignore`` files of a clean checkout, or ``None`` when Git cannot say."""
+    listed = _git_bytes(["ls-files", "-z"], root)
+    if listed.returncode != 0:
+        return None
+    names = (os.fsdecode(name) for name in listed.stdout.split(b"\0") if name)
+    return {name for name in names if name.rsplit("/", 1)[-1] == ".gitignore"}
+
+
+def _candidate_ignore_problem(root: str, entries: list) -> str | None:
+    """P6 after the copy: every materialized path is ignored by the candidate's tracked rules.
+
+    Asked once, on the real copied directories, so a ``.gitignore`` that came
+    with a dependency is read where Git would read it -- and refused as a rule
+    source. ``None`` when every path is ignored by a legitimate rule.
+    """
+    paths = materialized_paths(entries)
+    if not paths:
+        return None
+    if any("\0" in path for path in paths):
+        return "not_ignored_by_candidate: a dependency path cannot be queried"
+    process = _git_bytes(
+        ["check-ignore", "--no-index", "--stdin", "-z", "-v", "-n"],
+        root,
+        b"\0".join(os.fsencode(path) for path in paths) + b"\0",
+    )
+    verdicts = parse_ignore_verdicts(process.stdout, paths) if process.returncode in (0, 1) else None
+    sources = _tracked_rule_files(root)
+    if verdicts is None or sources is None:
+        return "not_ignored_by_candidate: the candidate's ignore rules could not be read"
+    found = ignore_findings(verdicts, sources)
+    if found:
+        path, kind = found[0]
+        return f"not_ignored_by_candidate: {path} ({kind})"
+    return None
+
+
+# -- shared with the capture and the writer: the expected entries of a copy (P2) ----------
+
+
+def git_blob_id(data: bytes, length: int) -> str:
+    """The Git blob id of ``data`` in a SHA-1 (40 hex digits) or SHA-256 (64) repository."""
+    header = b"blob " + str(len(data)).encode("ascii") + b"\0"
+    algorithm = hashlib.sha256 if length == 64 else hashlib.sha1
+    return algorithm(header + data).hexdigest()
+
+
+def _real_directories(root: str, relative: str, *, include_last: bool) -> bool:
+    """Whether every component of ``relative`` (the last one too when asked) is a real directory."""
+    parts = relative.split("/") if relative else []
+    if not include_last:
+        parts = parts[:-1]
+    current = root
+    for part in parts:
+        current = os.path.join(current, part)
+        try:
+            if not stat.S_ISDIR(os.lstat(current).st_mode):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def read_bounded(path: str, bound: int) -> bytes | None:
+    """One regular file's bytes, read without following a link, or ``None`` beyond ``bound``."""
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > bound:
+            return None
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            data = stream.read(bound + 1)
+    except OSError:
+        return None
+    return data if len(data) <= bound else None
+
+
+def read_package_json(root: str, location: str) -> dict | None:
+    """The ``package.json`` of one install location below real directories, or ``None``."""
+    if not _real_directories(root, location, include_last=True):
+        return None
+    data = read_bounded(os.path.join(root, location, "package.json"), _PACKAGE_JSON_BYTES)
+    try:
+        value = json.loads(data) if data is not None else None
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def lexical_target(base: str, target: str) -> str | None:
+    """The checkout-relative path a relative link ``target`` in directory ``base`` names, lexically.
+
+    ``""`` is the checkout root; ``None`` when the target is absolute or leaves the checkout.
+    """
+    if not target or posixpath.isabs(target) or "\\" in target or "\0" in target:
+        return None
+    joined = posixpath.normpath(posixpath.join(base, target) if base else target)
+    if joined == ".":
+        return ""
+    if joined == ".." or joined.startswith("../"):
+        return None
+    return joined
+
+
+def within_roots(relative: str, roots: list[str] | tuple[str, ...]) -> bool:
+    return any(relative == item or relative.startswith(item + "/") for item in roots)
+
+
+# What pnpm 10 (``@zkochan/cmd-shim``) writes for a ``.bin`` entry on a POSIX system.
+_SHIM_HEAD = (
+    "#!/bin/sh\n"
+    'basedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")\n'
+    "\n"
+    "case `uname` in\n"
+    '    *CYGWIN*) basedir=`cygpath -w "$basedir"`;;\n'
+    "esac\n"
+    "\n"
+)
+_SHIM_NODE_PATH = re.compile(
+    r'if \[ -z "\$NODE_PATH" \]; then\n'
+    r'  export NODE_PATH="(?P<first>[^"\n$`\\]*)"\n'
+    r"else\n"
+    r'  export NODE_PATH="(?P<second>[^"\n$`\\]*):\$NODE_PATH"\n'
+    r"fi\n"
+)
+_SHIM_EXEC = re.compile(
+    r'if \[ -x "\$basedir/(?P<prog>[A-Za-z0-9._+-]+)" \]; then\n'
+    r'  exec "\$basedir/(?P=prog)"  "\$basedir/(?P<target>[^"\n$`\\]+)" "\$@"\n'
+    r"else \n"
+    r'  exec (?P=prog)  "\$basedir/(?P=target)" "\$@"\n'
+    r"fi\n"
+)
+_SHIM_DIRECT = re.compile(r'"\$basedir/(?P<target>[^"\n$`\\]+)"   "\$@"\nexit \$\?\n')
+
+
+def parse_pnpm_shim(text: str) -> dict | None:
+    """The executed path and ``NODE_PATH`` of a pnpm shell shim, or ``None`` for any other text.
+
+    Only the fixed template is accepted, byte for byte outside its three
+    values: the program (``node`` or the shim's own), the ``$basedir``-relative
+    file it runs, and the optional ``NODE_PATH`` entries (both copies equal).
+    """
+    if not text.startswith(_SHIM_HEAD):
+        return None
+    rest = text[len(_SHIM_HEAD) :]
+    node_path: list[str] | None = None
+    found = _SHIM_NODE_PATH.match(rest)
+    if found:
+        if found["first"] != found["second"]:
+            return None
+        node_path = found["first"].split(":")
+        rest = rest[found.end() :]
+    body = _SHIM_EXEC.fullmatch(rest) or _SHIM_DIRECT.fullmatch(rest)
+    if body is None:
+        return None
+    return {"exec": body["target"], "prog": body.groupdict().get("prog"), "node_path": node_path}
+
+
+def shim_node_path_problem(shim_path: str, node_path: list[str] | None, roots: list[str]) -> str | None:
+    """Every ``NODE_PATH`` entry of a shim must lie inside a captured root.
+
+    Entries are read as the shell would: an absolute entry names a directory
+    outside the checkout the copy lives in, so it is never inside a root.
+    """
+    for entry in node_path or ():
+        resolved = lexical_target(posixpath.dirname(shim_path), entry)
+        if resolved is None or not within_roots(resolved, roots):
+            return "pnpm shim NODE_PATH leaves the captured roots: " + shim_path
+    return None
+
+
+def _usable_file(path: str, *, executable: bool) -> bool:
+    try:
+        return os.path.isfile(path) and (not executable or os.access(path, os.X_OK))
+    except OSError:
+        return False
+
+
+def _expected_problem(root: str, item: dict, roots: list[str]) -> str | None:
+    """The first way one expected entry differs from what the copy holds."""
+    path = item.get("path")
+    if not _safe_relative(path):
+        return "expected dependency entry is malformed"
+    full = os.path.join(root, path)
+    if not _real_directories(root, path, include_last=False):
+        return "dependency location is not below real directories: " + path
+    if "link" in item:
+        try:
+            literal = os.readlink(full)
+        except OSError:
+            return "expected dependency link is missing: " + path
+        target = lexical_target(posixpath.dirname(path), literal)
+        if literal != item.get("readlink") or target is None or target != item.get("target"):
+            return "dependency link does not name its expected target: " + path
+        if not _real_directories(root, target, include_last=True):
+            return "dependency link does not resolve to a real directory: " + path
+        if item["link"] == "workspace":
+            blob = item.get("manifest_blob")
+            data = read_bounded(os.path.join(root, target, "package.json"), _DEPENDENCY_MANIFEST_BYTES)
+            if not isinstance(blob, str) or data is None or git_blob_id(data, len(blob)) != blob:
+                return "workspace link target is not the tracked package: " + path
+        elif not within_roots(target, roots):
+            return "dependency link leaves the captured roots: " + path
+        return None
+    kind = item.get("bin")
+    if kind is None:
+        package = read_package_json(root, path)
+        if package is None or package.get("name") != item.get("package") or package.get("version") != item.get(
+            "version"
+        ):
+            return "installed package is not the expected one: " + path
+        return None
+    real_root = os.path.realpath(root)
+    if kind == "link":
+        try:
+            literal = os.readlink(full)
+        except OSError:
+            return "expected .bin link is missing: " + path
+        if literal != item.get("target") or lexical_target(posixpath.dirname(path), literal) != item.get("file"):
+            return ".bin link does not name its provider's file: " + path
+        resolved = os.path.realpath(full)
+        if os.path.commonpath([resolved, real_root]) != real_root:
+            return ".bin link leaves the checkout: " + path
+        if not _usable_file(resolved, executable=True):
+            return ".bin entry is not an executable file: " + path
+        return None
+    if kind == "shim":
+        data = read_bounded(full, _PACKAGE_JSON_BYTES)
+        shim = parse_pnpm_shim(data.decode("utf-8", "replace")) if data is not None else None
+        if shim is None or shim["exec"] != item.get("exec"):
+            return ".bin shim is not the expected pnpm shim: " + path
+        if shim_node_path_problem(path, shim["node_path"], roots) is not None:
+            return ".bin shim NODE_PATH leaves the captured roots: " + path
+        if lexical_target(posixpath.dirname(path), shim["exec"]) != item.get("file"):
+            return ".bin shim does not run its provider's file: " + path
+        resolved = os.path.realpath(os.path.join(root, str(item.get("file"))))
+        if os.path.commonpath([resolved, real_root]) != real_root:
+            return ".bin shim target leaves the checkout: " + path
+        if not _usable_file(full, executable=True) or not _usable_file(resolved, executable=False):
+            return ".bin shim is not executable or runs no file: " + path
+        return None
+    return "expected dependency entry is malformed: " + path
+
+
+def verify_expected_layout(root: str, manifest: dict | None) -> str | None:
+    """Check a complete copy against the manifest's expected entries (P2); the first problem or ``None``.
+
+    The writer, the verification hand-over and the guard after each restore
+    all call this one function. Each expected install location is a real
+    directory whose ``package.json`` names the expected package and version;
+    each declared link reads exactly the recorded target and resolves where the
+    lock says (a workspace link to the tracked ``package.json``, a store link
+    inside the captured roots); each ``.bin`` entry starts its provider's file,
+    which this user can execute. A v1 manifest has no expected entries.
+    """
+    if not _manifest_is_v2(manifest):
+        return None
+    roots = [str(item) for item in manifest.get("roots", ())]
+    for item in manifest.get("expected", ()):
+        problem = _expected_problem(root, item, roots)
+        if problem is not None:
+            return problem[:300]
+    for item in manifest.get("bundled", ()):
+        if not _real_directories(root, str(item.get("path")), include_last=True):
+            return ("bundled dependency is missing: " + str(item.get("path")))[:300]
+    return None
+
+
+# -- P5: the outer node_modules the hand-over does not own --------------------------------
+
+
+def lookup_directories(source: str) -> list[str]:
+    """The ``node_modules`` directories Node searches from a package directory, nearest first."""
+    parts = source.split("/") if source else []
+    found: list[str] = []
+    for index in range(len(parts), -1, -1):
+        if index and parts[index - 1] == "node_modules":
+            continue
+        base = "/".join(parts[:index])
+        found.append(base + "/node_modules" if base else "node_modules")
+    return found
+
+
+def resolution_roots(manifest: dict | None) -> set[str] | None:
+    """Outer ``node_modules`` directories a captured edge searches before it reaches its target.
+
+    ``None`` when the manifest carries no complete edge set: every initial root
+    then counts as one that could change a resolution.
+    """
+    if not _manifest_is_v2(manifest) or manifest.get("edges_complete") is not True:
+        return None
+    found: set[str] = set()
+    for edge in manifest.get("edges", ()):
+        target = edge.get("to")
+        name = str(edge.get("name"))
+        holder = None
+        if isinstance(target, str) and edge.get("present", True) and target.endswith("/" + name):
+            holder = target[: -len(name) - 1]
+        for directory in lookup_directories(str(edge.get("from"))):
+            if directory == holder:
+                break
+            if "node_modules" not in directory.split("/")[:-1]:
+                found.add(directory)
+    return found
+
+
+def _outer_state(info: os.stat_result, path: str) -> tuple:
+    """The identity of one entry below an outer root: directories by inode and mode only."""
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            return ("link", os.readlink(path))
+        except OSError:
+            return ("link", None)
+    if stat.S_ISDIR(info.st_mode):
+        return ("dir", info.st_ino, stat.S_IMODE(info.st_mode))
+    if stat.S_ISREG(info.st_mode):
+        return ("file", info.st_size, stat.S_IMODE(info.st_mode))
+    return ("other", stat.S_IFMT(info.st_mode))
+
+
+def _scan_outer_roots(root: str, skip: set[str]) -> tuple[dict[str, tuple], set[str]]:
+    """Every outer ``node_modules`` of the checkout except ``skip``, with everything below it.
+
+    Returns ``(entries, roots)``. No link is followed and the checkout's ``.git``
+    is not entered. Raises ``ValueError`` beyond the entry bound.
+    """
+    entries: dict[str, tuple] = {}
+    roots: set[str] = set()
+    stack: list[str] = [""]
+    seen = 0
+    while stack:
+        prefix = stack.pop()
+        inside = prefix in roots or any(prefix.startswith(item + "/") for item in roots)
+        with os.scandir(os.path.join(root, prefix) if prefix else root) as iterator:
+            children = list(iterator)
+        for child in children:
+            seen += 1
+            if seen > _OUTER_ROOT_ENTRIES * 20 or len(entries) > _OUTER_ROOT_ENTRIES:
+                raise ValueError("the checkout exceeds the outer dependency root scan bound")
+            relative = f"{prefix}/{child.name}" if prefix else child.name
+            if not prefix and child.name == ".git":
+                continue
+            info = child.stat(follow_symlinks=False)
+            if not inside and child.name == "node_modules":
+                if relative in skip:
+                    continue
+                roots.add(relative)
+                entries[relative] = _outer_state(info, child.path)
+                if stat.S_ISDIR(info.st_mode):
+                    stack.append(relative)
+                continue
+            if inside:
+                entries[relative] = _outer_state(info, child.path)
+            if stat.S_ISDIR(info.st_mode):
+                stack.append(relative)
+    return entries, roots
+
+
+def _observe_outer_roots(root: str) -> "_OuterRoots | None":
+    """The initial outer-root state of a sealed checkout, or ``None`` when it cannot be taken."""
+    try:
+        return _OuterRoots(root)
+    except (OSError, ValueError):
+        return None
+
+
+class _OuterRoots:
+    """P5: keep the outer ``node_modules`` the hand-over does not own at their initial state.
+
+    Taken once, after the checkout is sealed and before the hand-over: the
+    initial roots (what the candidate committed, such as
+    ``fixtures/node_modules/mock.js``) and everything below them. A root that
+    appears later and is neither initial nor handed over is a new root. Between
+    derived checks, after the checkout was put back, whatever is below an
+    initial or new root and was not there initially is removed when Git does
+    not track it and ignores it, and the result must equal the initial state:
+    the same entries, directories by inode and mode, files by size and mode,
+    links by target. Nothing tracked is ever removed and no link is followed.
+    """
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self.skip: set[str] = set()
+        self.initial, self.initial_roots = _scan_outer_roots(root, self.skip)
+        self.trusted = True
+        self.reason = ""
+
+    def changes(self) -> dict[str, list[str]] | None:
+        current, _roots = _scan_outer_roots(self.root, self.skip)
+        added = sorted(path for path in current if path not in self.initial)
+        removed = sorted(path for path in self.initial if path not in current)
+        changed = sorted(path for path in current if path in self.initial and current[path] != self.initial[path])
+        if not (added or removed or changed):
+            return None
+        return {"changed": changed, "removed": removed, "added": added}
+
+    def restore(self) -> bool:
+        try:
+            problem = self._restore()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            problem = f"cannot restore the outer dependency roots: {exc}"
+        if problem is not None:
+            self.trusted = False
+            self.reason = problem[:300]
+            return False
+        return True
+
+    def _restore(self) -> str | None:
+        current, _roots = _scan_outer_roots(self.root, self.skip)
+        added = sorted(path for path in current if path not in self.initial)
+        added_set = set(added)
+        tops = [path for path in added if posixpath.dirname(path) not in added_set]
+        if tops:
+            listed = _git_bytes(["ls-files", "-z"], self.root)
+            if listed.returncode != 0:
+                return "cannot list the checkout's tracked files"
+            tracked = {os.fsdecode(name) for name in listed.stdout.split(b"\0") if name}
+            for path in tops:
+                if any(name == path or name.startswith(path + "/") for name in tracked):
+                    return "a tracked file is below an added dependency entry: " + path
+            queries = [path + "/" if current[path][0] == "dir" else path for path in tops]
+            process = _git_bytes(
+                ["check-ignore", "--no-index", "--stdin", "-z", "-v", "-n"],
+                self.root,
+                b"\0".join(os.fsencode(query) for query in queries) + b"\0",
+            )
+            verdicts = parse_ignore_verdicts(process.stdout, queries) if process.returncode in (0, 1) else None
+            if verdicts is None:
+                return "cannot read the ignore rules of the checkout"
+            for query, path in zip(queries, tops):
+                if not verdicts[query][1] or verdicts[query][1].startswith("!"):
+                    return "an entry a check added below a dependency root is not ignored: " + path
+            for path in reversed(tops):
+                full = os.path.join(self.root, path)
+                if current[path][0] == "dir":
+                    _remove_tree(full)
+                else:
+                    os.unlink(full)
+        now, _roots = _scan_outer_roots(self.root, self.skip)
+        if now != self.initial:
+            return "the outer dependency roots differ from their initial state"
+        return None
+
+    def refusal(self) -> str:
+        message = (
+            "dependency_integrity: the outer dependency roots of this verification could not be put back ("
+            + self.reason
+            + "); this check was not run"
+        )
+        return "printf '%s\\n' " + shlex.quote(message) + " >&2; exit 1"
+
+
+# -- the acceptance eligibility of one derived check's result (section 8) ------------------
+
+# Test-runner summaries that say how many tests ran. Anything else proves nothing.
+_TEST_SUMMARIES = (
+    re.compile(r"^Tests:\s+(?:[^\n]*?,\s*)?(\d+) total\s*$", re.M),  # Jest
+    re.compile(r"^\s*Tests\s+[^\n]*\((\d+)\)\s*$", re.M),  # Vitest
+    re.compile(r"^#\s*tests\s+(\d+)\s*$", re.M),  # TAP, node:test
+    re.compile(r"^\s*ℹ tests (\d+)\s*$", re.M),  # node:test spec reporter
+)
+_MOCHA = re.compile(r"^\s*(\d+) (passing|failing|pending)\b", re.M)
+
+
+def _executed_tests(row: dict) -> int | None:
+    """How many tests the run's own output says ran, or ``None`` when it names no summary."""
+    text = "\n".join(str(row.get(stream) or "") for stream in ("stdout_tail", "stderr_tail"))
+    for pattern in _TEST_SUMMARIES:
+        found = pattern.findall(text)
+        if found:
+            return int(found[-1])
+    counted = _MOCHA.findall(text)
+    if counted:
+        return sum(int(number) for number, _kind in counted)
+    return None
+
+
+def _acceptance(
+    row: dict,
+    *,
+    launched: bool,
+    watched: bool,
+    guard_trusted: bool,
+    installed: list[str],
+    outer_clean: bool,
+) -> tuple[bool, str]:
+    """Whether one derived check's result can show that handed dependencies reached a real assertion.
+
+    Decided here, before the residue lists are cut to their bound: the check
+    started its own program from a watched copy whose guard stayed trusted, it
+    changed nothing an install put in place (added, changed or removed; a
+    runner's cache elsewhere below the roots is allowed), the outer roots
+    neither moved while it ran nor failed to be put back, and its own output
+    names a test summary with at least one test. Returns ``(eligible, reason)``
+    with a fixed reason label.
+    """
+    if not launched:
+        return False, "not_run"
+    if not watched:
+        return False, "not_watched"
+    if "dependency_prerequisite" in row:
+        return False, "dependency_prerequisite"
+    if not guard_trusted:
+        return False, "guard_untrusted"
+    if installed:
+        return False, "dependencies_changed"
+    if not outer_clean:
+        return False, "outer_roots_changed"
+    executed = _executed_tests(row)
+    if executed is None:
+        return False, "no_test_summary"
+    if executed <= 0:
+        return False, "no_tests_executed"
+    return True, "eligible"
 
 
 def _copy_dependency_file(source: Path, destination: Path, entry: dict) -> None:
@@ -407,21 +1018,27 @@ def _handoff_status(state: str) -> str:
     return "materialized" if state in ("materialized", "materialized_watched", "materialized_unwatched") else "skipped"
 
 
-def _hand_over(input_dir: Path, root: str, manifest: dict) -> dict:
+def _hand_over(input_dir: Path, root: str, manifest: dict, *, blocked: str | None = None) -> dict:
     """Give this checkout its own copy of the dependencies captured for the Work.
 
     ``manifest`` is the one the wrapper read and authenticated; it is never read
     again here. Only for a candidate whose tracked manifests and lock files are,
-    blob for blob, the ones the dependencies were installed for: a candidate that
-    changed them gets nothing, because the installed tools would not be the
-    locked ones. Destinations must be free, ignored by the candidate's own
-    rules and below real directories. Every file is checked against the
-    manifest's size and digest while it is copied; a failure removes what was
-    copied and confirms the removal. Nothing outside this checkout is written.
+    blob for blob and mode for mode, the ones the dependencies were installed
+    for: a candidate that changed them gets nothing, because the installed tools
+    would not be the locked ones. Destinations must be free, ignored by the
+    candidate's own rules and below real directories. ``blocked`` names an
+    initial root of the candidate that a captured resolution would search
+    first (P5); then nothing is copied. Every file is checked against the
+    manifest's size and digest while it is copied; afterwards every
+    materialized path must be ignored by a tracked ``.gitignore`` of the
+    candidate, asked on the real copied directories (P6). A failure removes
+    what was copied and confirms the removal. Nothing outside this checkout is
+    written.
 
     The returned ``state`` is one of ``identity_changed``, ``occupied``,
-    ``copy_failed_clean``, ``copy_failed_dirty`` or ``materialized``; the
-    caller settles ``materialized`` as watched or unwatched.
+    ``candidate_resolution_root``, ``copy_failed_clean``, ``copy_failed_dirty``
+    or ``materialized``; the caller settles ``materialized`` as watched or
+    unwatched.
     """
     started = time.monotonic()
     summary: dict = {"schema": _HANDOFF_SCHEMA, "status": "skipped", "state": "", "reason": "", "roots": []}
@@ -437,7 +1054,7 @@ def _hand_over(input_dir: Path, root: str, manifest: dict) -> dict:
 
     roots = list(manifest["roots"])
     summary["roots"] = roots
-    if _checkout_identity(root) != manifest["identity"]:
+    if _checkout_identity(root, with_mode=_manifest_is_v2(manifest)) != manifest["identity"]:
         return done(
             "identity_changed",
             "the candidate's package manifests or lock files are not the ones the dependencies were installed for",
@@ -450,6 +1067,12 @@ def _hand_over(input_dir: Path, root: str, manifest: dict) -> dict:
                 return done("occupied", f"dependency destination parent is not a real directory: {relative}")
         if os.path.lexists(os.path.join(root, relative)):
             return done("occupied", f"occupied dependency destination: {relative}")
+    if blocked is not None:
+        return done(
+            "candidate_resolution_root",
+            f"the candidate's own dependency root would change a captured resolution: {blocked}",
+        )
+    for relative in roots:
         # The root does not exist yet: the trailing slash lets a directory-only rule match it.
         ignored = _git(["check-ignore", "-q", "--no-index", "--", relative + "/"], root).returncode
         if ignored != 0:
@@ -493,6 +1116,15 @@ def _hand_over(input_dir: Path, root: str, manifest: dict) -> dict:
         if _remove_copied(root, created):
             return done("copy_failed_clean", f"dependency copy failed: {exc}")
         return done("copy_failed_dirty", f"dependency copy failed and its removal was not confirmed: {exc}")
+    # P6, now that the copied directories exist: Git reads the rule files inside them too.
+    try:
+        problem = _candidate_ignore_problem(root, manifest["entries"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        problem = f"not_ignored_by_candidate: the candidate's ignore rules could not be read: {exc}"
+    if problem is not None:
+        if _remove_copied(root, created):
+            return done("copy_failed_clean", problem)
+        return done("copy_failed_dirty", problem + "; the copy's removal was not confirmed")
     summary.update(files=files, bytes=size)
     return done("materialized")
 
@@ -513,7 +1145,11 @@ def _handed_roots_intact(root: str, roots: list[str]) -> str | None:
 
 
 def _receive_dependencies(
-    dependency_input: Path, digest: object, root: str, checkout: dict | None
+    dependency_input: Path,
+    digest: object,
+    root: str,
+    checkout: dict | None,
+    outer: "_OuterRoots | None | object" = _OBSERVE_OUTER,
 ) -> tuple[dict, dict | None, "_DependencyGuard | None"]:
     """Authenticate the captured input, hand it over and settle the hand-over state.
 
@@ -521,7 +1157,10 @@ def _receive_dependencies(
     ``None`` when it could not be authenticated) and the guard watching the
     copy. The manifest is read once, here; ``_hand_over`` and the guard get the
     parsed object. States in ``_REFUSING_HANDOFF_STATES`` mean no check of this
-    observation may start.
+    observation may start. ``outer`` is the initial state of the checkout's own
+    outer ``node_modules`` (P5), taken after it was sealed and before anything
+    is copied (observed here when not given); ``None`` means it could not be
+    taken, and then there is no trusted starting state either.
     """
     started = time.monotonic()
 
@@ -541,13 +1180,25 @@ def _receive_dependencies(
     except (OSError, ValueError, AttributeError, TypeError) as exc:
         return record("capture_invalid", f"captured dependency manifest cannot be authenticated: {exc}"), None, None
     roots = list(manifest["roots"])
-    if checkout is None:
+    if outer is _OBSERVE_OUTER:
+        outer = _observe_outer_roots(root) if checkout is not None else None
+    if checkout is None or outer is None:
         # Without a sealed checkout there is no trusted starting state to hand over into.
-        return record("unsealed", "the verification checkout is not a sealed checkout of the candidate", roots), (
-            manifest
-        ), None
+        reason = (
+            "the verification checkout is not a sealed checkout of the candidate"
+            if checkout is None
+            else "the initial state of the checkout's own dependency roots could not be recorded"
+        )
+        return record("unsealed", reason, roots), manifest, None
+    # P5, first class: a root the candidate committed. One the copy would occupy is
+    # ``occupied`` below; one a captured resolution searches first blocks the copy.
+    blocked = None
+    others = sorted(item for item in outer.initial_roots if item not in roots)
+    if others:
+        searched = resolution_roots(manifest)
+        blocked = next((item for item in others if searched is None or item in searched), None)
     try:
-        handoff = _hand_over(dependency_input, root, manifest)
+        handoff = _hand_over(dependency_input, root, manifest, blocked=blocked)
     except (OSError, subprocess.SubprocessError) as exc:
         # Raised before or around the copy: whether anything is left decides the state.
         left = [relative for relative in roots if os.path.lexists(os.path.join(root, relative))]
@@ -556,6 +1207,9 @@ def _receive_dependencies(
     if handoff.get("state") != "materialized":
         return handoff, manifest, None
     problem = _handed_roots_intact(root, roots)
+    if problem is None:
+        # P2: the complete copy is what the manifest expects, wherever it is consumed.
+        problem = verify_expected_layout(root, manifest)
     guard = None
     if problem is None:
         try:
@@ -651,6 +1305,7 @@ class _DependencyGuard:
     def __init__(self, input_dir: Path, root: str, manifest: dict) -> None:
         self.source = input_dir / "roots"
         self.root = root
+        self.manifest = manifest
         self.entries = {str(entry["path"]): entry for entry in manifest["entries"]}
         self.children: dict[str, set[str]] = {
             path: set() for path, entry in self.entries.items() if entry["kind"] == "dir"
@@ -729,6 +1384,11 @@ class _DependencyGuard:
         try:
             self._restore(found)
             left = self.changes()
+            if left is None:
+                # P2 again on what was put back: the same check as right after the hand-over.
+                unexpected = verify_expected_layout(self.root, self.manifest)
+                if unexpected is not None:
+                    left = {"unexpected": [unexpected]}
         except (OSError, ValueError, KeyError, TypeError) as exc:
             left, error = {"unrestored": ["?"]}, exc
         else:
@@ -1412,12 +2072,26 @@ def run_observed(
     # Set when the hand-over ended in a state no check may run after: every check
     # of this observation, supplied or derived, then runs the refusal instead.
     collection_refusal: str | None = None
+    # P5: the checkout's own outer node_modules, recorded after it was sealed and
+    # before anything is copied. Set when they cannot be put back: every later
+    # command of the observation then runs this refusal instead.
+    outer: _OuterRoots | None = None
+    integrity_refusal: str | None = None
     if derived and dependency_input is not None:
+        if checkout is not None:
+            outer = _observe_outer_roots(root)
         # The one read of the captured manifest: authenticated against the digest
         # the controller holds, then handed to the copy and the guard as an object.
-        handoff, dependencies, guard = _receive_dependencies(dependency_input, dependency_digest, root, checkout)
+        handoff, dependencies, guard = _receive_dependencies(
+            dependency_input, dependency_digest, root, checkout, outer
+        )
         if handoff.get("state") in _REFUSING_HANDOFF_STATES:
             collection_refusal = _collection_refusal(handoff)
+    if outer is not None and (handoff or {}).get("state") == "materialized_watched":
+        # Only a watched copy has resolutions to protect; its own roots are the guard's.
+        outer.skip = set((handoff or {}).get("roots") or [])
+    else:
+        outer = None
     try:
         declared = _declared_tools(root, dependencies) if derived else frozenset()
         packages = _declared_packages(root, dependencies) if derived else frozenset()
@@ -1434,6 +2108,30 @@ def run_observed(
     at_start: dict[int, dict] = {}
     # Derived checks whose command the shell that runs it refused to read.
     unreadable: dict[int, dict] = {}
+    # For the acceptance eligibility of each derived check: entries an install put in
+    # place that it changed, and whether the outer roots moved while it ran.
+    installed_changed: dict[int, list[str]] = {}
+    outer_moved: set[int] = set()
+    outer_at_start: dict[int, dict] = {}
+    outer_pending = False
+
+    def outer_record(found: dict[str, list[str]] | None, restored: bool | None) -> dict:
+        found = found or {"changed": [], "removed": [], "added": []}
+        listed = [path for paths in found.values() for path in paths]
+        return {
+            "changed": _residue_paths(found["changed"]),
+            "removed": _residue_paths(found["removed"]),
+            "added": _residue_paths(found["added"]),
+            "omitted": max(0, len(listed) - sum(min(len(paths), _RESIDUE_ENTRIES) for paths in found.values())),
+            "restored": restored,
+        }
+
+    def outer_changes() -> dict[str, list[str]] | None:
+        try:
+            return outer.changes()
+        except (OSError, ValueError) as exc:
+            outer.trusted, outer.reason = False, f"cannot inspect the outer dependency roots: {exc}"[:300]
+            return None
 
     def guarded(found: dict[str, list[str]]) -> dict:
         started = time.monotonic()
@@ -1474,18 +2172,24 @@ def run_observed(
         def __init__(self, args, *extra, **kwargs):
             nonlocal observation
             self._prerequisite_observation = []
+            nonlocal integrity_refusal
             started = None
             if (
-                collection_refusal is not None
+                (collection_refusal is not None or integrity_refusal is not None)
                 and isinstance(args, str)
                 and index < len(checks)
                 and checks[index]["command"] == args
                 and kwargs.get("shell") is True
             ):
-                # The hand-over refused the whole observation: neither a supplied
-                # command nor a derived check starts in this checkout.
-                refused[index] = str(handoff.get("reason") or handoff.get("state"))[:300]
-                args = collection_refusal
+                # The hand-over refused the whole observation, or the outer roots
+                # could not be put back: neither a supplied command nor a derived
+                # check starts in this checkout any more.
+                if collection_refusal is not None:
+                    refused[index] = str(handoff.get("reason") or handoff.get("state"))[:300]
+                    args = collection_refusal
+                else:
+                    refused[index] = outer.reason
+                    args = integrity_refusal
             elif (
                 isinstance(args, str)
                 and index < len(checks)
@@ -1507,9 +2211,20 @@ def run_observed(
                         guard.trusted, guard.reason, found = False, f"cannot inspect the copy: {exc}"[:300], None
                     if found is not None:
                         at_start[index] = guarded(found)
+                if outer is not None and outer.trusted and (guard is None or guard.trusted):
+                    # P5, right before the start: what changed the outer roots since
+                    # they were last confirmed (a process left running) is put back too.
+                    moved = outer_changes()
+                    if moved is not None:
+                        outer_at_start[index] = outer_record(moved, outer.restore())
+                    if not outer.trusted:
+                        integrity_refusal = outer.refusal()
                 if guard is not None and not guard.trusted:
                     refused[index] = guard.reason
                     args, descriptors = guard.refusal(), ()
+                elif integrity_refusal is not None:
+                    refused[index] = outer.reason
+                    args, descriptors = integrity_refusal, ()
                 else:
                     # This check's own start, witnessed where it starts: a
                     # checkout a previous check changed and that could not be put
@@ -1561,7 +2276,7 @@ def run_observed(
         # Both pinned runners publish the completed row before starting the
         # next one. Preserve their streamed output and their atomic write,
         # including when the collection subsequently times out.
-        nonlocal index, observation, checkout
+        nonlocal index, observation, checkout, integrity_refusal, outer_pending
         following = _record_completed_check(payload, manifest, index, observation)
         if following != index:
             row = payload["results"][index]
@@ -1658,6 +2373,10 @@ def run_observed(
                     # under the copied roots are put back like any entry but do not decide
                     # the row.
                     installed = _installed_entries(found["changed"] + found["removed"], packages, tool_directories)
+                    if row.get("source") == "derived":
+                        installed_changed[index] = _installed_entries(
+                            found["changed"] + found["removed"] + found["added"], packages, tool_directories
+                        )
                     if (
                         row.get("source") == "derived"
                         and row.get("status") == "failed"
@@ -1673,19 +2392,60 @@ def run_observed(
                             "reason": "the check changed the captured dependencies while it ran",
                             "restored": left_behind["restored"],
                         }
+            if outer is not None and outer.trusted and integrity_refusal is None:
+                # P5: every command's own changes to the outer roots are observed and
+                # recorded when it ends; nothing is put back yet.
+                moved = outer_changes()
+                if moved is not None:
+                    outer_pending = True
+                    outer_moved.add(index)
+                    row["outer_root_residue"] = outer_record(moved, None)
+            boundary = following < len(checks) and checks[following].get("source") == "derived"
+            last = following >= len(checks)
             # Supplied commands are the task owner's own sequence and keep sharing the
             # checkout. A derived check gets the committed candidate, before the runner
             # reads its pinned definition files.
-            if checkout is not None and following < len(checks) and checks[following].get("source") == "derived":
+            if checkout is not None and (boundary or (last and outer is not None and outer_pending)):
                 try:
                     left = _put_back(checkout)
                 except (OSError, subprocess.SubprocessError):
                     left = {"entries": [], "omitted": 0, "head_moved": False, "restored": False}
                 if left is not None:
-                    payload["results"][index]["checkout_residue"] = left
+                    if boundary:
+                        payload["results"][index]["checkout_residue"] = left
                     if not left["restored"]:
                         # The checkout is no longer one this wrapper can vouch for.
                         checkout = None
+            if outer is not None and outer.trusted and integrity_refusal is None and (boundary or last):
+                if checkout is None:
+                    outer.trusted, outer.reason = False, "the checkout could not be put back to the candidate"
+                elif outer_pending:
+                    # Before the next derived check, and once more after the last
+                    # command: remove what was added below the outer roots and
+                    # confirm they are what they were.
+                    restored = outer.restore()
+                    outer_pending = False
+                    row.setdefault("outer_root_residue", outer_record(None, None))["restored"] = restored
+                if not outer.trusted:
+                    integrity_refusal = outer.refusal()
+            if row.get("source") == "derived" and handoff is not None:
+                eligible, reason = _acceptance(
+                    row,
+                    launched=index in launched,
+                    watched=handoff.get("state") == "materialized_watched",
+                    guard_trusted=guard is not None and guard.trusted and at_start.get(index, {}).get("restored", True),
+                    installed=installed_changed.get(index, []),
+                    outer_clean=(
+                        outer is not None
+                        and outer.trusted
+                        and index not in outer_moved
+                        and outer_at_start.get(index, {}).get("restored", True)
+                    ),
+                )
+                row["acceptance_eligible"] = eligible
+                row["acceptance_reason"] = reason
+                if index in outer_at_start:
+                    row["outer_root_restored_before_start"] = outer_at_start[index]
             observation = []
             index = following
         return original_dumps(payload, *args, **kwargs)
