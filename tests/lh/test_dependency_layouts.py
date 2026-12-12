@@ -1623,3 +1623,91 @@ def test_a_bin_map_that_still_differs_after_normalising_is_refused(tmp_path):
     record = capture(repo, tmp_path)
 
     assert (record["status"], record["reason_code"]) == ("rejected", "bin_link_mismatch"), record
+
+
+# -- review round 14 -------------------------------------------------------------------------------
+
+
+def _fixture_behind_a_subdirectory_manifest(repo: Path) -> None:
+    # require('./lib') reads lib/package.json, whose main leads into test/: its fixture answers `fixture-only`.
+    _set_manifest(repo, "node_modules/helper", main="index.js")
+    write(repo / "node_modules/helper/index.js", "module.exports = require('./lib');\n")
+    write(repo / "node_modules/helper/lib/package.json", jtext({"main": "../test/use.js"}))
+    write(repo / "node_modules/helper/test/use.js", "module.exports = require('fixture-only');\n")
+    install_package(repo, "node_modules/helper/test/node_modules/fixture-only", {"version": "9.9.9"})
+
+
+def _fixture_file_named_after_a_locked_package(repo: Path) -> None:
+    # require('runner') from test/ loads test/node_modules/runner.js: a file answers a bare name too.
+    write(repo / "node_modules/helper/test/node_modules/runner.js", "module.exports = 'not the locked runner';\n")
+
+
+def _fixture_root_linked_to_the_root_install(repo: Path) -> None:
+    # The fixture directory is the root install itself: runner@3.1.0 answers what helper locks at 1.0.0.
+    link(repo / "node_modules/helper/test/node_modules", "../../../node_modules")
+
+
+def _fixture_root_linked_to_unlocked_names(repo: Path) -> None:
+    # Listed through its link the fixture holds no locked name; but what it answers is wherever it leads.
+    install_package(repo, "node_modules/helper/vendor/fixture-only", {"version": "9.9.9"})
+    link(repo / "node_modules/helper/test/node_modules", "../vendor")
+
+
+def _fixture_scope_linked_elsewhere(repo: Path) -> None:
+    link(repo / "node_modules/helper/test/node_modules/@demo", "../../../../node_modules/@demo")
+
+
+ROUND_14 = {
+    "fixture-behind-a-subdirectory-manifest": (_fixture_behind_a_subdirectory_manifest, "shadow_entry"),
+    "fixture-file-named-after-a-locked-package": (_fixture_file_named_after_a_locked_package, "shadow_entry"),
+    "fixture-root-linked-to-the-root-install": (_fixture_root_linked_to_the_root_install, "shadow_entry"),
+    "fixture-root-linked-to-unlocked-names": (_fixture_root_linked_to_unlocked_names, "shadow_entry"),
+    "fixture-scope-linked-elsewhere": (_fixture_scope_linked_elsewhere, "shadow_entry"),
+}
+
+
+@pytest.mark.parametrize("tree", sorted(ROUND_14))
+def test_round_14_counterexamples_are_refused_without_routing(tmp_path, tree):
+    change, code = ROUND_14[tree]
+    repo = build_npm_workspace(tmp_path / "repo")
+    change(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", code), record
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", code, False), decision
+
+
+def _snapshot_alias(repo: Path) -> None:
+    """tsx depends on esbuild-lite under the alias `esb`, a name only its snapshot spells."""
+    lock = PNPM_LOCK.replace(
+        "  tsx@4.1.0:\n    dependencies:\n      esbuild-lite: 0.2.0\n",
+        "  tsx@4.1.0:\n    dependencies:\n      esb: esbuild-lite@0.2.0\n",
+    )
+    write(repo / "pnpm-lock.yaml", lock)
+    write(repo / STORE / "lock.yaml", lock)
+    git(repo, "commit", "-q", "-am", "tsx uses esbuild-lite as esb")
+    (repo / STORE / "tsx@4.1.0/node_modules/esbuild-lite").unlink()
+    link(repo / STORE / "tsx@4.1.0/node_modules/esb", "../../esbuild-lite@0.2.0/node_modules/esbuild-lite")
+
+
+def test_a_snapshot_alias_is_captured(tmp_path):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    _snapshot_alias(repo)
+
+    record = capture(repo, tmp_path)
+
+    assert record["status"] == "ready", record
+
+
+def test_a_fixture_holding_a_name_only_a_snapshot_uses_is_refused(tmp_path):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    _snapshot_alias(repo)
+    write(repo / STORE / "tsx@4.1.0/node_modules/tsx/test/node_modules/esb/index.js", "module.exports = 0;\n")
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "shadow_entry"), record
+    assert not decision.routes, decision

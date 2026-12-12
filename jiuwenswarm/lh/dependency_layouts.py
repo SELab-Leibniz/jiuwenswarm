@@ -437,13 +437,21 @@ def _nested_roots(workspace: str, package: str) -> list[str]:
     return found
 
 
-def _entry_targets(manifest: dict) -> list[str]:
-    """Package-relative files a package's own entries name: main, module, browser, bin and exports."""
+def _entry_targets(manifest: dict, base: str = "") -> list[str]:
+    """Package-relative files a manifest's entries name: main, module, browser, bin and exports.
+
+    ``base`` is the package-relative directory of the manifest: Node reads a
+    subdirectory's own ``package.json`` when code requires that directory, and
+    its entries are relative to it.
+    """
     found: list[str] = []
 
     def add(value: object) -> None:
         if isinstance(value, str):
-            normal = posixpath.normpath(value) if "*" not in value else value.removeprefix("./")
+            if base:
+                normal = posixpath.normpath(posixpath.join(base, value.removeprefix("./")))
+            else:
+                normal = posixpath.normpath(value) if "*" not in value else value.removeprefix("./")
             if not posixpath.isabs(normal) and normal != ".." and not normal.startswith("../"):
                 found.append(normal)
         elif isinstance(value, dict):
@@ -486,12 +494,28 @@ _SCAN_FILES = 4000
 _SCAN_BYTES = 32 * 1024 * 1024
 
 
-def _imports_directory(workspace: str, package: str, top: str) -> bool:
-    """Whether any source file of the package outside ``top`` names a path into it.
+def _targets_reach(targets: list[str], inner: str, top: str) -> bool:
+    """Whether any entry target names the fixture's subtree or the test directory above it."""
+    for target in targets:
+        if "*" in target:
+            # An exports pattern reaches every file below its prefix.
+            prefix = target.split("*", 1)[0]
+            if not prefix or (inner + "/").startswith(prefix) or prefix.startswith(top + "/") or prefix == top:
+                return True
+        elif target == inner or target.startswith(inner + "/") or target == top or target.startswith(top + "/"):
+            return True
+    return False
+
+
+def _imports_directory(workspace: str, package: str, top: str, inner: str = "") -> bool:
+    """Whether any source file or subdirectory manifest of the package outside ``top`` leads into it.
 
     A relative specifier with a ``top`` component (``./test/use``,
     ``../test``) in any source file the package ships outside that directory
-    counts, statically or not. Beyond the scan bounds the answer is yes.
+    counts, statically or not. So does a ``package.json`` below the package
+    root whose entries name a path into it (``lib/package.json`` with
+    ``main: ../test/use.js`` answers ``require('./lib')``). Beyond the scan
+    bounds, or with a subdirectory manifest too large to read, the answer is yes.
     """
     pattern = re.compile(r"""['"`](?:\.{1,2}/)+(?:[^'"`\n]*/)?""" + re.escape(top) + r"""(?:/|['"`])""")
     base = os.path.join(workspace, package)
@@ -501,6 +525,29 @@ def _imports_directory(workspace: str, package: str, top: str) -> bool:
         if relative == ".":
             names[:] = [name for name in names if name not in ("node_modules", top)]
         for name in filenames:
+            if name == "package.json" and relative != ".":
+                path = os.path.join(directory, name)
+                files += 1
+                try:
+                    info = os.lstat(path)
+                except OSError:
+                    return True
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if files > _SCAN_FILES or info.st_size > _MANIFEST_BOUND:
+                    return True
+                data = read_bounded(path, _MANIFEST_BOUND)
+                if data is None:
+                    return True
+                try:
+                    manifest = json.loads(data)
+                except (ValueError, RecursionError):
+                    # Node refuses to load a directory through a malformed manifest.
+                    manifest = None
+                where = relative.replace(os.sep, "/")
+                if isinstance(manifest, dict) and _targets_reach(_entry_targets(manifest, where), inner or top, top):
+                    return True
+                continue
             if not name.endswith(_SOURCE_SUFFIXES):
                 continue
             path = os.path.join(directory, name)
@@ -520,16 +567,37 @@ def _imports_directory(workspace: str, package: str, top: str) -> bool:
     return False
 
 
-def _fixture_children(workspace: str, nested: str) -> list[str]:
-    """The package names a fixture ``node_modules`` holds (``name`` or ``@scope/name``)."""
+# A bare ``require(X)`` loads ``node_modules/X`` as a file too: X, X.js, X.json, X.node.
+_FILE_FORMS = (".js", ".json", ".node")
+
+
+def _bare_names(name: str) -> list[str]:
+    """The bare specifiers one ``node_modules`` entry answers (``runner.js`` answers ``runner``)."""
+    return [name, *(name[: -len(suffix)] for suffix in _FILE_FORMS if name.endswith(suffix) and len(name) > len(suffix))]
+
+
+def _fixture_children(workspace: str, nested: str) -> list[str] | None:
+    """The bare names a fixture ``node_modules`` answers (``name`` or ``@scope/name``, file forms included).
+
+    ``None`` when what it answers cannot be told from its own entries: the
+    fixture directory or a scope in it is not a real directory below real
+    directories (a link there answers with whatever it leads to).
+    """
+    if not _real_chain(workspace, nested):
+        return None
     found: list[str] = []
-    for name in _listing(workspace, nested) if _kind(workspace, nested) == "dir" else []:
+    for name in _listing(workspace, nested):
         if name.startswith("."):
             continue
-        if name.startswith("@") and _kind(workspace, f"{nested}/{name}") == "dir":
-            found.extend(f"{name}/{member}" for member in _listing(workspace, f"{nested}/{name}"))
-        else:
-            found.append(name)
+        if name.startswith("@"):
+            kind = _kind(workspace, f"{nested}/{name}")
+            if kind == "dir":
+                for member in _listing(workspace, f"{nested}/{name}"):
+                    found.extend(f"{name}/{form}" for form in _bare_names(member))
+                continue
+            if kind == "link":
+                return None
+        found.extend(_bare_names(name))
     return found
 
 
@@ -570,7 +638,8 @@ def _fixture_root(
     subtree = nested[: -len("/node_modules")]
     if any(location == subtree or location.startswith(subtree + "/") for location in locations):
         return False
-    if any(name in names and name not in _NODE_BUILTINS for name in _fixture_children(workspace, nested)):
+    children = _fixture_children(workspace, nested)
+    if children is None or any(name in names and name not in _NODE_BUILTINS for name in children):
         # A locked package name inside a fixture would displace the locked version for
         # whatever reaches the fixture's directory, however that code was reached.
         return False
@@ -587,17 +656,11 @@ def _fixture_root(
     if top not in _TEST_DIRECTORIES:
         # Only a published test directory can be told apart from code the package runs.
         return False
-    for target in _entry_targets(manifest):
-        if "*" in target:
-            # An exports pattern reaches every file below its prefix.
-            prefix = target.split("*", 1)[0]
-            if not prefix or (inner + "/").startswith(prefix) or prefix.startswith(top + "/") or prefix == top:
-                return False
-        elif target == inner or target.startswith(inner + "/") or target == top or target.startswith(top + "/"):
-            return False
+    if _targets_reach(_entry_targets(manifest), inner, top):
+        return False
     if _reaches_into(workspace, package, top):
         return False
-    return not _imports_directory(workspace, package, top)
+    return not _imports_directory(workspace, package, top, inner)
 
 
 def _ancestor_commands(workspace: str, holder: str, command: str) -> bool:
@@ -1219,6 +1282,13 @@ def pnpm_no_root_plan(
         for entry in importers.values()
         for field_name in _PNPM_FIELDS
         for name in (entry.get(field_name) or {})
+    } | {
+        # An alias only a snapshot spells is a name its package resolves too.
+        str(name)
+        for snapshot in snapshots.values()
+        if isinstance(snapshot, dict)
+        for field_name in ("dependencies", "optionalDependencies")
+        for name in (snapshot.get(field_name) or {})
     }
     installed = set()
     for dep_path, directory in directories.items():
