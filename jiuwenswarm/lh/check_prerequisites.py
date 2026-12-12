@@ -639,14 +639,28 @@ def _usable_file(path: str, *, executable: bool) -> bool:
         return False
 
 
+def _strict_path(path: str) -> str | None:
+    """The real path of an existing ``path`` with every component resolved, or ``None``."""
+    try:
+        return os.path.realpath(path, strict=True)
+    except (OSError, ValueError):
+        return None
+
+
 def _owned_by(root: str, resolved: str, item: dict) -> bool:
-    """Whether a ``.bin`` entry's final file is the recorded file, inside the recorded provider."""
-    provider = os.path.realpath(os.path.join(root, str(item.get("package"))))
+    """Whether a ``.bin`` entry's final file is the recorded file and belongs to the recorded provider.
+
+    Inside the provider's real directory and below none of its ``node_modules``:
+    a nested install there is another package.
+    """
+    provider = _strict_path(os.path.join(root, str(item.get("package"))))
+    if provider is None or resolved != _strict_path(os.path.join(root, str(item.get("file")))):
+        return False
     try:
         inside = os.path.commonpath([resolved, provider]) == provider
     except ValueError:
         return False
-    return inside and resolved == os.path.realpath(os.path.join(root, str(item.get("file"))))
+    return inside and "node_modules" not in os.path.relpath(resolved, provider).split(os.sep)
 
 
 def _expected_problem(root: str, item: dict, roots: list[str]) -> str | None:
@@ -667,7 +681,8 @@ def _expected_problem(root: str, item: dict, roots: list[str]) -> str | None:
             return "dependency link does not name its expected target: " + path
         if not _real_directories(root, target, include_last=True):
             return "dependency link does not resolve to a real directory: " + path
-        if os.path.realpath(full) != os.path.realpath(os.path.join(root, target)):
+        real = _strict_path(full)
+        if real is None or not os.path.isdir(full) or real != _strict_path(os.path.join(root, target)):
             # The literal and its lexical reading are right, the real resolution is not.
             return "dependency link resolves elsewhere on the file system: " + path
         if item["link"] == "workspace":
@@ -694,12 +709,14 @@ def _expected_problem(root: str, item: dict, roots: list[str]) -> str | None:
             return "expected .bin link is missing: " + path
         if literal != item.get("target") or lexical_target(posixpath.dirname(path), literal) != item.get("file"):
             return ".bin link does not name its provider's file: " + path
-        resolved = os.path.realpath(full)
+        resolved = _strict_path(full)
+        if resolved is None:
+            return ".bin link does not reach an existing file: " + path
         if os.path.commonpath([resolved, real_root]) != real_root:
             return ".bin link leaves the checkout: " + path
         if not _owned_by(root, resolved, item):
             return ".bin link does not end at its provider's own file: " + path
-        if not _usable_file(resolved, executable=True):
+        if not _usable_file(full, executable=True):
             return ".bin entry is not an executable file: " + path
         return None
     if kind == "shim":
@@ -711,10 +728,14 @@ def _expected_problem(root: str, item: dict, roots: list[str]) -> str | None:
             return ".bin shim NODE_PATH leaves the captured roots: " + path
         if lexical_target(posixpath.dirname(path), shim["exec"]) != item.get("file"):
             return ".bin shim does not run its provider's file: " + path
-        resolved = os.path.realpath(os.path.join(root, str(item.get("file"))))
-        if os.path.commonpath([resolved, real_root]) != real_root or not _owned_by(root, resolved, item):
+        resolved = _strict_path(os.path.join(root, str(item.get("file"))))
+        if resolved is None or os.path.commonpath([resolved, real_root]) != real_root or not _owned_by(
+            root, resolved, item
+        ):
             return ".bin shim target is not its provider's own file: " + path
-        if not _usable_file(full, executable=True) or not _usable_file(resolved, executable=False):
+        if not _usable_file(full, executable=True) or not _usable_file(
+            os.path.join(root, str(item.get("file"))), executable=False
+        ):
             return ".bin shim is not executable or runs no file: " + path
         return None
     return "expected dependency entry is malformed: " + path
@@ -839,6 +860,22 @@ def _scan_outer_roots(root: str, skip: set[str]) -> tuple[dict[str, tuple], set[
     return entries, roots
 
 
+def _file_digest(path: str) -> str | None:
+    """The sha256 of one regular file, read without following a link; ``None`` when it cannot be read."""
+    digest = hashlib.sha256()
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            while True:
+                chunk = stream.read(_CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
 def _observe_outer_roots(root: str) -> "_OuterRoots | None":
     """The initial outer-root state of a sealed checkout, or ``None`` when it cannot be taken."""
     try:
@@ -865,6 +902,10 @@ class _OuterRoots:
         self.root = root
         self.skip: set[str] = set()
         self.initial, self.initial_roots = _scan_outer_roots(root, self.skip)
+        # What each initial file holds: the only proof that a rewritten one has its bytes again.
+        self.digests = {
+            path: _file_digest(os.path.join(root, path)) for path, state in self.initial.items() if state[0] == "file"
+        }
         self.trusted = True
         self.reason = ""
 
@@ -890,6 +931,7 @@ class _OuterRoots:
         return True
 
     def _restore(self, *, clean: bool) -> str | None:
+        del clean  # A clean Git status is no content proof; see below.
         current, _roots = _scan_outer_roots(self.root, self.skip)
         added = sorted(path for path in current if path not in self.initial)
         added_set = set(added)
@@ -928,15 +970,15 @@ class _OuterRoots:
             before = self.initial[path]
             if state == before:
                 continue
-            # A tracked file or link the put-back rewrote has a new identity but the
-            # candidate's content: acceptable only when Git just confirmed the
-            # checkout clean, and only with the same kind, size and mode or target.
-            rewritten = (
-                clean
-                and path in tracked
-                and state[0] == before[0]
-                and (state[1:3] == before[1:3] if state[0] == "file" else state[0] == "link" and state[1] == before[1])
-            )
+            # A file or link the put-back rewrote has a new identity. It is accepted only
+            # with proof of its content: the same kind, size and mode and the same sha256
+            # as initially (a link: the same target). A clean Git status proves nothing
+            # (``assume-unchanged`` hides a rewrite).
+            if state[0] == "file" and before[0] == "file" and state[1:3] == before[1:3]:
+                initial = self.digests.get(path)
+                rewritten = initial is not None and _file_digest(os.path.join(self.root, path)) == initial
+            else:
+                rewritten = state[0] == "link" and before[0] == "link" and state[1] == before[1]
             if not rewritten:
                 return "the outer dependency roots differ from their initial state: " + path
             settled[path] = state
@@ -2501,7 +2543,14 @@ def run_observed(
             # 2. Before the next derived check and after the last command: put the
             #    checkout back, then the outer roots, then the copy, and confirm each.
             #    Supplied commands keep sharing the checkout among themselves.
-            if checkout is not None and (boundary or (last and outer is not None and outer_pending)):
+            watched = (handoff or {}).get("state") == "materialized_watched" and guard is not None
+            if (boundary or last) and watched and integrity_refusal is None:
+                # Before anything is put back: is the copy, as the expected entries see it
+                # (links to tracked workspace packages included), still what was captured?
+                touched = verify_expected_layout(root, dependencies)
+                if touched is not None and row.get("source") == "derived":
+                    installed_changed[index] = [*installed_changed.get(index, []), touched]
+            if checkout is not None and (boundary or (last and (watched or (outer is not None and outer_pending)))):
                 try:
                     left = _put_back(checkout)
                 except (OSError, subprocess.SubprocessError):
@@ -2538,6 +2587,14 @@ def run_observed(
                         prerequisite["restored"] = restoration["restored"]
                     if not restoration["restored"]:
                         fail_integrity(guard.reason or "the copied dependencies could not be put back")
+                if watched and integrity_refusal is None:
+                    # The final confirmation of every boundary, the last one included.
+                    if checkout is None:
+                        fail_integrity("the checkout could not be put back to the candidate")
+                    else:
+                        confirmed = verify_expected_layout(root, dependencies)
+                        if confirmed is not None:
+                            fail_integrity(confirmed)
             if row.get("source") == "derived" and handoff is not None:
                 eligible, reason = _acceptance(
                     row,

@@ -491,3 +491,42 @@ def test_a_cache_below_any_node_modules_level_is_not_an_install_but_a_shadow_fil
     assert check_prerequisites._installed_entries(paths, packages, directories) == [
         "node_modules/x.js", "node_modules/helper/index.js",
     ]
+
+
+def test_a_rewrite_git_does_not_report_is_not_accepted_as_put_back(tmp_path):
+    """Review round 12: a clean Git status is no proof that a committed root file has its bytes again."""
+    repo = build_project(tmp_path / "repo")
+    record = captured(repo, tmp_path)
+    commit_fixture_root(repo)
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+    hide = (
+        "printf \"module.exports = 'MOCK';\\n\" > fixtures/node_modules/mock.js && "
+        "git update-index --assume-unchanged fixtures/node_modules/mock.js"
+    )
+
+    rows = by_name(run_wrapper(
+        tmp_path, checkout, candidate,
+        [derived("hide", hide), derived("after", "grep -q mock fixtures/node_modules/mock.js && " + SUMMARY)],
+        handed(record),
+    ))
+
+    assert rows["after"]["dependency_prerequisite"]["kind"] == "dependency_integrity", rows["after"]
+    assert rows["after"].get("acceptance_eligible") is not True
+
+
+def test_the_last_check_gets_its_final_put_back_and_confirmation(tmp_path):
+    """Review round 12: a last check that edits what a workspace link resolves to is no evidence."""
+    repo = build_npm_workspace(tmp_path / "repo")
+    record = captured(repo, tmp_path)
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+
+    (row,) = run_wrapper(
+        tmp_path, checkout, candidate,
+        [derived("last", "printf ' ' >> packages/a/package.json && " + SUMMARY)],
+        handed(record),
+    )
+
+    assert row["status"] == "passed"
+    assert (row["acceptance_eligible"], row["acceptance_reason"]) == (False, "dependencies_changed")
