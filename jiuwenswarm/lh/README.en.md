@@ -517,10 +517,14 @@ All checks run before the findings are summarised by a fixed priority:
 non-routing `unsafe` > routing `unsafe` (`install_drift` >
 `nested_install_record` > `root_not_ignored`) > `unsupported_layout` >
 `supported`. `install_drift` and `nested_install_record` are judged only in
-the npm workspace domain; there, once the install differs from the lock, the
-`.bin`, shadow and workspace-link findings that follow from it are judged as
-`install_drift`, while safety checks outside the plan, bounds and read failures
-keep their own rank. Independent npm subprojects (beside, at most, a root npm
+the npm workspace domain. Where a layout has a routing finding (an install
+difference, or a layout limit such as `pnpm_shim_absolute_node_path`), the
+`.bin`, shadow and link findings derived from the install are judged with it,
+while safety checks outside the plan, bounds and read failures keep their own
+rank. A published test fixture `node_modules` below a package subdirectory
+(holding no lock location and no file the package's own entries name) is only
+a warning, `nested_fixture_node_modules`; a pnpm package's own bins may sit in
+its own `node_modules/.bin`. Independent npm subprojects (beside, at most, a root npm
 lock that names none of them) get only the common safety checks. The capture
 gives the same set of findings the same reason, by the same priority.
 

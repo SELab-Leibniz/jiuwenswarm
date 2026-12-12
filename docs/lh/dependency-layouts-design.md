@@ -169,6 +169,40 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     `NODE_PATH`、一个命令两个提供者）在预检与捕获中都得到可路由的 `unsupported_layout` / `pnpm_shim_absolute_node_path`（用例
     `test_optique_shaped_shims_route_the_same_way_in_the_preflight_and_the_capture`）。变异 `capture-ranked`、`pnpm-provider-choice`。
 
+**F. `ccd07b77` 真实镜像结果带出的三处判定（待复审）。** delegation 按第 14 条路由；另三类：
+
+17. **包内发布的测试夹具（quill、happy-dom ×2）。** 第 9 条③对包内任意深度的 `node_modules` 一律判遮蔽，而真实树里有包自带的测试夹具：
+    quill 的 `node_modules/eslint-import-resolver-webpack/node_modules/resolve/test/shadowed_core/node_modules`，happy-dom 的
+    `node_modules/app-module-path/test/node_modules`。Node 从文件 F 查找时只看 F 的祖先目录中的 `node_modules`，所以包 `P` 的子目录
+    `D` 下的 `D/node_modules`（不是 `P/node_modules` 本身）只影响 `D` 子树中的文件。规则：若 `D` 子树中没有任何 lock 安装位置，
+    也没有该包自己入口所指的文件（`main`、`module`、`browser`、`exports` 的各个目标、`bin` 的各个目标——每个 `.bin` 项启动的都是某个
+    提供者的 bin 目标），则允许并记警告 `nested_fixture_node_modules`（带 samples）；否则仍判 `shadow_entry`。包的 `package.json`
+    读不出时不算夹具。规则 D 的 store 包同样处理。第 11 轮复审阻塞 7 的反例（`helper/lib/node_modules/runner`）在 `lib/` 有该包运行的
+    入口时仍被拒（用例 `extra-node-modules-inside-a-package`，夹具中 `helper` 的 `main` 为 `lib/index.js`）。用例
+    `test_a_published_fixture_node_modules_is_a_recorded_warning`、`test_a_nested_node_modules_beside_what_the_package_runs_is_a_shadow`
+    （`bin`、`main`、`exports` 目标三种），变异 `fixture-entries`、`fixture-allowed`。残余风险：包在运行时按字符串拼出的路径动态加载
+    `D` 下的文件（不经入口）不在入口集合里；这类加载也同样可以绕过 lock，不是本规则新增的面。
+18. **pnpm 包自己的 bin（optique 的 esbuild）。** pnpm 会把包自己的 bin 链进它自己的 `node_modules/.bin`（实测
+    `node_modules/.pnpm/esbuild@0.25.12/node_modules/esbuild/node_modules/.bin/esbuild` 执行 `"$basedir/../../bin/esbuild"`，即 esbuild
+    `package.json` 中 `"bin": {"esbuild": "bin/esbuild"}`）。规则：`<pkg>/node_modules/.bin/<cmd>` 的合法提供者还包括拥有该
+    `node_modules` 的包本身，shim 运行的文件须逐字等于它自己 bin 映射中的文件并位于它的目录内；这些命令存在时核对，不存在时不要求
+    （pnpm 只在部分情况下这样链接）。用例 `test_a_store_packages_own_bin_shim_is_accepted`、
+    `test_a_store_packages_own_bin_shim_must_run_its_own_bin_file`，变异 `pnpm-own-bin`。
+19. **折叠推广到可路由的布局限制码，捕获按优先级覆盖全部检查。** 第 15 条只在 `install_drift` 时折叠。推广为：同一布局的发现中只要有
+    可路由的码——可路由的 `unsafe` 子码（`install_drift`、`nested_install_record`、`root_not_ignored`）或任何 `unsupported_layout` 码
+    （如 `pnpm_shim_absolute_node_path`、`range_unsupported`）——计划内由安装状态推出的 `bin_link_mismatch`、`bin_missing`、
+    `bin_not_executable`、`shadow_entry`、`workspace_link_mismatch`、`pnpm_store_mismatch` 都折叠进其中按决策表排第一的那个码。
+    理由同第 15 条：路由后普通模式使用镜像原地的安装，不复制、不交接、不监控。计划之外的通用安全检查（根内链接、根下入库文件、
+    根类型、忽略规则来源、标记）、上限与读取失败、lock 与声明的不一致都不折叠。**这改变了第 11 轮修订中第 8 条③的结论**：错误的
+    shim 目标与绝对 `NODE_PATH` 并存时，现在按 `pnpm_shim_absolute_node_path` 路由（用例
+    `test_a_wrong_shim_beside_an_absolute_node_path_routes_with_the_layout_limit`）；没有可路由码时，错误 shim 仍是不可路由的
+    `bin_link_mismatch`（用例 `test_a_wrong_shim_without_a_routing_finding_still_does_not_route`）。正式捕获改为收集资格检查的
+    全部发现（含计划外的根内链接和 P6），再按与预检相同的 `_rank` 取第一项作为原因：eicrud 镜像中手工建的
+    `cli/node_modules/@eicrud/shared -> /app/shared` 让预检与捕获都给出不可路由的 `absolute_link`（用例
+    `test_a_link_leaving_the_workspace_still_outranks_the_drift_it_comes_with`；eicrud 因此保持 LH，这是设计未授权放宽绝对链接时的
+    保守结果）。optique 的真实形态在预检与捕获中都是可路由的 `pnpm_shim_absolute_node_path`。变异 `drift-consequences`（现为折叠总开关）、
+    `capture-ranked-all`。
+
 尚未处理的非阻塞项：P6 中根目录带斜杠与不带斜杠查询的统一、旧布局中已声明但磁盘缺失的 workspace link 的专门用例、v1 writer identity
 兼容测试（非阻塞 5）；正文 §3.3/§3.4 与验收表尚未逐条并入本节（非阻塞 6，本节即当前语义）；真实镜像最终验收（非阻塞 7）。
 
