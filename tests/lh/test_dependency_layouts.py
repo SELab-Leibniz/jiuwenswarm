@@ -1929,3 +1929,19 @@ def test_an_importer_field_that_is_no_map_is_a_finding_not_an_exception(tmp_path
 
     assert (record["status"], record["reason_code"]) == ("rejected", "lock_invalid"), record
     assert (decision.reason_code, decision.routes) == ("lock_invalid", False), decision
+
+
+def test_pnpm_reads_a_package_entries_with_its_own_bin_rule(tmp_path):
+    # pnpm keeps `bin: {}`: directories.bin names no command, so test/bin is no entry and test/ holds a fixture.
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    location = STORE + "/tiny@1.2.0/node_modules/tiny"
+    write(repo / location / "package.json", jtext(
+        {"name": "tiny", "version": "1.2.0", "bin": {}, "directories": {"bin": "./test/bin"}}))
+    write(repo / location / "test/bin/tiny-cli", "#!/usr/bin/env node\n", 0o755)
+    write(repo / location / "test/node_modules/fixture-only/index.js", "module.exports = 0;\n")
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert record["status"] == "ready", record

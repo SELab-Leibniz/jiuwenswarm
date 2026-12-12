@@ -495,12 +495,13 @@ def _nested_roots(workspace: str, package: str) -> list[str]:
     return found
 
 
-def _entry_targets(manifest: dict, base: str = "") -> list[str]:
+def _entry_targets(manifest: dict, base: str = "", *, pnpm: bool = False) -> list[str]:
     """Package-relative files a manifest's entries name: main, module, browser, bin and exports.
 
     ``base`` is the package-relative directory of the manifest: Node reads a
     subdirectory's own ``package.json`` when code requires that directory, and
-    its entries are relative to it.
+    its entries are relative to it. ``pnpm`` reads ``bin`` as pnpm does
+    (``_drops_bin``), so the commands are the ones the install derived.
     """
     found: list[str] = []
 
@@ -521,7 +522,7 @@ def _entry_targets(manifest: dict, base: str = "") -> list[str]:
 
     for field_name in ("main", "module", "browser", "exports", "imports"):
         add(manifest.get(field_name))
-    dropped = _drops_bin(manifest.get("bin"))
+    dropped = _drops_bin(manifest.get("bin"), pnpm=pnpm)
     bins = None if dropped else _bins(manifest.get("bin"), str(manifest.get("name") or ""))
     add(list((bins or {}).values()))
     directories = manifest.get("directories")
@@ -554,7 +555,7 @@ def _targets_reach(targets: list[str], inner: str, top: str) -> bool:
     return False
 
 
-def _imports_directory(workspace: str, package: str, top: str, inner: str = "") -> bool:
+def _imports_directory(workspace: str, package: str, top: str, inner: str = "", *, pnpm: bool = False) -> bool:
     """Whether any source file or subdirectory manifest of the package outside ``top`` leads into it.
 
     A relative specifier with a ``top`` component (``./test/use``,
@@ -594,7 +595,9 @@ def _imports_directory(workspace: str, package: str, top: str, inner: str = "") 
                     # Node refuses to load a directory through a malformed manifest.
                     manifest = None
                 where = relative.replace(os.sep, "/")
-                if isinstance(manifest, dict) and _targets_reach(_entry_targets(manifest, where), inner or top, top):
+                if isinstance(manifest, dict) and _targets_reach(
+                    _entry_targets(manifest, where, pnpm=pnpm), inner or top, top
+                ):
                     return True
                 continue
             if not name.endswith(_SOURCE_SUFFIXES):
@@ -674,6 +677,8 @@ def _fixture_root(
     nested: str,
     locations: list[str] | tuple[str, ...],
     names: set[str] | frozenset[str] = frozenset(),
+    *,
+    pnpm: bool = False,
 ) -> bool:
     """Whether a ``node_modules`` inside a package below one of its subdirectories is only a fixture.
 
@@ -706,11 +711,11 @@ def _fixture_root(
     if top not in _TEST_DIRECTORIES:
         # Only a published test directory can be told apart from code the package runs.
         return False
-    if _targets_reach(_entry_targets(manifest), inner, top):
+    if _targets_reach(_entry_targets(manifest, pnpm=pnpm), inner, top):
         return False
     if _reaches_into(workspace, package, top):
         return False
-    return not _imports_directory(workspace, package, top, inner)
+    return not _imports_directory(workspace, package, top, inner, pnpm=pnpm)
 
 
 def _ancestor_commands(workspace: str, holder: str, command: str) -> bool:
@@ -1552,7 +1557,7 @@ def pnpm_no_root_plan(
             continue
         plan.expected.append({"path": location, "package": found["name"], "version": found["version"]})
         for nested in _nested_roots(base, location):
-            if _fixture_root(base, location, nested, (), locked_names):
+            if _fixture_root(base, location, nested, (), locked_names, pnpm=True):
                 plan.warn("nested_fixture_node_modules", f"a fixture node_modules inside a package: {nested}")
                 continue
             plan.fail("shadow_entry", f"a node_modules no lock entry names: {nested}")
