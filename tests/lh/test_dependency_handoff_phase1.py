@@ -594,3 +594,29 @@ def test_a_handed_workspace_command_moved_to_a_twin_file_stops_the_next_check(tm
 
     assert rows["move"]["dependency_handoff"]["state"] == "materialized_watched", rows["move"]
     assert rows["after"]["dependency_prerequisite"]["kind"] == "dependency_integrity", rows["after"]
+
+
+def test_a_put_back_that_reports_success_is_still_confirmed(tmp_path, monkeypatch):
+    """Review round 14: the confirmation after the put-back is its own guard, not the put-back's word."""
+    repo = build_npm_workspace(tmp_path / "repo")
+    record = captured(repo, tmp_path)
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+    marker = tmp_path / "next-ran"
+
+    def claims_restored(_checkout):
+        return {"entries": [], "omitted": 0, "head_moved": False, "restored": True}
+
+    monkeypatch.setattr(check_prerequisites, "_put_back", claims_restored)
+
+    rows = by_name(run_in_process(
+        tmp_path, monkeypatch, checkout, candidate,
+        [derived("edit", "printf ' ' >> packages/a/package.json"), derived("next", f"touch {marker}")],
+        (Path(record["input_dir"]), record["manifest_sha256"]),
+    ))
+
+    # The edit really ran on a watched copy: only the confirmation is left to catch it.
+    assert rows["edit"]["dependency_handoff"]["state"] == "materialized_watched", rows["edit"]
+    assert rows["edit"].get("dependency_prerequisite") is None, rows["edit"]
+    assert not marker.exists()
+    assert rows["next"]["dependency_prerequisite"]["kind"] == "dependency_integrity", rows["next"]
