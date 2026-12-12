@@ -619,15 +619,16 @@ def parse_pnpm_shim(text: str) -> dict | None:
 
 
 def shim_node_path_problem(shim_path: str, node_path: list[str] | None, roots: list[str]) -> str | None:
-    """Every ``NODE_PATH`` entry of a shim must lie inside a captured root.
+    """A shim's ``NODE_PATH`` must not name anything this copy cannot vouch for.
 
-    Entries are read as the shell would: an absolute entry names a directory
-    outside the checkout the copy lives in, so it is never inside a root.
+    An absolute entry names a directory outside the checkout the copy lives in
+    (pnpm 10 writes the install's own paths); a bare relative entry is read
+    against the process's working directory, not the shim's, so where it leads
+    cannot be proved either. Any entry is therefore a problem.
     """
-    for entry in node_path or ():
-        resolved = lexical_target(posixpath.dirname(shim_path), entry)
-        if resolved is None or not within_roots(resolved, roots):
-            return "pnpm shim NODE_PATH leaves the captured roots: " + shim_path
+    del roots  # No entry can be proved inside them; kept for the callers' signature.
+    if node_path:
+        return "pnpm shim exports a NODE_PATH this copy cannot vouch for: " + shim_path
     return None
 
 
@@ -636,6 +637,16 @@ def _usable_file(path: str, *, executable: bool) -> bool:
         return os.path.isfile(path) and (not executable or os.access(path, os.X_OK))
     except OSError:
         return False
+
+
+def _owned_by(root: str, resolved: str, item: dict) -> bool:
+    """Whether a ``.bin`` entry's final file is the recorded file, inside the recorded provider."""
+    provider = os.path.realpath(os.path.join(root, str(item.get("package"))))
+    try:
+        inside = os.path.commonpath([resolved, provider]) == provider
+    except ValueError:
+        return False
+    return inside and resolved == os.path.realpath(os.path.join(root, str(item.get("file"))))
 
 
 def _expected_problem(root: str, item: dict, roots: list[str]) -> str | None:
@@ -656,6 +667,9 @@ def _expected_problem(root: str, item: dict, roots: list[str]) -> str | None:
             return "dependency link does not name its expected target: " + path
         if not _real_directories(root, target, include_last=True):
             return "dependency link does not resolve to a real directory: " + path
+        if os.path.realpath(full) != os.path.realpath(os.path.join(root, target)):
+            # The literal and its lexical reading are right, the real resolution is not.
+            return "dependency link resolves elsewhere on the file system: " + path
         if item["link"] == "workspace":
             blob = item.get("manifest_blob")
             data = read_bounded(os.path.join(root, target, "package.json"), _DEPENDENCY_MANIFEST_BYTES)
@@ -683,21 +697,23 @@ def _expected_problem(root: str, item: dict, roots: list[str]) -> str | None:
         resolved = os.path.realpath(full)
         if os.path.commonpath([resolved, real_root]) != real_root:
             return ".bin link leaves the checkout: " + path
+        if not _owned_by(root, resolved, item):
+            return ".bin link does not end at its provider's own file: " + path
         if not _usable_file(resolved, executable=True):
             return ".bin entry is not an executable file: " + path
         return None
     if kind == "shim":
         data = read_bounded(full, _PACKAGE_JSON_BYTES)
         shim = parse_pnpm_shim(data.decode("utf-8", "replace")) if data is not None else None
-        if shim is None or shim["exec"] != item.get("exec"):
+        if shim is None or shim["exec"] != item.get("exec") or shim["prog"] != "node":
             return ".bin shim is not the expected pnpm shim: " + path
         if shim_node_path_problem(path, shim["node_path"], roots) is not None:
             return ".bin shim NODE_PATH leaves the captured roots: " + path
         if lexical_target(posixpath.dirname(path), shim["exec"]) != item.get("file"):
             return ".bin shim does not run its provider's file: " + path
         resolved = os.path.realpath(os.path.join(root, str(item.get("file"))))
-        if os.path.commonpath([resolved, real_root]) != real_root:
-            return ".bin shim target leaves the checkout: " + path
+        if os.path.commonpath([resolved, real_root]) != real_root or not _owned_by(root, resolved, item):
+            return ".bin shim target is not its provider's own file: " + path
         if not _usable_file(full, executable=True) or not _usable_file(resolved, executable=False):
             return ".bin shim is not executable or runs no file: " + path
         return None
@@ -767,16 +783,21 @@ def resolution_roots(manifest: dict | None) -> set[str] | None:
 
 
 def _outer_state(info: os.stat_result, path: str) -> tuple:
-    """The identity of one entry below an outer root: directories by inode and mode only."""
+    """The identity of one entry below an outer root.
+
+    Directories by inode and mode only (their times say only that entries
+    changed, which the listing settles); files by size, mode, inode, mtime and
+    ctime, so a same-length rewrite is seen; links by target and inode.
+    """
     if stat.S_ISLNK(info.st_mode):
         try:
-            return ("link", os.readlink(path))
+            return ("link", os.readlink(path), info.st_ino)
         except OSError:
-            return ("link", None)
+            return ("link", None, info.st_ino)
     if stat.S_ISDIR(info.st_mode):
         return ("dir", info.st_ino, stat.S_IMODE(info.st_mode))
     if stat.S_ISREG(info.st_mode):
-        return ("file", info.st_size, stat.S_IMODE(info.st_mode))
+        return ("file", info.st_size, stat.S_IMODE(info.st_mode), info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
     return ("other", stat.S_IFMT(info.st_mode))
 
 
@@ -856,9 +877,10 @@ class _OuterRoots:
             return None
         return {"changed": changed, "removed": removed, "added": added}
 
-    def restore(self) -> bool:
+    def restore(self, *, clean: bool) -> bool:
+        """Put the outer roots back; ``clean`` says Git confirmed the checkout is the candidate."""
         try:
-            problem = self._restore()
+            problem = self._restore(clean=clean)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             problem = f"cannot restore the outer dependency roots: {exc}"
         if problem is not None:
@@ -867,16 +889,16 @@ class _OuterRoots:
             return False
         return True
 
-    def _restore(self) -> str | None:
+    def _restore(self, *, clean: bool) -> str | None:
         current, _roots = _scan_outer_roots(self.root, self.skip)
         added = sorted(path for path in current if path not in self.initial)
         added_set = set(added)
         tops = [path for path in added if posixpath.dirname(path) not in added_set]
+        listed = _git_bytes(["ls-files", "-z"], self.root)
+        if listed.returncode != 0:
+            return "cannot list the checkout's tracked files"
+        tracked = {os.fsdecode(name) for name in listed.stdout.split(b"\0") if name}
         if tops:
-            listed = _git_bytes(["ls-files", "-z"], self.root)
-            if listed.returncode != 0:
-                return "cannot list the checkout's tracked files"
-            tracked = {os.fsdecode(name) for name in listed.stdout.split(b"\0") if name}
             for path in tops:
                 if any(name == path or name.startswith(path + "/") for name in tracked):
                     return "a tracked file is below an added dependency entry: " + path
@@ -899,8 +921,26 @@ class _OuterRoots:
                 else:
                     os.unlink(full)
         now, _roots = _scan_outer_roots(self.root, self.skip)
-        if now != self.initial:
+        if set(now) != set(self.initial):
             return "the outer dependency roots differ from their initial state"
+        settled = dict(self.initial)
+        for path, state in now.items():
+            before = self.initial[path]
+            if state == before:
+                continue
+            # A tracked file or link the put-back rewrote has a new identity but the
+            # candidate's content: acceptable only when Git just confirmed the
+            # checkout clean, and only with the same kind, size and mode or target.
+            rewritten = (
+                clean
+                and path in tracked
+                and state[0] == before[0]
+                and (state[1:3] == before[1:3] if state[0] == "file" else state[0] == "link" and state[1] == before[1])
+            )
+            if not rewritten:
+                return "the outer dependency roots differ from their initial state: " + path
+            settled[path] = state
+        self.initial = settled
         return None
 
     def refusal(self) -> str:
@@ -915,22 +955,30 @@ class _OuterRoots:
 # -- the acceptance eligibility of one derived check's result (section 8) ------------------
 
 # Test-runner summaries that say how many tests ran. Anything else proves nothing.
-_TEST_SUMMARIES = (
-    re.compile(r"^Tests:\s+(?:[^\n]*?,\s*)?(\d+) total\s*$", re.M),  # Jest
-    re.compile(r"^\s*Tests\s+[^\n]*\((\d+)\)\s*$", re.M),  # Vitest
-    re.compile(r"^#\s*tests\s+(\d+)\s*$", re.M),  # TAP, node:test
-    re.compile(r"^\s*ℹ tests (\d+)\s*$", re.M),  # node:test spec reporter
+# Only passed and failed tests executed an assertion; skipped, todo and pending did not.
+_SUMMARY_LINES = (
+    re.compile(r"^Tests:\s+([^\n]*\d+ total)\s*$", re.M),  # Jest
+    re.compile(r"^\s*Tests\s+([^\n]*\(\d+\))\s*$", re.M),  # Vitest
 )
-_MOCHA = re.compile(r"^\s*(\d+) (passing|failing|pending)\b", re.M)
+_EXECUTED = re.compile(r"(\d+) (passed|failed)\b")
+_COUNTERS = (
+    re.compile(r"^#\s*(pass|fail)\s+(\d+)\s*$", re.M),  # TAP, node:test
+    re.compile("^\\s*\u2139 (pass|fail) (\\d+)\\s*$", re.M),  # node:test spec reporter
+)
+_MOCHA = re.compile(r"^\s*(\d+) (passing|failing)\b", re.M)
 
 
 def _executed_tests(row: dict) -> int | None:
-    """How many tests the run's own output says ran, or ``None`` when it names no summary."""
+    """How many tests the run's own output says executed (passed or failed); ``None`` without a summary."""
     text = "\n".join(str(row.get(stream) or "") for stream in ("stdout_tail", "stderr_tail"))
-    for pattern in _TEST_SUMMARIES:
+    for pattern in _SUMMARY_LINES:
         found = pattern.findall(text)
         if found:
-            return int(found[-1])
+            return sum(int(number) for number, _kind in _EXECUTED.findall(found[-1]))
+    for pattern in _COUNTERS:
+        found = pattern.findall(text)
+        if found:
+            return sum(int(number) for _kind, number in found)
     counted = _MOCHA.findall(text)
     if counted:
         return sum(int(number) for number, _kind in counted)
@@ -1701,6 +1749,17 @@ def _installed_entries(paths: list[str], packages: frozenset[str], directories: 
         if path in directories or path.rpartition("/")[0] in directories:
             installed.append(path)
             continue
+        parts = path.split("/")
+        last = len(parts) - 1 - parts[::-1].index("node_modules") if "node_modules" in parts else -1
+        if 0 <= last < len(parts) - 1:
+            child = parts[last + 1]
+            if child.startswith(".") and child != ".bin":
+                # A dot-entry at any node_modules level: a runner's cache, not an install.
+                continue
+            if last + 2 == len(parts) and not child.startswith("@"):
+                # A file or link directly in node_modules (x.js beside x/) can shadow a package.
+                installed.append(path)
+                continue
         # The entry itself or one of its directories is an install location.
         location = path
         while location and location not in packages:
@@ -2081,7 +2140,11 @@ def run_observed(
     # before anything is copied. Set when they cannot be put back: every later
     # command of the observation then runs this refusal instead.
     outer: _OuterRoots | None = None
+    # One irreversible state for the whole observation: once any scan, removal,
+    # restore or confirmation fails, every later command -- supplied or derived --
+    # runs this refusal instead of its own.
     integrity_refusal: str | None = None
+    integrity_reason = ""
     if derived and dependency_input is not None:
         if checkout is not None:
             outer = _observe_outer_roots(root)
@@ -2119,6 +2182,20 @@ def run_observed(
     outer_moved: set[int] = set()
     outer_at_start: dict[int, dict] = {}
     outer_pending = False
+    # The copy's changes observed since it was last put back, and which of them a
+    # row already recorded (each command records only what it changed itself).
+    guard_pending: dict[str, list[str]] | None = None
+    guard_recorded: set[tuple[str, str]] = set()
+
+    def fail_integrity(reason: str) -> None:
+        nonlocal integrity_refusal, integrity_reason
+        if integrity_refusal is None:
+            integrity_reason = reason[:300]
+            message = (
+                "dependency_integrity: the dependencies of this verification could not be kept at what was "
+                "captured (" + integrity_reason + "); this check was not run"
+            )
+            integrity_refusal = "printf '%s\\n' " + shlex.quote(message) + " >&2; exit 1"
 
     def outer_record(found: dict[str, list[str]] | None, restored: bool | None) -> dict:
         found = found or {"changed": [], "removed": [], "added": []}
@@ -2136,7 +2213,31 @@ def run_observed(
             return outer.changes()
         except (OSError, ValueError) as exc:
             outer.trusted, outer.reason = False, f"cannot inspect the outer dependency roots: {exc}"[:300]
+            fail_integrity(outer.reason)
             return None
+
+    def guard_changes() -> dict[str, list[str]] | None:
+        try:
+            return guard.changes()
+        except OSError as exc:
+            guard.trusted, guard.reason = False, f"cannot inspect the copy: {exc}"[:300]
+            fail_integrity(guard.reason)
+            return None
+
+    def observed(found: dict[str, list[str]]) -> dict:
+        """What one command changed in the copy, recorded before anything is put back."""
+        own = {kind: [path for path in paths if (kind, path) not in guard_recorded] for kind, paths in found.items()}
+        guard_recorded.update((kind, path) for kind, paths in found.items() for path in paths)
+        listed = [path for paths in own.values() for path in paths]
+        return {
+            "changed": _residue_paths(own["changed"]),
+            "removed": _residue_paths(own["removed"]),
+            "added": _residue_paths(own["added"]),
+            "omitted": max(0, len(listed) - sum(min(len(paths), _RESIDUE_ENTRIES) for paths in own.values())),
+            "restored": None,
+            "tools": [],
+            "seconds": 0.0,
+        }
 
     def guarded(found: dict[str, list[str]]) -> dict:
         started = time.monotonic()
@@ -2177,7 +2278,6 @@ def run_observed(
         def __init__(self, args, *extra, **kwargs):
             nonlocal observation
             self._prerequisite_observation = []
-            nonlocal integrity_refusal
             started = None
             if (
                 (collection_refusal is not None or integrity_refusal is not None)
@@ -2193,7 +2293,7 @@ def run_observed(
                     refused[index] = str(handoff.get("reason") or handoff.get("state"))[:300]
                     args = collection_refusal
                 else:
-                    refused[index] = outer.reason
+                    refused[index] = integrity_reason
                     args = integrity_refusal
             elif (
                 isinstance(args, str)
@@ -2207,28 +2307,27 @@ def run_observed(
                 and os.name == "posix"
             ):
                 observation = self._prerequisite_observation
-                if guard is not None and guard.trusted:
-                    # Whatever changed the copy since the last check ended (a process
-                    # left running, a supplied command) is put back before this one.
-                    try:
-                        found = guard.changes()
-                    except OSError as exc:
-                        guard.trusted, guard.reason, found = False, f"cannot inspect the copy: {exc}"[:300], None
-                    if found is not None:
-                        at_start[index] = guarded(found)
-                if outer is not None and outer.trusted and (guard is None or guard.trusted):
-                    # P5, right before the start: what changed the outer roots since
-                    # they were last confirmed (a process left running) is put back too.
+                if outer is not None and integrity_refusal is None:
+                    # P5, right before the start: what changed the outer roots since they
+                    # were last confirmed (a process left running) is put back first.
                     moved = outer_changes()
                     if moved is not None:
-                        outer_at_start[index] = outer_record(moved, outer.restore())
-                    if not outer.trusted:
-                        integrity_refusal = outer.refusal()
+                        restored = outer.restore(clean=_sealed_now(checkout))
+                        outer_at_start[index] = outer_record(moved, restored)
+                        if not restored:
+                            fail_integrity(outer.reason)
+                if guard is not None and integrity_refusal is None:
+                    # Whatever changed the copy since the last check ended (a process
+                    # left running) is put back before this one.
+                    found = guard_changes()
+                    if found is not None:
+                        at_start[index] = guarded(found)
+                        if not at_start[index]["restored"]:
+                            fail_integrity(guard.reason)
                 if guard is not None and not guard.trusted:
-                    refused[index] = guard.reason
-                    args, descriptors = guard.refusal(), ()
-                elif integrity_refusal is not None:
-                    refused[index] = outer.reason
+                    fail_integrity(guard.reason or "the copied dependencies are no longer the captured ones")
+                if integrity_refusal is not None:
+                    refused[index] = integrity_reason
                     args, descriptors = integrity_refusal, ()
                 else:
                     # This check's own start, witnessed where it starts: a
@@ -2281,7 +2380,7 @@ def run_observed(
         # Both pinned runners publish the completed row before starting the
         # next one. Preserve their streamed output and their atomic write,
         # including when the collection subsequently times out.
-        nonlocal index, observation, checkout, integrity_refusal, outer_pending
+        nonlocal index, observation, checkout, outer_pending, guard_pending
         following = _record_completed_check(payload, manifest, index, observation)
         if following != index:
             row = payload["results"][index]
@@ -2359,25 +2458,19 @@ def run_observed(
                     "reason": refused[index],
                     "restored": False,
                 }
-            if guard is not None and guard.trusted and (
-                row.get("source") == "derived"
-                or (following < len(checks) and checks[following].get("source") == "derived")
-            ):
-                # What this check left in the copied dependencies, put back before the
-                # next derived check. A supplied command keeps its own sequence: it is
-                # looked at only where the derived checks begin.
-                try:
-                    found = guard.changes()
-                except OSError as exc:
-                    guard.trusted, guard.reason, found = False, f"cannot inspect the copy: {exc}"[:300], None
+            # 1. Every command, supplied or derived: observe and record what it changed
+            #    in the copy and in the outer roots. Nothing is put back yet.
+            if guard is not None and integrity_refusal is None:
+                found = guard_changes()
                 if found is not None:
-                    left_behind = guarded(found)
-                    row["dependency_residue"] = left_behind
+                    guard_pending = found
+                    row["dependency_residue"] = observed(found)
                     # What the run changed of an install (a package's files, a .bin entry)
                     # can have changed the tools it ran; results a tool rewrote elsewhere
                     # under the copied roots are put back like any entry but do not decide
                     # the row.
-                    installed = _installed_entries(found["changed"] + found["removed"], packages, tool_directories)
+                    own = row["dependency_residue"]
+                    installed = _installed_entries(own["changed"] + own["removed"], packages, tool_directories)
                     if row.get("source") == "derived":
                         installed_changed[index] = _installed_entries(
                             found["changed"] + found["removed"] + found["added"], packages, tool_directories
@@ -2395,11 +2488,9 @@ def run_observed(
                             "kind": "dependency_integrity",
                             "value": installed[0][:300],
                             "reason": "the check changed the captured dependencies while it ran",
-                            "restored": left_behind["restored"],
+                            "restored": None,
                         }
-            if outer is not None and outer.trusted and integrity_refusal is None:
-                # P5: every command's own changes to the outer roots are observed and
-                # recorded when it ends; nothing is put back yet.
+            if outer is not None and integrity_refusal is None:
                 moved = outer_changes()
                 if moved is not None:
                     outer_pending = True
@@ -2407,9 +2498,9 @@ def run_observed(
                     row["outer_root_residue"] = outer_record(moved, None)
             boundary = following < len(checks) and checks[following].get("source") == "derived"
             last = following >= len(checks)
-            # Supplied commands are the task owner's own sequence and keep sharing the
-            # checkout. A derived check gets the committed candidate, before the runner
-            # reads its pinned definition files.
+            # 2. Before the next derived check and after the last command: put the
+            #    checkout back, then the outer roots, then the copy, and confirm each.
+            #    Supplied commands keep sharing the checkout among themselves.
             if checkout is not None and (boundary or (last and outer is not None and outer_pending)):
                 try:
                     left = _put_back(checkout)
@@ -2421,28 +2512,46 @@ def run_observed(
                     if not left["restored"]:
                         # The checkout is no longer one this wrapper can vouch for.
                         checkout = None
-            if outer is not None and outer.trusted and integrity_refusal is None and (boundary or last):
-                if checkout is None:
-                    outer.trusted, outer.reason = False, "the checkout could not be put back to the candidate"
-                elif outer_pending:
-                    # Before the next derived check, and once more after the last
-                    # command: remove what was added below the outer roots and
-                    # confirm they are what they were.
-                    restored = outer.restore()
+            if (boundary or last) and integrity_refusal is None:
+                if outer is not None and outer_pending:
+                    if checkout is None:
+                        outer.trusted, outer.reason = False, "the checkout could not be put back to the candidate"
+                        restored = False
+                    else:
+                        restored = outer.restore(clean=True)
                     outer_pending = False
                     row.setdefault("outer_root_residue", outer_record(None, None))["restored"] = restored
-                if not outer.trusted:
-                    integrity_refusal = outer.refusal()
+                    if not restored:
+                        fail_integrity(outer.reason)
+                elif outer is not None and checkout is None:
+                    fail_integrity("the checkout could not be put back to the candidate")
+                if guard is not None and guard_pending is not None and integrity_refusal is None:
+                    restoration = guarded(guard_pending)
+                    guard_pending = None
+                    guard_recorded.clear()
+                    residue = row.setdefault("dependency_residue", observed({"changed": [], "removed": [], "added": []}))
+                    residue.update(
+                        restored=restoration["restored"], tools=restoration["tools"], seconds=restoration["seconds"]
+                    )
+                    prerequisite = row.get("dependency_prerequisite")
+                    if isinstance(prerequisite, dict) and prerequisite.get("restored", False) is None:
+                        prerequisite["restored"] = restoration["restored"]
+                    if not restoration["restored"]:
+                        fail_integrity(guard.reason or "the copied dependencies could not be put back")
             if row.get("source") == "derived" and handoff is not None:
                 eligible, reason = _acceptance(
                     row,
                     launched=index in launched,
                     watched=handoff.get("state") == "materialized_watched",
-                    guard_trusted=guard is not None and guard.trusted and at_start.get(index, {}).get("restored", True),
+                    guard_trusted=(
+                        guard is not None
+                        and integrity_refusal is None
+                        and at_start.get(index, {}).get("restored", True)
+                    ),
                     installed=installed_changed.get(index, []),
                     outer_clean=(
                         outer is not None
-                        and outer.trusted
+                        and integrity_refusal is None
                         and index not in outer_moved
                         and outer_at_start.get(index, {}).get("restored", True)
                     ),

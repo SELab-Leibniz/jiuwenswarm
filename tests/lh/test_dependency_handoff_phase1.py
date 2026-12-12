@@ -95,7 +95,10 @@ def test_a_rule_d_copy_is_watched_and_its_shim_starts_the_tool(tmp_path):
 
 @pytest.mark.parametrize(
     "tamper",
-    ["tool-not-executable", "workspace-link-elsewhere", "bin-link-dangling", "bin-link-to-the-root-tool", "package-version"],
+    [
+        "tool-not-executable", "workspace-link-elsewhere", "bin-link-dangling", "bin-link-to-the-root-tool",
+        "package-version", "provider-file-jumps-to-the-root-version", "bin-link-respelled",
+    ],
 )
 def test_the_full_tree_check_finds_what_differs_from_the_expected_entries(tmp_path, monkeypatch, tamper):
     repo = build_npm_workspace(tmp_path / "repo")
@@ -121,6 +124,14 @@ def test_the_full_tree_check_finds_what_differs_from_the_expected_entries(tmp_pa
         # Executable and inside the copy, but another version's file than the provider's.
         (checkout / "packages/a/node_modules/.bin/tool").unlink()
         link(checkout / "packages/a/node_modules/.bin/tool", "../../../../node_modules/tool/cli.js")
+    elif tamper == "bin-link-respelled":
+        # Same file, other spelling: the link must read exactly what npm wrote.
+        (checkout / "packages/a/node_modules/.bin/tool").unlink()
+        link(checkout / "packages/a/node_modules/.bin/tool", "../tool/./cli.js")
+    elif tamper == "provider-file-jumps-to-the-root-version":
+        # The .bin link is literally right; the provider's own file now leads to the root's tool 1.1.0.
+        (checkout / "packages/a/node_modules/tool/cli.js").unlink()
+        link(checkout / "packages/a/node_modules/tool/cli.js", "../../../../node_modules/tool/cli.js")
     else:
         package = checkout / "packages/a/node_modules/x/package.json"
         os.chmod(package, 0o644)
@@ -288,7 +299,7 @@ def test_outer_roots_that_cannot_be_put_back_stop_every_later_check(tmp_path, mo
     checkout = tmp_path / "verification"
     candidate = checkout_of(repo, checkout)
     marker = tmp_path / "later-ran"
-    monkeypatch.setattr(check_prerequisites._OuterRoots, "_restore", lambda self: "simulated removal failure")
+    monkeypatch.setattr(check_prerequisites._OuterRoots, "_restore", lambda self, **kwargs: "simulated removal failure")
 
     rows = by_name(run_in_process(
         tmp_path, monkeypatch, checkout, candidate,
@@ -372,10 +383,12 @@ def test_supplied_commands_still_share_the_checkout_before_the_first_derived_che
     ("command", "reason"),
     [
         ("printf 'Tests:       0 total\\n'", "no_tests_executed"),
+        # Skipped, todo and pending tests executed no assertion.
+        ("printf 'Tests:       5 skipped, 5 total\\n'", "no_tests_executed"),
         ("true", "no_test_summary"),
         (f"echo '// changed' >> node_modules/{TOOL}/bin/tinytest.js && " + SUMMARY, "dependencies_changed"),
     ],
-    ids=["zero-tests", "no-summary", "changed-the-runner-then-passed"],
+    ids=["zero-tests", "all-skipped", "no-summary", "changed-the-runner-then-passed"],
 )
 def test_a_result_that_cannot_show_an_executed_assertion_is_not_eligible(tmp_path, command, reason):
     repo = build_project(tmp_path / "repo")
@@ -387,3 +400,94 @@ def test_a_result_that_cannot_show_an_executed_assertion_is_not_eligible(tmp_pat
 
     assert row["status"] == "passed"
     assert (row["acceptance_eligible"], row["acceptance_reason"]) == (False, reason)
+
+
+# -- review round 11: an integrity failure stops everything after it; same-length rewrites show -----
+
+
+def test_an_outer_root_scan_that_fails_stops_every_later_command(tmp_path, monkeypatch):
+    repo = build_project(tmp_path / "repo")
+    record = captured(repo, tmp_path)
+    commit_fixture_root(repo)
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+    marker = tmp_path / "later-ran"
+    calls = {"count": 0}
+    real_changes = check_prerequisites._OuterRoots.changes
+
+    def failing_changes(self):
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            raise ValueError("simulated scan failure")
+        return real_changes(self)
+
+    monkeypatch.setattr(check_prerequisites._OuterRoots, "changes", failing_changes)
+
+    rows = by_name(run_in_process(
+        tmp_path, monkeypatch, checkout, candidate,
+        [derived("first", "true"), derived("later", f"touch {marker}"), supplied("supplied-later", f"touch {marker}")],
+        (Path(record["input_dir"]), record["manifest_sha256"]),
+    ))
+
+    assert not marker.exists()
+    for name in ("later", "supplied-later"):
+        assert rows[name]["dependency_prerequisite"]["kind"] == "dependency_integrity", rows[name]
+
+
+def test_a_guard_that_cannot_restore_stops_later_supplied_commands_too(tmp_path, monkeypatch):
+    repo = build_project(tmp_path / "repo")
+    record = captured(repo, tmp_path)
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+    marker = tmp_path / "later-ran"
+
+    def broken_restore(self, found):
+        self.trusted, self.reason = False, "simulated restore failure"
+        return False
+
+    monkeypatch.setattr(check_prerequisites._DependencyGuard, "restore", broken_restore)
+
+    rows = by_name(run_in_process(
+        tmp_path, monkeypatch, checkout, candidate,
+        [
+            derived("tamper", f"echo '// changed' >> node_modules/{TOOL}/bin/tinytest.js"),
+            derived("later", f"touch {marker}"),
+            supplied("supplied-later", f"touch {marker}"),
+        ],
+        (Path(record["input_dir"]), record["manifest_sha256"]),
+    ))
+
+    assert not marker.exists()
+    for name in ("later", "supplied-later"):
+        assert rows[name]["dependency_prerequisite"]["kind"] == "dependency_integrity", rows[name]
+
+
+def test_a_same_length_rewrite_of_a_committed_root_file_is_seen_and_put_back(tmp_path):
+    repo = build_project(tmp_path / "repo")
+    record = captured(repo, tmp_path)
+    commit_fixture_root(repo)
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+    rewrite = "printf \"module.exports = 'MOCK';\\n\" > fixtures/node_modules/mock.js && " + SUMMARY
+
+    (row,) = run_wrapper(tmp_path, checkout, candidate, [derived("last", rewrite)], handed(record))
+
+    assert row["status"] == "passed"
+    assert row["outer_root_residue"]["changed"] == ["fixtures/node_modules/mock.js"]
+    assert row["outer_root_residue"]["restored"] is True
+    assert (row["acceptance_eligible"], row["acceptance_reason"]) == (False, "outer_roots_changed")
+
+
+def test_a_cache_below_any_node_modules_level_is_not_an_install_but_a_shadow_file_is():
+    packages = frozenset({"node_modules/helper", "node_modules/x"})
+    directories = ("node_modules/.bin",)
+    paths = [
+        "node_modules/helper/node_modules/.cache/jest/state.json",
+        "node_modules/.cache/vitest/results.json",
+        "node_modules/x.js",
+        "node_modules/helper/index.js",
+    ]
+
+    assert check_prerequisites._installed_entries(paths, packages, directories) == [
+        "node_modules/x.js", "node_modules/helper/index.js",
+    ]
