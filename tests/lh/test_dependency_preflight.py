@@ -473,7 +473,7 @@ def test_attribute_files_are_compared_on_disk_in_the_index_and_in_head(tmp_path,
         "xdg-attr-tree",
         "include-if",
         "template-dir",
-        "user-ignore-file",
+        "user-ignore-file-hides-a-manifest",
         "local-attr-tree",
     ],
 )
@@ -495,8 +495,10 @@ def test_configuration_that_a_fresh_repository_would_read_differently_never_rout
         write(home / ".gitconfig", '[includeIf "gitdir:/nowhere/"]\n\tpath = other\n')
     elif configure == "template-dir":
         git(repo, "config", "init.templateDir", str(tmp_path / "templates"))
-    elif configure == "user-ignore-file":
-        write(home / ".config/git/ignore", "*.swp\n")
+    elif configure == "user-ignore-file-hides-a-manifest":
+        # Rev 11: a user-level ignore file matters only through what a fresh add -A would take in.
+        write(home / ".config/git/ignore", "tools/\n")
+        write(repo / "tools/package.json", jtext({"name": "tools"}))
     else:
         git(repo, "config", "attr.tree", "HEAD")
 
@@ -513,3 +515,66 @@ def test_attributes_in_the_common_directory_of_a_linked_worktree_never_route(tmp
     write(repo / ".git/info/attributes", "*.md -diff\n")
 
     assert diverges(decide(linked))
+
+
+# -- rev 11: what a fresh repository adds, and line endings it does not change ----------------------
+
+
+def test_line_ending_attributes_on_files_without_a_cr_byte_still_route(tmp_path):
+    """meriyah and ink-grid track ``* text=auto eol=lf``: adding a file without a CR byte changes nothing."""
+    repo = meriyah(tmp_path)
+    write(repo / ".gitattributes", "* text=auto eol=lf\n")
+    git(repo, "add", ".gitattributes")
+    git(repo, "commit", "-q", "-m", "line endings")
+
+    assert decide(repo).routes
+
+
+def test_a_line_ending_attribute_on_a_file_that_holds_a_cr_byte_never_routes(tmp_path):
+    repo = committed(
+        tmp_path / "repo", {"package.json": '{"name": "p"}\r\n', ".gitignore": "node_modules/\npackage-lock.json\n"}
+    )
+    write(repo / "package-lock.json", jtext(LOCK))
+    install(repo / "node_modules", {"dep": "1.0.0"})
+    write(repo / ".gitattributes", "* text=auto eol=lf\n")
+    git(repo, "add", ".gitattributes")
+    git(repo, "commit", "-q", "-m", "line endings after a CRLF manifest")
+
+    assert diverges(decide(repo))
+
+
+def test_another_managers_lock_ignored_only_by_info_exclude_still_routes(tmp_path):
+    """delegation: the image's info/exclude names each project's bun.lock."""
+    repo = delegation(tmp_path)
+    for project in ("backend", "frontend"):
+        write(repo / project / "bun.lock", "{}\n")
+    write(repo / ".git/info/exclude", "backend/bun.lock\nfrontend/bun.lock\n")
+
+    decision = decide(repo)
+
+    assert (decision.status, decision.reason_code, decision.routes) == (
+        "unsupported_layout", "npm_multi_root_independent", True,
+    )
+
+
+@pytest.mark.parametrize("where", ["info-exclude", "user-ignore"])
+def test_an_unrelated_file_ignored_outside_the_tracked_rules_still_routes(tmp_path, isolated_git_configuration, where):
+    repo = meriyah(tmp_path)
+    write(repo / "notes.swp", "scratch\n")
+    target = repo / ".git/info/exclude" if where == "info-exclude" else isolated_git_configuration / ".config/git/ignore"
+    write(target, "*.swp\n")
+
+    assert decide(repo).routes
+
+
+@pytest.mark.parametrize("hidden", ["manifest", "dependency-root"])
+def test_what_only_info_exclude_ignores_never_routes_when_it_decides_the_layout(tmp_path, hidden):
+    if hidden == "manifest":
+        repo = meriyah(tmp_path)
+        write(repo / "tools/package.json", jtext({"name": "tools"}))
+        write(repo / ".git/info/exclude", "tools/\n")
+    else:
+        repo = meriyah(tmp_path, ignore="package-lock.json\n")
+        write(repo / ".git/info/exclude", "node_modules/\n")
+
+    assert diverges(decide(repo))

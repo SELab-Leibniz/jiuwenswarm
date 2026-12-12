@@ -981,7 +981,15 @@ _RULE_FILES = frozenset({".gitignore", ".gitattributes"})
 _TRANSFORM_ATTRIBUTES = frozenset({b"filter", b"text", b"eol", b"crlf", b"ident", b"working-tree-encoding"})
 # Configuration that would make the caller's repository and a fresh repository
 # match or convert files differently (``core.autocrlf`` is checked by value).
-_FORBIDDEN_CONFIG = frozenset({"core.eol", "core.excludesfile", "core.attributesfile", "attr.tree", "init.templatedir"})
+# ``core.excludesFile`` is allowed: what any ignore rule outside the tracked
+# ``.gitignore`` files changes is measured directly (``_extra_in_prepared_tree``).
+_FORBIDDEN_CONFIG = frozenset({"core.eol", "core.attributesfile", "attr.tree", "init.templatedir"})
+# Attributes whose only effect when a file is added is to turn CRLF into LF: a file
+# without any CR byte is stored exactly as it is on disk.
+_LINE_ENDING_ATTRIBUTES = frozenset({b"text", b"eol", b"crlf"})
+# Untracked files a fresh ``git add -A`` may pick up without changing any verdict:
+# another package manager's lock only ever makes the capture reject.
+_HARMLESS_EXTRA_LOCKS = frozenset({"yarn.lock", "bun.lock", "bun.lockb"})
 _FALSE_VALUES = frozenset({"false", "no", "off", "0"})
 
 
@@ -1670,14 +1678,14 @@ def _config_problem(workspace: Path, *, deadline: float | None, clock: Callable[
             return "core.autocrlf is not false"
     home = os.environ.get("HOME", "")
     xdg = os.environ.get("XDG_CONFIG_HOME") or (os.path.join(home, ".config") if home else "")
-    if xdg and any(_effective_rules(Path(xdg) / "git" / name) for name in ("ignore", "attributes")):
-        return "a user-level Git ignore or attributes file has rules"
+    if xdg and _effective_rules(Path(xdg) / "git" / "attributes"):
+        return "a user-level Git attributes file has rules"
     common = _git(workspace, "rev-parse", "--git-common-dir", deadline=deadline, clock=clock).stdout.strip()
     common_dir = Path(os.fsdecode(common))
     if not common_dir.is_absolute():
         common_dir = workspace / common_dir
-    if any(_effective_rules(common_dir / "info" / name) for name in ("exclude", "attributes")):
-        return "the repository's info/exclude or info/attributes has rules"
+    if _effective_rules(common_dir / "info" / "attributes"):
+        return "the repository's info/attributes has rules"
     return None
 
 
@@ -1941,16 +1949,57 @@ def _check_workspace_consistency(
         if ignored(path) and path not in force_added:
             raise _diverges("a tracked manifest, lock or rule file would not be in the prepared tree")
     for path in (*untracked, *root_files):
-        if not ignored(path) or sensitive[path][0] not in rule_sources:
+        if not ignored(path):
             raise _diverges("an untracked file is not ignored by a tracked .gitignore")
+    # What only info/exclude or a user-level excludes file keeps out of the caller's
+    # view, the fresh repository's ``git add -A`` takes in (rev 11, feedback 2).
+    for path in _extra_in_prepared_tree(workspace, deadline=deadline, clock=clock):
+        name = path.rsplit("/", 1)[-1]
+        if any(path == root or path.startswith(root + "/") for root in roots):
+            raise _diverges("a file below a dependency root is ignored only outside the tracked .gitignore files")
+        if (name in _IDENTITY_NAMES or name in _RULE_FILES) and name not in _HARMLESS_EXTRA_LOCKS:
+            raise _diverges("a manifest, lock or rule file is ignored only outside the tracked .gitignore files")
     attributes = [
         _attributes(workspace, list(relevant_head), ignore_case=flag, deadline=deadline, clock=clock)
         for flag in (False, True)
     ]
     if attributes[0] != attributes[1]:
         raise _diverges("the attributes differ with and without case sensitivity")
-    if any(attribute in _TRANSFORM_ATTRIBUTES for values in attributes[0].values() for attribute, _value in values):
-        raise _diverges("a tracked manifest, lock or rule file has a conversion attribute")
+    for path, values in attributes[0].items():
+        names = {attribute for attribute, _value in values}
+        if names & (_TRANSFORM_ATTRIBUTES - _LINE_ENDING_ATTRIBUTES):
+            raise _diverges("a tracked manifest, lock or rule file has a conversion attribute")
+        if names & _LINE_ENDING_ATTRIBUTES and _holds_carriage_return(workspace / path):
+            # Adding a file only turns CRLF into LF: without a CR byte the stored
+            # blob is the working bytes, so the raw comparison above still holds.
+            raise _diverges("a tracked manifest, lock or rule file with a line-ending attribute holds a CR byte")
+
+
+def _holds_carriage_return(path: Path) -> bool:
+    data = read_bounded(str(path), _MAX_TREE_BYTES)
+    if data is None:
+        raise _Skip("a tracked manifest, lock or rule file cannot be read within its bound", code="consistency_bound")
+    return b"\r" in data
+
+
+def _extra_in_prepared_tree(workspace: Path, *, deadline: float | None, clock: Callable[[], float]) -> list[str]:
+    """Untracked files a fresh repository's ``git add -A`` takes in that the caller ignores.
+
+    The fresh repository sees only the tracked per-directory ``.gitignore``
+    rules (no ``info/exclude``; a user-level excludes file is left out too,
+    which can only add files); the caller also sees the standard excludes.
+    """
+    prepared = _git(
+        workspace, "-c", "core.excludesFile=" + os.devnull, "ls-files", "-z", "--others",
+        "--exclude-per-directory=.gitignore", deadline=deadline, clock=clock,
+    ).stdout
+    caller = _git(
+        workspace, "ls-files", "-z", "--others", "--exclude-standard", deadline=deadline, clock=clock
+    ).stdout
+    if len(prepared) > _MAX_TREE_BYTES or len(caller) > _MAX_TREE_BYTES:
+        raise _Skip("the untracked files exceed the consistency read bound", code="consistency_bound")
+    listed = {os.fsdecode(name) for name in caller.split(b"\0") if name}
+    return sorted({os.fsdecode(name) for name in prepared.split(b"\0") if name} - listed)
 
 
 def unsupported_dependency_layout(
