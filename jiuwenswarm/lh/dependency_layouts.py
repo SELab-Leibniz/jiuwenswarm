@@ -284,32 +284,71 @@ def _within(path: str, base: str) -> bool:
         return False
 
 
-def _provider_file(workspace: str, entry: str, provider: str, file: str) -> bool:
-    """Whether ``entry`` really ends at the provider's own ``file``: same real path, inside the provider.
+def _strict(path: str) -> str | None:
+    """The real path of an existing ``path``, every component resolved; ``None`` when any is missing.
 
-    A provider's file that is itself a link leading into another package (another
-    version of the same tool) fails, even when every literal on the way is right.
+    A non-strict real path drops a missing component before ``..`` and can name a
+    file the original path never reaches.
     """
-    resolved = os.path.realpath(os.path.join(workspace, entry))
-    owner = os.path.realpath(os.path.join(workspace, provider))
-    return resolved == os.path.realpath(os.path.join(workspace, file)) and _within(resolved, owner)
+    try:
+        return os.path.realpath(path, strict=True)
+    except (OSError, ValueError):
+        return None
+
+
+def _provider_file(workspace: str, entry: str, provider: str, file: str) -> bool:
+    """Whether ``entry`` really ends at the provider's own ``file``.
+
+    The entry must be reachable as written, end at the same real file as the
+    recorded one, and that file must belong to the provider itself: inside its
+    real directory and below no ``node_modules`` of it (a nested install is
+    another package, another version of the same tool perhaps).
+    """
+    resolved = _strict(os.path.join(workspace, entry))
+    owner = _strict(os.path.join(workspace, provider))
+    if resolved is None or owner is None or resolved != _strict(os.path.join(workspace, file)):
+        return False
+    if not _within(resolved, owner) or not os.path.isfile(os.path.join(workspace, entry)):
+        return False
+    return "node_modules" not in os.path.relpath(resolved, owner).split(os.sep)
 
 
 def _executable(workspace: str, relative: str) -> bool:
-    resolved = os.path.realpath(os.path.join(workspace, relative))
+    """Whether the path as written reaches a file inside the workspace this user can execute."""
+    path = os.path.join(workspace, relative)
+    resolved = _strict(path)
     try:
         return (
-            _within(resolved, os.path.realpath(workspace))
-            and os.path.isfile(resolved)
-            and os.access(resolved, os.X_OK)
+            resolved is not None
+            and _within(resolved, os.path.realpath(workspace))
+            and os.path.isfile(path)
+            and os.access(path, os.X_OK)
         )
     except OSError:
         return False
 
 
 def _really_at(workspace: str, link: str, target: str) -> bool:
-    """Whether a link resolves, on the real file system, to the directory it names lexically."""
-    return os.path.realpath(os.path.join(workspace, link)) == os.path.realpath(os.path.join(workspace, target))
+    """Whether a link is reachable as written and resolves, strictly, to the directory it names lexically."""
+    resolved = _strict(os.path.join(workspace, link))
+    return (
+        resolved is not None
+        and os.path.isdir(os.path.join(workspace, link))
+        and resolved == _strict(os.path.join(workspace, target))
+    )
+
+
+def _real_chain(workspace: str, relative: str) -> bool:
+    """Whether every component of ``relative`` is a real directory (no link anywhere on the way)."""
+    current = workspace
+    for part in relative.split("/") if relative else []:
+        current = os.path.join(current, part)
+        try:
+            if not stat.S_ISDIR(os.lstat(current).st_mode):
+                return False
+        except OSError:
+            return False
+    return True
 
 
 _MANIFEST_BOUND = 1024 * 1024
@@ -323,6 +362,10 @@ def _installed_manifest(workspace: str, location: str, plan: "Plan", *, enforce:
     decision table keeps LH for them instead of routing. A missing file is an
     install difference, reported by the caller.
     """
+    if not _real_chain(workspace, location):
+        # Nothing is read through a link on the way: that would read outside the tree.
+        enforce("shadow_entry", f"an install location is not below real directories: {location}")
+        return None
     path = os.path.join(workspace, location, "package.json")
     try:
         info = os.lstat(path)
@@ -370,7 +413,7 @@ def _entry_targets(manifest: dict) -> list[str]:
 
     def add(value: object) -> None:
         if isinstance(value, str):
-            normal = posixpath.normpath(value)
+            normal = posixpath.normpath(value) if "*" not in value else value.removeprefix("./")
             if not posixpath.isabs(normal) and normal != ".." and not normal.startswith("../"):
                 found.append(normal)
         elif isinstance(value, dict):
@@ -385,6 +428,47 @@ def _entry_targets(manifest: dict) -> list[str]:
     bins = _bins(manifest.get("bin"), str(manifest.get("name") or ""))
     add(list((bins or {}).values()))
     return found
+
+
+# The directory names a package publishes its tests and fixtures under.
+_TEST_DIRECTORIES = frozenset({"test", "tests", "__tests__", "spec", "specs", "fixtures", "__fixtures__"})
+_SOURCE_SUFFIXES = (".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx", ".json", ".node")
+_SCAN_FILES = 4000
+_SCAN_BYTES = 32 * 1024 * 1024
+
+
+def _imports_directory(workspace: str, package: str, top: str) -> bool:
+    """Whether any source file of the package outside ``top`` names a path into it.
+
+    A relative specifier with a ``top`` component (``./test/use``,
+    ``../test``) in any source file the package ships outside that directory
+    counts, statically or not. Beyond the scan bounds the answer is yes.
+    """
+    pattern = re.compile(r"""['"`](?:\.{1,2}/)+(?:[^'"`\n]*/)?""" + re.escape(top) + r"""(?:/|['"`])""")
+    base = os.path.join(workspace, package)
+    files = size = 0
+    for directory, names, filenames in os.walk(base, followlinks=False):
+        relative = os.path.relpath(directory, base)
+        if relative == ".":
+            names[:] = [name for name in names if name not in ("node_modules", top)]
+        for name in filenames:
+            if not name.endswith(_SOURCE_SUFFIXES):
+                continue
+            path = os.path.join(directory, name)
+            files += 1
+            try:
+                info = os.lstat(path)
+            except OSError:
+                return True
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            size += info.st_size
+            if files > _SCAN_FILES or size > _SCAN_BYTES:
+                return True
+            data = read_bounded(path, _SCAN_BYTES)
+            if data is None or pattern.search(data.decode("utf-8", "replace")):
+                return True
+    return False
 
 
 def _fixture_root(workspace: str, package: str, nested: str, locations: list[str] | tuple[str, ...]) -> bool:
@@ -409,7 +493,19 @@ def _fixture_root(workspace: str, package: str, nested: str, locations: list[str
     if not isinstance(manifest, dict):
         return False
     inner = subtree[len(package) + 1 :]
-    return not any(target == inner or target.startswith(inner + "/") for target in _entry_targets(manifest))
+    top = inner.split("/", 1)[0]
+    if top not in _TEST_DIRECTORIES:
+        # Only a published test directory can be told apart from code the package runs.
+        return False
+    for target in _entry_targets(manifest):
+        if "*" in target:
+            # An exports pattern reaches every file below its prefix.
+            prefix = target.split("*", 1)[0]
+            if not prefix or (inner + "/").startswith(prefix) or prefix.startswith(top + "/") or prefix == top:
+                return False
+        elif target == inner or target.startswith(inner + "/") or target == top or target.startswith(top + "/"):
+            return False
+    return not _imports_directory(workspace, package, top)
 
 
 def _ancestor_commands(workspace: str, holder: str, command: str) -> bool:
@@ -674,7 +770,7 @@ def npm_plan(
         resolved = entry.get("resolved")
         kind = _kind(base, key)
         if not isinstance(resolved, str) or resolved not in sources:
-            plan.fail("workspace_link_mismatch", f"workspace link names no workspace package: {key}")
+            plan.fail("workspace_declaration_mismatch", f"workspace link names no workspace package: {key}")
             continue
         if kind is None:
             plan.drift("install_drift", f"workspace link the lock declares is not installed: {key}")
@@ -690,7 +786,7 @@ def npm_plan(
             continue
         manifest = manifests.get(resolved)
         if manifest is None or resolved not in blobs or manifest.get("name") != package_name_of(key):
-            plan.fail("workspace_link_mismatch", f"workspace link target is not the named tracked package: {key}")
+            plan.fail("workspace_declaration_mismatch", f"workspace link target is not the named tracked package: {key}")
             continue
         plan.expected.append(
             {"path": key, "link": "workspace", "readlink": literal, "target": resolved, "manifest_blob": blobs[resolved]}
@@ -761,6 +857,7 @@ def npm_plan(
 
     # Three ways by location: disk, install record and lock.
     record = record or {}
+    installed_manifests: dict[str, dict] = {}
     for location, kind in sorted(present.items()):
         entry = locked.get(location)
         if entry is None:
@@ -780,6 +877,7 @@ def npm_plan(
             if package.get("name") != real_name(location) or package.get("version") != entry.get("version"):
                 plan.drift("install_drift", f"installed package differs from the tracked lock: {location}")
                 continue
+            installed_manifests[location] = package
             plan.expected.append({"path": location, "package": real_name(location), "version": entry["version"]})
             if bundled:
                 parent = location.rsplit("/node_modules/", 1)[0]
@@ -822,9 +920,16 @@ def npm_plan(
             linked = entry.get("link") is True and isinstance(entry.get("resolved"), str)
             owner = locked.get(entry["resolved"], {}) if linked else entry
             bins = _bins(owner.get("bin"), real_name(location))
-            if bins is None:
+            # The bin map the package itself declares (its installed or tracked package.json)
+            # must be the one the lock records: either alone could hide a command.
+            declared = manifests.get(str(entry.get("resolved"))) if linked else installed_manifests.get(location)
+            own = _bins((declared or {}).get("bin"), real_name(location)) if declared is not None else bins
+            if bins is None or own is None:
                 plan.drift("bin_link_mismatch", f"malformed bin map: {location}")
                 continue
+            if own != bins:
+                plan.drift("bin_link_mismatch", f"the lock and the package declare different bins: {location}")
+                bins = {**bins, **own}
             for command, path in bins.items():
                 providers.setdefault(command, []).append((location, path, linked))
         names = [name for name in _listing(base, directory) if not is_private(name)] if _kind(
@@ -1005,7 +1110,15 @@ def pnpm_no_root_plan(
     on_disk = {name for name in _listing(base, store) if not is_private(name)}
     for name in sorted(on_disk - set(directories.values()) - {"lock.yaml", "node_modules"}):
         plan.fail("pnpm_store_mismatch", f"store directory is not in the lock: {store}/{name}")
-    installed = {dep_path for dep_path, directory in directories.items() if directory in on_disk}
+    installed = set()
+    for dep_path, directory in directories.items():
+        if directory not in on_disk:
+            continue
+        if _kind(base, f"{store}/{directory}") != "dir":
+            # Never read through it: a linked store directory leads anywhere.
+            plan.fail("store_not_pure", f"a store directory is not a real directory: {store}/{directory}")
+            continue
+        installed.add(dep_path)
 
     def package_location(dep_path: str) -> str:
         found = _DEP_PATH.fullmatch(dep_path)
@@ -1059,6 +1172,10 @@ def pnpm_no_root_plan(
         if owner is not None:
             for command, path in bin_map(owner[1]).items():
                 offered.setdefault(command, []).append((owner[0], owner[1], path, False, False))
+        if _kind(base, bin_directory) not in (None, "dir"):
+            # A linked .bin would hand commands no provider was checked for.
+            plan.fail("shadow_entry", f"a .bin entry is not a real directory: {bin_directory}")
+            return
         names = [name for name in _listing(base, bin_directory) if not is_private(name)] if _kind(
             base, bin_directory
         ) == "dir" else []
@@ -1079,7 +1196,20 @@ def pnpm_no_root_plan(
             if not candidates:
                 plan.fail("bin_link_mismatch", f".bin entry has no provider: {path}")
                 continue
-            data = read_bounded(os.path.join(base, path), 1024 * 1024) if _kind(base, path) == "file" else None
+            data = None
+            if _kind(base, path) == "file":
+                try:
+                    oversized = os.lstat(os.path.join(base, path)).st_size > _MANIFEST_BOUND
+                except OSError:
+                    plan.fail("read_failed", f"cannot inspect a .bin shim: {path}")
+                    continue
+                if oversized:
+                    plan.fail("read_bound", f".bin shim exceeds its read bound: {path}")
+                    continue
+                data = read_bounded(os.path.join(base, path), _MANIFEST_BOUND)
+                if data is None:
+                    plan.fail("read_failed", f"cannot read a .bin shim: {path}")
+                    continue
             shim = parse_pnpm_shim(data.decode("utf-8", "replace")) if data is not None else None
             if shim is None:
                 plan.fail("bin_link_mismatch", f".bin entry is not a pnpm 10 shim: {path}")
@@ -1099,8 +1229,8 @@ def pnpm_no_root_plan(
             if shim["prog"] != "node":
                 plan.fail("bin_link_mismatch", f".bin shim runs its file with another interpreter: {path}")
                 usable = False
-            if file not in (f"{location}/{bin_path}", f"{real}/{bin_path}") or not _within(
-                os.path.realpath(os.path.join(base, str(file))), os.path.realpath(os.path.join(base, real))
+            if file not in (f"{location}/{bin_path}", f"{real}/{bin_path}") or not _provider_file(
+                base, str(file), real, f"{real}/{bin_path}"
             ):
                 plan.fail("bin_link_mismatch", f".bin shim does not run its provider's own file: {path}")
                 usable = False
@@ -1192,26 +1322,32 @@ def pnpm_no_root_plan(
                     continue
                 allowed.add(name)
                 link_location = f"{holder}/{name}"
-                present = resolved[0] in installed
-                plan.edges.append(
-                    {
-                        "from": location,
-                        "name": name,
-                        "to": link_location,
-                        "kind": "required" if kind else "optional",
-                        "present": present,
-                    }
-                )
-                if not present:
+                linked = False
+                if resolved[0] not in installed:
                     # Whether the parent was reached through an optional edge or not, an
                     # installed package's required dependency is part of the closure.
                     if kind:
                         plan.fail("pnpm_store_mismatch", f"an installed package misses a required dependency: {link_location}")
                     elif _kind(base, link_location) is not None:
                         plan.fail("pnpm_store_mismatch", f"a link names an absent store package: {link_location}")
-                    continue
-                if expect_link(link_location, package_location(resolved[0]), "store", required=kind):
-                    providers[name] = (link_location, package_location(resolved[0]), False)
+                else:
+                    linked = expect_link(link_location, package_location(resolved[0]), "store", required=kind)
+                    if linked:
+                        providers[name] = (link_location, package_location(resolved[0]), False)
+                if not linked and not kind and _kind(base, link_location) is None and os.path.lexists(
+                    os.path.join(base, store, "node_modules", name)
+                ):
+                    # The missing optional link would be answered by the hoisted layer's copy.
+                    plan.fail("pnpm_store_mismatch", f"an absent optional dependency resolves to another copy: {link_location}")
+                plan.edges.append(
+                    {
+                        "from": location,
+                        "name": name,
+                        "to": link_location,
+                        "kind": "required" if kind else "optional",
+                        "present": linked,
+                    }
+                )
         holder_children(holder, allowed, bins=False)
         inner = f"{location}/node_modules"
         if _kind(base, inner) is not None and (
@@ -1275,10 +1411,10 @@ def pnpm_no_root_plan(
                 if isinstance(reference, str) and reference.startswith("link:"):
                     target = lexical_target(importer, reference[len("link:") :])
                     if target is None or target not in manifests or target not in blobs:
-                        plan.fail("workspace_link_mismatch", f"workspace link names no tracked package: {location}")
+                        plan.fail("workspace_declaration_mismatch", f"workspace link names no tracked package: {location}")
                         continue
                     if manifests[target].get("name") != name:
-                        plan.fail("workspace_link_mismatch", f"workspace link target is another package: {location}")
+                        plan.fail("workspace_declaration_mismatch", f"workspace link target is another package: {location}")
                         continue
                     version = manifests[target].get("version")
                     if specifier not in _WORKSPACE_ANY:
@@ -1296,8 +1432,16 @@ def pnpm_no_root_plan(
                     if resolved is None or resolved[0] not in directories:
                         plan.fail(unsupported, f"importer dependency cannot be derived: {location}")
                         continue
+                    text = specifier
+                    if isinstance(specifier, str) and specifier.startswith("npm:"):
+                        text = _alias_range(specifier, resolved[1])
+                    elif resolved[1] != name:
+                        # Only an explicit alias binds a name to another real package.
+                        text = None
                     try:
-                        if not satisfies(_DEP_PATH.fullmatch(resolved[0])["version"], specifier):
+                        if text is None:
+                            plan.fail("lock_declaration_mismatch", f"{resolved[0]} is not the package {name}@{specifier}")
+                        elif not satisfies(_DEP_PATH.fullmatch(resolved[0])["version"], text):
                             plan.fail("lock_declaration_mismatch", f"{resolved[0]} does not satisfy {name}@{specifier}")
                     except LayoutProblem as exc:
                         plan.fail(unsupported, f"{exc} ({name} of {importer})")
@@ -1354,15 +1498,15 @@ def pnpm_declared_links(
                     continue
                 target = lexical_target(importer, reference[len("link:") :])
                 literal = _readlink(base, location)
+                if target is None or (manifests.get(target) or {}).get("name") != name or target not in blobs:
+                    plan.fail("workspace_declaration_mismatch", f"declared workspace link is not a tracked package: {location}")
+                    continue
                 if (
-                    target is None
-                    or literal is None
+                    literal is None
                     or lexical_target(posixpath.dirname(location), literal) != target
                     or not _really_at(base, location, target)
-                    or (manifests.get(target) or {}).get("name") != name
-                    or target not in blobs
                 ):
-                    plan.fail("workspace_link_mismatch", f"declared workspace link is not the tracked package: {location}")
+                    plan.fail("workspace_link_mismatch", f"declared workspace link does not resolve to its package: {location}")
                     continue
                 plan.expected.append(
                     {"path": location, "link": "workspace", "readlink": literal, "target": target, "manifest_blob": blobs[target]}

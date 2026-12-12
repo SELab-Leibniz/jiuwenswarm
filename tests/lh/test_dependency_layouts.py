@@ -734,12 +734,7 @@ def _member_link_gone_everywhere(repo: Path) -> None:
 
 
 def _extra_node_modules_inside_a_package(repo: Path) -> None:
-    # helper runs lib/index.js: a require("runner") from there finds lib/node_modules/runner first.
-    path = repo / "node_modules/helper/package.json"
-    manifest = json.loads(path.read_text())
-    manifest["main"] = "lib/index.js"
-    path.write_text(jtext(manifest))
-    write(repo / "node_modules/helper/lib/index.js", "module.exports = require('runner');\n")
+    # Review round 11's original input: lib/ is no published test directory, so nothing proves it a fixture.
     install_package(repo, "node_modules/helper/lib/node_modules/runner", {"version": "9.9.9"})
 
 
@@ -860,7 +855,8 @@ def _absolute_node_path_and_a_wrong_target(repo: Path) -> None:
 
 ROUND_11_D = {
     "optional-parent-misses-its-required-child": (_optional_parent_misses_its_required_child, "pnpm_store_mismatch"),
-    "workspace-target-named-otherwise": (_workspace_target_named_otherwise, "workspace_link_mismatch"),
+    # A declaration error (lock and tracked manifest), never folded into a routing finding.
+    "workspace-target-named-otherwise": (_workspace_target_named_otherwise, "workspace_declaration_mismatch"),
     "relative-shim-node-path": (_relative_shim_node_path, "bin_link_mismatch"),
     "shim-with-another-interpreter": (_shim_with_another_interpreter, "bin_link_mismatch"),
 }
@@ -1119,3 +1115,218 @@ def test_a_store_packages_own_bin_shim_must_run_its_own_bin_file(tmp_path):
     record = capture(repo, tmp_path)
 
     assert (record["status"], record["reason_code"]) == ("rejected", "bin_link_mismatch")
+
+
+# -- review round 12 -----------------------------------------------------------------------------
+
+
+def _set_manifest(repo: Path, location: str, **fields) -> None:
+    path = repo / location / "package.json"
+    manifest = json.loads(path.read_text())
+    manifest.update(fields)
+    path.write_text(jtext(manifest))
+
+
+def _installed_bin_not_in_the_lock(repo: Path) -> None:
+    # The installed tool@2 declares its bin; the lock and npm's record do not; the subroot .bin is gone.
+    relock(repo, lambda packages: packages["packages/a/node_modules/tool"].pop("bin"))
+    rerecord(repo, lambda packages: packages["packages/a/node_modules/tool"].pop("bin"))
+    shutil.rmtree(repo / "packages/a/node_modules/.bin")
+
+
+def _workspace_bin_only_in_its_manifest(repo: Path) -> None:
+    # packages/b/package.json names an unbuilt `runner`; the lock's source entry does not.
+    path = repo / "packages/b/package.json"
+    manifest = json.loads(path.read_text())
+    manifest["bin"] = {"runner": "dist/runner.js"}
+    write(path, jtext(manifest))
+    git(repo, "commit", "-q", "-am", "b names a bin")
+    _unbuilt_workspace_bin_with_an_ancestor_command_lock_only(repo)
+
+
+def _unbuilt_workspace_bin_with_an_ancestor_command_lock_only(repo: Path) -> None:
+    relock(repo, lambda packages: packages.update(
+        {"packages/a/node_modules/@demo/b": {"resolved": "packages/b", "link": True}}))
+    link(repo / "packages/a/node_modules/@demo/b", "../../../b")
+    rerecord(repo, lambda packages: packages.update(
+        {"packages/a/node_modules/@demo/b": {"resolved": "packages/b", "link": True}}))
+
+
+def _provider_file_inside_a_nested_install(repo: Path) -> None:
+    # helper also offers `runner`; its file is a link into helper's own nested runner@1.0.0.
+    relock(repo, lambda packages: packages["node_modules/helper"].update({"bin": {"runner": "cli.js"}}))
+    rerecord(repo, lambda packages: packages["node_modules/helper"].update({"bin": {"runner": "cli.js"}}))
+    _set_manifest(repo, "node_modules/helper", bin={"runner": "cli.js"})
+    link(repo / "node_modules/helper/cli.js", "node_modules/runner/bin/run.js")
+    _relink(repo, "node_modules/.bin/runner", "../helper/cli.js")
+
+
+def _provider_file_through_a_missing_component(repo: Path) -> None:
+    write(repo / "packages/a/node_modules/tool/real-cli.js", "#!/usr/bin/env node\n", 0o755)
+    (repo / "packages/a/node_modules/tool/cli.js").unlink()
+    link(repo / "packages/a/node_modules/tool/cli.js", "missing/../real-cli.js")
+
+
+def _test_directory_reached_by_a_static_import(repo: Path) -> None:
+    _set_manifest(repo, "node_modules/helper", main="index.js")
+    write(repo / "node_modules/helper/index.js", "module.exports = require('./test/use');\n")
+    write(repo / "node_modules/helper/test/use.js", "module.exports = require('runner');\n")
+    install_package(repo, "node_modules/helper/test/node_modules/runner", {"version": "9.9.9"})
+
+
+def _test_directory_behind_wildcard_exports(repo: Path) -> None:
+    _set_manifest(repo, "node_modules/helper", exports={"./*": "./test/*.js"})
+    install_package(repo, "node_modules/helper/test/node_modules/runner", {"version": "9.9.9"})
+
+
+ROUND_12_B = {
+    "installed-bin-not-in-the-lock": (_installed_bin_not_in_the_lock, "bin_link_mismatch"),
+    "workspace-bin-only-in-its-manifest": (_workspace_bin_only_in_its_manifest, "bin_link_mismatch"),
+    "provider-file-inside-a-nested-install": (_provider_file_inside_a_nested_install, "bin_link_mismatch"),
+    "provider-file-through-a-missing-component": (_provider_file_through_a_missing_component, "bin_link_mismatch"),
+    "test-directory-reached-by-a-static-import": (_test_directory_reached_by_a_static_import, "shadow_entry"),
+    "test-directory-behind-wildcard-exports": (_test_directory_behind_wildcard_exports, "shadow_entry"),
+}
+
+
+@pytest.mark.parametrize("tree", sorted(ROUND_12_B))
+def test_round_12_rule_b_counterexamples_are_refused(tmp_path, tree):
+    repo = build_npm_workspace(tmp_path / "repo")
+    change, code = ROUND_12_B[tree]
+    change(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", code), record
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", code, False), decision
+
+
+def test_a_rule_b_ignore_failure_ranks_every_path_not_only_the_first(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    # The root is not ignored (a routing finding) and node_modules/x/ is re-included (a safety finding).
+    write(repo / ".gitignore", "node_modules/**\n!node_modules/x/\n")
+    git(repo, "commit", "-q", "-am", "rules")
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "entry_not_ignored"), record
+    assert not decision.routes, decision
+
+
+def _optional_store_child(lock: str) -> str:
+    return lock.replace(
+        "  tsx@4.1.0:\n    dependencies:\n      esbuild-lite: 0.2.0\n",
+        "  tsx@4.1.0:\n    optionalDependencies:\n      esbuild-lite: 0.2.0\n",
+    )
+
+
+def _optional_child_link_missing(repo: Path, *, hoisted: bool) -> None:
+    lock = _optional_store_child(PNPM_LOCK)
+    write(repo / "pnpm-lock.yaml", lock)
+    write(repo / STORE / "lock.yaml", lock)
+    git(repo, "commit", "-q", "-am", "esbuild-lite is optional for tsx")
+    (repo / STORE / "tsx@4.1.0/node_modules/esbuild-lite").unlink()
+    if not hoisted:
+        (repo / STORE / "node_modules/esbuild-lite").unlink()
+        write(repo / "node_modules/.modules.yaml", MODULES_YAML.replace(
+            "hoistedDependencies:\n  esbuild-lite@0.2.0:\n    esbuild-lite: private\n", "hoistedDependencies: {}\n"))
+
+
+def _ordinary_importer_name_bound_elsewhere(repo: Path) -> None:
+    lock = PNPM_LOCK.replace(
+        "  packages/core:\n    dependencies:\n      tiny:\n        specifier: ^1.0.0\n        version: 1.2.0\n",
+        "  packages/core:\n    dependencies:\n      tiny:\n        specifier: ^1.0.0\n        version: other@1.2.0\n",
+    ).replace("  tiny@1.2.0:\n    resolution", "  other@1.2.0:\n    resolution: {integrity: sha512-b3RoZXI=}\n\n  tiny@1.2.0:\n    resolution")
+    lock = lock.replace("  tiny@1.2.0: {}\n", "  other@1.2.0: {}\n\n  tiny@1.2.0: {}\n")
+    write(repo / "pnpm-lock.yaml", lock)
+    write(repo / STORE / "lock.yaml", lock)
+    git(repo, "commit", "-q", "-am", "core's tiny is another package")
+    from dependency_layout_support import store_package
+
+    store_package(repo, "other", "1.2.0")
+    _relink(repo, "packages/core/node_modules/tiny", "../../../node_modules/.pnpm/other@1.2.0/node_modules/other")
+
+
+def _bin_directory_as_a_link(repo: Path) -> None:
+    link(repo / "packages/core/node_modules/.bin", "../../../node_modules/.pnpm/tiny@1.2.0/node_modules/tiny")
+
+
+def _modules_yaml_not_a_map(repo: Path) -> None:
+    write(repo / "node_modules/.modules.yaml", "[]\n")
+
+
+def _workspace_name_wrong_beside_an_absolute_node_path(repo: Path) -> None:
+    _workspace_target_named_otherwise(repo)
+    D_REJECTIONS["shim-with-an-absolute-node-path"](repo)
+
+
+ROUND_12_D = {
+    "optional-child-link-missing-with-a-hoisted-substitute": (
+        lambda repo: _optional_child_link_missing(repo, hoisted=True), "pnpm_store_mismatch",
+    ),
+    "ordinary-importer-name-bound-elsewhere": (_ordinary_importer_name_bound_elsewhere, "lock_declaration_mismatch"),
+    "bin-directory-as-a-link": (_bin_directory_as_a_link, "shadow_entry"),
+    "modules-yaml-not-a-map": (_modules_yaml_not_a_map, "pnpm_store_mismatch"),
+    # A declaration error does not follow from the install: it is not folded into a layout limit.
+    "workspace-name-wrong-beside-an-absolute-node-path": (
+        _workspace_name_wrong_beside_an_absolute_node_path, "workspace_declaration_mismatch",
+    ),
+}
+
+
+@pytest.mark.parametrize("tree", sorted(ROUND_12_D))
+def test_round_12_rule_d_counterexamples_are_refused(tmp_path, tree):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    change, code = ROUND_12_D[tree]
+    change(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", code), record
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", code, False), decision
+
+
+def test_an_optional_store_child_that_is_absent_is_recorded_as_absent(tmp_path):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    _optional_child_link_missing(repo, hoisted=False)
+
+    record = capture(repo, tmp_path)
+
+    assert record["status"] == "ready", record
+    edge = next(item for item in manifest_of(record)["edges"] if item["name"] == "esbuild-lite")
+    assert (edge["kind"], edge["present"]) == ("optional", False)
+
+
+def test_an_oversized_shim_is_a_bound_even_beside_a_layout_limit(tmp_path):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    D_REJECTIONS["shim-with-an-absolute-node-path"](repo)
+    write(repo / STORE / "tsx@4.1.0/node_modules/tsx/node_modules/.bin/tsx", "#" * (1024 * 1024 + 1), 0o755)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+
+    assert (decision.status, decision.routes) == ("resource", False), decision
+
+
+def test_a_store_package_behind_a_link_is_never_read(tmp_path, monkeypatch):
+    from jiuwenswarm.lh import dependency_layouts
+
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    outside = tmp_path / "outside-store"
+    shutil.move(str(repo / STORE / "tiny@1.2.0"), str(outside))
+    (repo / STORE / "tiny@1.2.0").symlink_to(outside)
+    reads: list[str] = []
+    real_read = dependency_layouts.read_bounded
+
+    def recording_read(path, bound):
+        reads.append(os.path.realpath(path))
+        return real_read(path, bound)
+
+    monkeypatch.setattr(dependency_layouts, "read_bounded", recording_read)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+
+    assert not decision.routes
+    assert not [path for path in reads if path.startswith(os.path.realpath(outside))]
