@@ -523,7 +523,12 @@ def dependency_capture_observation(
     routing preflight was made for this run. No path, reason text or Git
     output is copied.
     """
-    capture_layouts = {"pnpm": "pnpm", "npm": "npm-root"}
+    capture_layouts = {
+        "pnpm": "pnpm",
+        "npm": "npm-root",
+        "npm-workspace": "npm-workspace",
+        "pnpm-no-root-manifest": "pnpm-no-root-manifest",
+    }
     if bool(getattr(options, "no_dependency_materialization", False)) or getattr(options, "workflow", "") != "suite":
         status, reason_code = "disabled", None
     elif not bool(getattr(options, "hosted_run_json", False)):

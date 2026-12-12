@@ -11,13 +11,20 @@ before Core captures the candidate.  Each public verification of a candidate
 whose manifests and lock files are still the captured ones receives its own
 copy in Core's disposable verification checkout (see ``check_prerequisites``).
 
-Two layouts are supported.  A pnpm workspace is qualified against the tracked
-root ``pnpm-lock.yaml`` importers.  An npm project has exactly one root
+Four layouts are supported.  A pnpm workspace is qualified against the tracked
+root ``pnpm-lock.yaml`` importers.  An npm project has one root
 ``node_modules`` whose installed package versions (npm's own
 ``node_modules/.package-lock.json``) are the ones the tracked root
-``package-lock.json`` or ``npm-shrinkwrap.json`` locks.  Ambiguity rejects the
-whole set: a partially installed tree could silently resolve a child importer
-through an ancestor.  Rejected and skipped captures never modify the arena; a
+``package-lock.json`` or ``npm-shrinkwrap.json`` locks.  Rule B: an npm
+workspace whose lock installs below workspace packages keeps those
+``<P>/node_modules`` too, and rule D: a pnpm 10 workspace without a tracked root
+``package.json`` keeps its pure virtual store and importer roots.  For B and D
+the tracked lock alone decides the expected tree (``dependency_layouts``):
+every location, dependency edge, link and ``.bin`` entry is derived and
+compared with the disk in both directions, and the manifest (v2) carries the
+expected entries every consumer checks again after copying.  Ambiguity rejects
+the whole set: a partially installed tree could silently resolve a child
+importer through an ancestor.  Rejected and skipped captures never modify the arena; a
 move that cannot be rolled back raises ``DependencyIntegrityError`` instead of
 letting Core start from a partial tree.  The caller's checkout and Git index are
 never modified.
@@ -40,10 +47,21 @@ import yaml
 
 from jiuwenswarm.pact_core.artifacts import atomic_write_text
 
-from .check_prerequisites import DependencyBinding
+from .check_prerequisites import (
+    DependencyBinding,
+    ignore_findings,
+    materialized_paths,
+    parse_ignore_verdicts,
+    read_bounded,
+    verify_expected_layout,
+)
+from .dependency_layouts import Plan, npm_plan, npm_workspace_locations, pnpm_declared_links, pnpm_no_root_plan
 
 CAPTURE_SCHEMA = "long-horizon/dependency-input/v1"
-MANIFEST_SCHEMA = "long-horizon/dependency-manifest/v1"
+# v2 adds the expected entries, edges and bundled packages (C2) and records each
+# identity file as ``"<mode> <blob>"`` (P4); v1 manifests stay readable.
+MANIFEST_SCHEMA = "long-horizon/dependency-manifest/v2"
+MANIFEST_SCHEMA_V1 = "long-horizon/dependency-manifest/v1"
 DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 DEFAULT_MAX_ENTRIES = 200_000
 DEFAULT_MAX_LOCK_BYTES = 8 * 1024 * 1024
@@ -653,37 +671,6 @@ def _qualify_npm_root(
     )
 
 
-def _validate_npm_roots(
-    workspace: Path,
-    roots: list[tuple[str, os.stat_result]],
-    tracked: tuple[str, ...],
-    lock_name: str,
-    lock_bytes: bytes,
-    *,
-    max_lock_bytes: int,
-    deadline: float | None,
-    clock: Callable[[], float],
-) -> tuple[str, ...]:
-    """Qualify the one root ``node_modules`` of an npm project against its tracked lock.
-
-    Nested installations make the set ambiguous (rule B of the design is not
-    implemented yet), so any other root rejects the group.
-    """
-    if [relative for relative, _info in roots] != ["node_modules"]:
-        raise _Reject("npm dependency roots other than the root node_modules are not supported", code="npm_nested_roots")
-    _qualify_npm_root(
-        workspace,
-        roots[0][1],
-        tracked,
-        lock_name,
-        lock_bytes,
-        max_lock_bytes=max_lock_bytes,
-        deadline=deadline,
-        clock=clock,
-    )
-    return ("node_modules",)
-
-
 def _root_package_manager(
     workspace: Path,
     layout: str,
@@ -712,12 +699,17 @@ def _identity_for_head(
     max_bytes: int | None = None,
     deadline: float | None,
     clock: Callable[[], float],
+    require: tuple[tuple[str, ...], ...] | None = None,
 ) -> dict[str, str]:
     """Return the tracked manifest/workspace/lock identity at one Git tree.
 
-    Git blob IDs are content identities, so the expected map comes from the
-    arena's frozen S0 tree and the observed map comes from the candidate HEAD;
-    neither is inferred from the other side of the comparison.
+    Each file is recorded as ``"<mode> <blob>"``: Git blob IDs are content
+    identities and the mode says whether the file is executable (P4). The
+    expected map comes from the arena's frozen S0 tree and the observed map
+    comes from the candidate HEAD; neither is inferred from the other side of
+    the comparison. ``require`` lists, per basis, groups of which at least one
+    file must be tracked (the capture's precondition); the writer compares the
+    whole map instead.
     """
     del max_bytes  # The identity is read from tree metadata, not blob contents.
     output = _git(worktree, "ls-tree", "-r", "-z", "HEAD", deadline=deadline, clock=clock).stdout
@@ -733,7 +725,7 @@ def _identity_for_head(
         parts = metadata.split()
         if len(parts) != 3:
             raise _Skip("dependency Git tree metadata is malformed", code="git_failed")
-        _mode, kind, oid = parts
+        mode, kind, oid = parts
         if kind != b"blob":
             continue
         path = raw_name.decode("utf-8", errors="surrogateescape")
@@ -741,14 +733,19 @@ def _identity_for_head(
             continue
         if len(identity) >= _MAX_IDENTITY_FILES:
             raise _Reject("candidate has too many manifest/workspace/lock files", code="identity_bound")
-        identity[path] = oid.decode("ascii")
+        identity[path] = mode.decode("ascii") + " " + oid.decode("ascii")
         if len(identity) % 256 == 0:
             _check_time(deadline, clock)
-    if "package.json" not in identity or not any(
-        lock in identity for lock in ("pnpm-lock.yaml", *_NPM_LOCKFILES)
-    ):
-        raise _Skip("root package.json and a supported lock file are not tracked", code="untracked_lock")
+    for group in require or ():
+        if not any(path in identity for path in group):
+            raise _Skip("the files this layout is installed from are not tracked", code="untracked_lock")
     return identity
+
+
+# What each basis must track: the tracked-lock layouts need a root package.json and
+# a lock; rule D needs the workspace file and the pnpm lock instead.
+_TRACKED_LOCK_FILES = (("package.json",), ("pnpm-lock.yaml", *_NPM_LOCKFILES))
+_NO_ROOT_MANIFEST_FILES = (("pnpm-workspace.yaml", "pnpm-workspace.yml"), ("pnpm-lock.yaml",))
 
 
 def _restore_roots(workspace: Path, input_root: Path, moved: list[str]) -> None:
@@ -869,6 +866,26 @@ def _scan_manifest(
     return tuple(sorted(entries, key=lambda item: str(item["path"])))
 
 
+def _bundled_digests(bundled: list[dict], entries: tuple[dict[str, object], ...]) -> list[dict[str, object]]:
+    """Each bundled package with one digest over the manifest entries below it."""
+    found = []
+    for item in bundled:
+        path = str(item["path"])
+        digest = hashlib.sha256()
+        for entry in entries:
+            name = str(entry["path"])
+            if name == path or name.startswith(path + "/"):
+                digest.update(
+                    json.dumps(
+                        [name, entry["kind"], entry.get("sha256"), entry.get("target"), entry.get("mode")],
+                        separators=(",", ":"),
+                    ).encode("utf-8", "surrogateescape")
+                    + b"\n"
+                )
+        found.append({"parent": item["parent"], "path": path, "sha256_tree": digest.hexdigest()})
+    return found
+
+
 def _sha256_file(path: Path | str, *, deadline: float | None, clock: Callable[[], float]) -> str:
     digest = hashlib.sha256()
     try:
@@ -929,6 +946,11 @@ _RESOURCE_CODES = frozenset(
 ROUTABLE_UNSAFE_CODES = ("install_drift", "nested_install_record", "root_not_ignored")
 _UNSUPPORTED_CODES = frozenset(
     {
+        # A tracked lock this capture cannot derive the expected tree from (outside
+        # the fixed range syntax, an npm alias, or a pnpm layout or name outside
+        # the supported pnpm 10 range): a layout limit, not a finding about safety.
+        "range_unsupported",
+        "npm_alias_unsupported",
         "npm_untracked_lock",
         "foreign_lock",
         "npm_multi_root_independent",
@@ -1142,12 +1164,353 @@ def _qualify_npm_workspace_roots(
             )
 
 
+# -- phase 1: the expected tree a tracked lock implies (P1-P3, P6, rules B and D) ----------
+
+
+def _root_entries(
+    workspace: Path,
+    roots: list[str] | tuple[str, ...],
+    *,
+    max_entries: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+) -> list[dict[str, object]]:
+    """Every entry the copy of ``roots`` would materialize, by name and kind only.
+
+    The same walk as the manifest scan: private names are skipped, no link is
+    followed, nothing is read or hashed.
+    """
+    found: list[dict[str, object]] = []
+    for root in roots:
+        try:
+            info = os.lstat(workspace / root)
+        except OSError as exc:
+            raise _Skip(f"cannot inspect dependency root {root}: {exc}", code="read_failed") from exc
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        found.append({"path": root, "kind": "dir"})
+        stack = [root]
+        while stack:
+            relative = stack.pop()
+            _check_time(deadline, clock)
+            try:
+                with os.scandir(workspace / relative) as iterator:
+                    children = list(iterator)
+            except OSError as exc:
+                raise _Skip(f"cannot inspect dependency root {root}: {exc}", code="read_failed") from exc
+            for child in children:
+                if _is_private(child.name):
+                    continue
+                path = f"{relative}/{child.name}"
+                if child.is_dir(follow_symlinks=False):
+                    found.append({"path": path, "kind": "dir"})
+                    stack.append(path)
+                else:
+                    found.append({"path": path, "kind": "link" if child.is_symlink() else "file"})
+                if len(found) > max_entries:
+                    raise _Skip("dependency roots exceed the configured entry cap", code="entry_cap")
+    return found
+
+
+def _assert_materialized_ignored(
+    workspace: Path,
+    roots: list[str] | tuple[str, ...],
+    tracked: tuple[str, ...],
+    *,
+    max_entries: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+    findings: list[Exception] | None = None,
+) -> list[str]:
+    """P6 at capture: every path the copy materializes is ignored by a tracked ``.gitignore``.
+
+    One batch query of every directory (with a trailing slash), file and link
+    below the roots, on the real directories: a path is ignored when its
+    deciding rule is not a negation, and that rule must come from a tracked
+    ``.gitignore`` (the arena's S0 is committed, so its rule files are the
+    tracked ones). Returns the queried paths.
+    """
+    paths = materialized_paths(
+        _root_entries(workspace, roots, max_entries=max_entries, deadline=deadline, clock=clock)
+    )
+    if not paths:
+        return paths
+    if any("\0" in path for path in paths):
+        _note(findings, _Reject("a dependency path cannot be queried", code="entry_unsupported"))
+        return paths
+    process = _git(
+        workspace,
+        "check-ignore", "--no-index", "--stdin", "-z", "-v", "-n",
+        deadline=deadline, clock=clock, check=False,
+        stdin=b"\0".join(os.fsencode(path) for path in paths) + b"\0",
+    )
+    verdicts = parse_ignore_verdicts(process.stdout, paths) if process.returncode in (0, 1) else None
+    if verdicts is None:
+        _note(findings, _Skip("dependency Git inspection failed: check-ignore", code="git_failed"))
+        return paths
+    sources = {path for path in tracked if path.rsplit("/", 1)[-1] == ".gitignore"}
+    for path, kind in ignore_findings(verdicts, sources):
+        if path.rstrip("/") in roots and kind == "not_ignored":
+            code = "root_not_ignored"
+        else:
+            code = "entry_not_ignored" if kind == "not_ignored" else "ignore_source_untracked"
+        _note(findings, _Reject(f"materialized dependency path is not ignored by a tracked rule: {path}", code=code))
+        if findings is not None:
+            break
+    return paths
+
+
+def _note_all(findings: list[Exception] | None, problems: list[Exception]) -> None:
+    for problem in problems:
+        _note(findings, problem)
+
+
+def _plan_problems(plan: Plan, *, strict: bool) -> list[Exception]:
+    """The plan's findings as capture exceptions: resolution findings only in a strict layout."""
+    found = [*plan.problems, *(plan.resolution if strict else [])]
+    return [_Reject(str(problem), code=problem.code) for problem in found]
+
+
+def _install_record(workspace: Path, relative: str, *, max_lock_bytes: int) -> dict[str, dict] | None:
+    """npm's own install record below one root, or ``None`` when there is none or it is unreadable."""
+    data = read_bounded(str(workspace / relative / ".package-lock.json"), max_lock_bytes)
+    if data is None:
+        return None
+    try:
+        return _npm_packages(data, f"{relative}/.package-lock.json", invalid_code="install_record_invalid")
+    except (_Skip, _Reject):
+        return None
+
+
+def _tracked_manifests(
+    workspace: Path,
+    identity: dict[str, str],
+    directories: list[str],
+    *,
+    max_bytes: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+) -> tuple[dict[str, dict], dict[str, str]]:
+    """The tracked ``package.json`` of each directory, parsed, and its blob id."""
+    manifests: dict[str, dict] = {}
+    blobs: dict[str, str] = {}
+    for directory in directories:
+        path = f"{directory}/package.json" if directory else "package.json"
+        record = identity.get(path)
+        if record is None:
+            continue
+        try:
+            value = json.loads(_tracked_blob(workspace, path, max_bytes=max_bytes, deadline=deadline, clock=clock))
+        except ValueError as exc:
+            raise _Reject(f"tracked package.json is not valid JSON: {path}", code="manifest_invalid") from exc
+        if isinstance(value, dict):
+            manifests[directory] = value
+            blobs[directory] = record.split()[-1]
+    return manifests, blobs
+
+
+def _qualify_npm_layout(
+    workspace: Path,
+    found: list[tuple[str, os.stat_result]],
+    tracked: tuple[str, ...],
+    lock_name: str,
+    lock_bytes: bytes,
+    *,
+    max_lock_bytes: int,
+    max_entries: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+    single_drift_code: str = "install_drift",
+    findings: list[Exception] | None = None,
+) -> tuple[tuple[str, ...], Plan | None, bool]:
+    """Qualify an npm project's whole root set: the one root ``node_modules`` or rule B.
+
+    The layout is decided by the tracked lock, not by the roots found: a lock
+    that installs anything below a workspace package (``<P>/node_modules/...``),
+    or a workspace lock whose install has roots below the root, is rule B, and
+    every P1-P3 finding rejects even when those roots are missing on disk.
+    Otherwise only the root ``node_modules`` is accepted, qualified as before;
+    P1/P3 are then only recorded and only the workspace links the lock declares
+    carry the new contract. Returns ``(roots, plan, strict)``.
+    """
+    paths = [relative for relative, _info in found]
+    ok, locked = _value(findings, _npm_packages, lock_bytes, lock_name)
+    if not ok:
+        return (), None, False
+    strict = _npm_workspace_lock(locked) and (npm_workspace_locations(locked) or paths != ["node_modules"])
+    root_info = next((info for relative, info in found if relative == "node_modules"), None)
+    if root_info is None or (not strict and paths != ["node_modules"]):
+        _note(
+            findings,
+            _Reject("npm dependency roots other than the root node_modules are not supported", code="npm_nested_roots"),
+        )
+        return (), None, strict
+    _qualify_npm_root(
+        workspace, root_info, tracked, lock_name, lock_bytes,
+        max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock,
+        drift_code="install_drift" if strict else single_drift_code, findings=findings,
+    )
+    if strict:
+        nested: list[Exception] = []
+        _qualify_npm_workspace_roots(
+            workspace, [item for item in found if item[0] != "node_modules"], tracked, locked,
+            max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock, findings=nested,
+        )
+        _note_all(findings, nested)
+    ok, identity = _value(findings, _identity_for_head, workspace, deadline=deadline, clock=clock)
+    if not ok:
+        return tuple(sorted(paths)), None, strict
+    sources = sorted(key for key in locked if key and "node_modules" not in key.split("/"))
+    ok, read = _value(
+        findings, _tracked_manifests, workspace, identity, ["", *sources],
+        max_bytes=max_lock_bytes, deadline=deadline, clock=clock,
+    )
+    if not ok:
+        return tuple(sorted(paths)), None, strict
+    manifests, blobs = read
+    try:
+        plan = npm_plan(
+            workspace, locked, _install_record(workspace, "node_modules", max_lock_bytes=max_lock_bytes),
+            manifests, blobs, paths, strict=strict, is_private=_is_private,
+        )
+    except OSError as exc:
+        _note(findings, _Skip(f"cannot inspect the installed npm tree: {exc}", code="read_failed"))
+        return tuple(sorted(paths)), None, strict
+    _note_all(findings, _plan_problems(plan, strict=strict))
+    return tuple(sorted(paths)), plan, strict
+
+
+def _pnpm_link_contract(
+    workspace: Path,
+    lock_bytes: bytes,
+    identity: dict[str, str],
+    *,
+    max_lock_bytes: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+    findings: list[Exception] | None = None,
+) -> Plan | None:
+    """The pnpm layout supported before: P2 for the ``link:`` dependencies its lock declares."""
+    try:
+        lock = yaml.safe_load(lock_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        _note(findings, _Reject(f"pnpm lock is not safe YAML: {exc}", code="lock_invalid"))
+        return None
+    if not isinstance(lock, dict):
+        return None
+    directories = sorted({path.rsplit("/", 1)[0] if "/" in path else "" for path in identity if path.endswith("package.json")})
+    ok, read = _value(
+        findings, _tracked_manifests, workspace, identity, directories,
+        max_bytes=max_lock_bytes, deadline=deadline, clock=clock,
+    )
+    if not ok:
+        return None
+    manifests, blobs = read
+    plan = pnpm_declared_links(workspace, lock, manifests, blobs)
+    _note_all(findings, _plan_problems(plan, strict=False))
+    return plan
+
+
+def _qualify_pnpm_no_root(
+    workspace: Path,
+    found: list[tuple[str, os.stat_result]],
+    tracked: tuple[str, ...],
+    *,
+    max_lock_bytes: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+    findings: list[Exception] | None = None,
+) -> tuple[tuple[str, ...], Plan | None]:
+    """Rule D: a pnpm workspace whose root tracks no ``package.json``.
+
+    Requires the tracked ``pnpm-workspace.yaml`` and ``pnpm-lock.yaml``; the root
+    ``node_modules`` is a pure virtual store whose ``.pnpm/lock.yaml`` is the
+    tracked lock byte for byte; every other root is an importer. The expected
+    tree comes from ``pnpm_no_root_plan``. Returns ``(roots, plan)``.
+    """
+    paths = [relative for relative, _info in found]
+    tracked_set = set(tracked)
+    common: list[Exception] = []
+    _common_root_checks(workspace, found, tracked, deadline=deadline, clock=clock, findings=common)
+    _note_all(findings, common)
+    if not any(name in tracked_set for name in ("pnpm-workspace.yaml", "pnpm-workspace.yml")):
+        _note(findings, _Skip("pnpm workspace file is not tracked", code="pnpm_no_root_manifest"))
+    if "node_modules" not in paths:
+        _note(findings, _Reject("no virtual store at the root node_modules", code="no_top_level_root"))
+        return tuple(sorted(paths)), None
+    for relative in paths:
+        parent = relative[: -len("/node_modules")] if relative != "node_modules" else ""
+        for lock in sorted(_OTHER_LOCKFILES | {"pnpm-lock.yaml"}):
+            if parent and (f"{parent}/{lock}" in tracked_set or os.path.lexists(workspace / parent / lock)):
+                _note(findings, _Reject(f"independent package-manager lock at {parent}: {lock}", code="independent_lock"))
+        for marker in _MANAGER_MARKERS:
+            if os.path.lexists(workspace / relative / marker):
+                _note(findings, _Reject(f"ambiguous package-manager marker under {relative}: {marker}", code="ambiguous_marker"))
+    for lock in _OTHER_LOCKFILES:
+        if lock in tracked_set or os.path.lexists(workspace / lock):
+            _note(findings, _Reject(f"independent package-manager lock at .: {lock}", code="independent_lock"))
+    read, lock_bytes = _value(
+        findings, _tracked_blob, workspace, "pnpm-lock.yaml", max_bytes=max_lock_bytes, deadline=deadline, clock=clock
+    )
+    if not read:
+        return tuple(sorted(paths)), None
+    installed = workspace / "node_modules/.pnpm/lock.yaml"
+    if _passes(findings, _regular_file, installed, "node_modules/.pnpm/lock.yaml", code="pnpm_store_mismatch"):
+        same_read, same = _value(findings, _same_bytes, installed, lock_bytes)
+        if same_read and not same:
+            _note(findings, _Reject("installed pnpm lock differs from the tracked lock", code="pnpm_lock_drift"))
+    modules_bytes = read_bounded(str(workspace / "node_modules/.modules.yaml"), max_lock_bytes)
+    try:
+        lock = yaml.safe_load(lock_bytes.decode("utf-8"))
+        modules = yaml.safe_load(modules_bytes.decode("utf-8")) if modules_bytes is not None else None
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        _note(findings, _Reject(f"pnpm metadata is not safe YAML: {exc}", code="lock_invalid"))
+        return tuple(sorted(paths)), None
+    if not isinstance(lock, dict) or not isinstance(modules, dict):
+        _note(findings, _Reject("pnpm lock or node_modules/.modules.yaml is unusable", code="pnpm_no_root_manifest"))
+        return tuple(sorted(paths)), None
+    ok, identity = _value(findings, _identity_for_head, workspace, deadline=deadline, clock=clock)
+    if not ok:
+        return tuple(sorted(paths)), None
+    importers = lock.get("importers") if isinstance(lock.get("importers"), dict) else {}
+    directories = sorted(
+        {str(key).strip().removeprefix("./").rstrip("/") for key in importers} - {"", "."}
+    )
+    linked = sorted(
+        {
+            str(target)
+            for importer, entry in importers.items()
+            if isinstance(entry, dict)
+            for field_name in ("dependencies", "devDependencies", "optionalDependencies")
+            for spec in (entry.get(field_name) or {}).values()
+            if isinstance(spec, dict) and str(spec.get("version", "")).startswith("link:")
+            for target in [os.path.normpath(os.path.join(str(importer), str(spec["version"])[5:])).replace(os.sep, "/")]
+            if not target.startswith("..")
+        }
+    )
+    ok, read_manifests = _value(
+        findings, _tracked_manifests, workspace, identity, sorted({*directories, *linked} - {"."}),
+        max_bytes=max_lock_bytes, deadline=deadline, clock=clock,
+    )
+    if not ok:
+        return tuple(sorted(paths)), None
+    manifests, blobs = read_manifests
+    try:
+        plan = pnpm_no_root_plan(workspace, lock, modules, manifests, blobs, paths, is_private=_is_private)
+    except OSError as exc:
+        _note(findings, _Skip(f"cannot inspect the installed pnpm tree: {exc}", code="read_failed"))
+        return tuple(sorted(paths)), None
+    _note_all(findings, _plan_problems(plan, strict=True))
+    return tuple(sorted(paths)), plan
+
+
 def _assess_layout(
     workspace: Path,
     found: list[tuple[str, os.stat_result]],
     tracked: tuple[str, ...],
     *,
     max_lock_bytes: int,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
     deadline: float | None,
     clock: Callable[[], float],
     findings: list[Exception],
@@ -1164,10 +1527,13 @@ def _assess_layout(
     npm_locks = [lock for lock in _NPM_LOCKFILES if lock in tracked_set]
     foreign = [lock for lock in ("yarn.lock", "bun.lock", "bun.lockb") if lock in tracked_set]
     common = {"deadline": deadline, "clock": clock, "findings": findings}
+    ignored = {"max_entries": max_entries, "deadline": deadline, "clock": clock}
     if "pnpm-lock.yaml" in tracked_set:
         if not root_manifest:
-            findings.append(_Skip("pnpm workspace without a tracked root package.json", code="pnpm_no_root_manifest"))
-            _common_root_checks(workspace, found, tracked, **common)
+            roots, _plan = _qualify_pnpm_no_root(
+                workspace, found, tracked, max_lock_bytes=max_lock_bytes, **common
+            )
+            _passes(findings, _assert_materialized_ignored, workspace, roots, tracked, **ignored)
             return "pnpm-no-root-manifest"
         read, lock_bytes = _value(
             findings, _tracked_blob, workspace, "pnpm-lock.yaml", max_bytes=max_lock_bytes, deadline=deadline, clock=clock
@@ -1179,10 +1545,14 @@ def _assess_layout(
             findings, _lock_importers, lock_bytes, max_bytes=max_lock_bytes, deadline=deadline, clock=clock
         )
         if parsed:
-            _validate_roots(
+            roots = _validate_roots(
                 workspace, workspace, found, tracked, importers, lock_bytes,
                 max_lock_bytes=max_lock_bytes, **common,
             )
+            read_identity, identity = _value(findings, _identity_for_head, workspace, deadline=deadline, clock=clock)
+            if read_identity:
+                _pnpm_link_contract(workspace, lock_bytes, identity, max_lock_bytes=max_lock_bytes, **common)
+            _passes(findings, _assert_materialized_ignored, workspace, roots, tracked, **ignored)
         return "pnpm"
     if not root_install and _independent_npm_roots(found, tracked_set):
         _common_root_checks(workspace, found, tracked, **common)
@@ -1205,28 +1575,19 @@ def _assess_layout(
         _passes(findings, _root_package_manager, workspace, "npm", max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock)
         if not read:
             return "npm-root"
-        if paths == ["node_modules"]:
-            # The single-root layout the capture supports: a drifted install is unsafe, not a layout to route.
-            _qualify_npm_root(
-                workspace, found[0][1], tracked, lock_name, lock_bytes,
-                max_lock_bytes=max_lock_bytes, drift_code="install_record_mismatch", **common,
-            )
-            return "npm-root"
         parsed, locked = _value(findings, _npm_packages, lock_bytes, lock_name)
-        if root_install and parsed and _npm_workspace_lock(locked):
-            root_info = next(info for relative, info in found if relative == "node_modules")
-            _qualify_npm_root(
-                workspace, root_info, tracked, lock_name, lock_bytes,
-                max_lock_bytes=max_lock_bytes, drift_code="install_drift", **common,
+        workspace_lock = parsed and _npm_workspace_lock(locked)
+        if paths == ["node_modules"] or (root_install and workspace_lock):
+            # The single root (a drifted install is unsafe, not a layout to route) or
+            # rule B, decided by the lock: both are layouts the capture supports.
+            roots, _plan, strict = _qualify_npm_layout(
+                workspace, found, tracked, lock_name, lock_bytes,
+                max_lock_bytes=max_lock_bytes, max_entries=max_entries,
+                single_drift_code="install_record_mismatch", **common,
             )
-            _qualify_npm_workspace_roots(
-                workspace, [item for item in found if item[0] != "node_modules"], tracked, locked,
-                max_lock_bytes=max_lock_bytes, **common,
-            )
-            findings.append(
-                _Skip("npm workspace roots below the root node_modules are not supported yet", code="npm_workspace_roots")
-            )
-            return "npm-workspace"
+            if roots:
+                _passes(findings, _assert_materialized_ignored, workspace, roots, tracked, **ignored)
+            return "npm-workspace" if strict else "npm-root"
         _common_root_checks(workspace, found, tracked, **common)
         findings.append(
             _Reject("npm dependency roots other than the root node_modules are not supported", code="npm_unrecognised_roots")
@@ -1627,7 +1988,8 @@ def unsupported_dependency_layout(
             return LayoutDecision("not_applicable", "no_node_modules")
         tracked = _tracked_files(workspace, deadline=deadline, clock=clock)
         layout = _assess_layout(
-            workspace, found, tracked, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock, findings=findings
+            workspace, found, tracked, max_lock_bytes=max_lock_bytes, max_entries=max_entries,
+            deadline=deadline, clock=clock, findings=findings,
         )
         if consistency:
             _passes(
@@ -1703,48 +2065,82 @@ def capture_dependency_input(
             return result
         tracked = _tracked_files(workspace, deadline=deadline, clock=clock)
         npm_locks = [lock for lock in _NPM_LOCKFILES if lock in tracked]
-        if "package.json" not in tracked or ("pnpm-lock.yaml" not in tracked and not npm_locks):
-            raise _Skip("root package.json and a supported lock file are not tracked", code="untracked_lock")
-        layout = "pnpm" if "pnpm-lock.yaml" in tracked else "npm"
-        if layout == "npm" and len(npm_locks) != 1:
-            raise _Reject("both package-lock.json and npm-shrinkwrap.json are tracked", code="ambiguous_lock")
-        lock_name = "pnpm-lock.yaml" if layout == "pnpm" else npm_locks[0]
-        lock_bytes = _tracked_blob(
-            workspace, lock_name, max_bytes=max_lock_bytes, deadline=deadline, clock=clock
-        )
-        importers = (
-            _lock_importers(lock_bytes, max_bytes=max_lock_bytes, deadline=deadline, clock=clock)
-            if layout == "pnpm"
-            else frozenset()
-        )
-        _root_package_manager(workspace, layout, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock)
-        identity = _identity_for_head(
-            workspace, max_bytes=max_lock_bytes, deadline=deadline, clock=clock
-        )
-        result["identity"] = dict(sorted(identity.items()))
-        if layout == "pnpm":
-            roots = _validate_roots(
-                workspace,
-                workspace,
-                found,
-                tracked,
-                importers,
-                lock_bytes,
-                max_lock_bytes=max_lock_bytes,
-                deadline=deadline,
-                clock=clock,
+        plan: Plan | None = None
+        strict = False
+        if "pnpm-lock.yaml" in tracked and "package.json" not in tracked:
+            # Rule D: the workspace file and the pnpm lock stand in for the root manifest.
+            layout, label = "pnpm-no-root-manifest", "pnpm-no-root-manifest"
+            identity = _identity_for_head(
+                workspace, max_bytes=max_lock_bytes, deadline=deadline, clock=clock, require=_NO_ROOT_MANIFEST_FILES
             )
+            result["identity"] = dict(sorted(identity.items()))
+            roots, plan = _qualify_pnpm_no_root(
+                workspace, found, tracked, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock
+            )
+            strict = True
         else:
-            roots = _validate_npm_roots(
-                workspace,
-                found,
-                tracked,
-                lock_name,
-                lock_bytes,
-                max_lock_bytes=max_lock_bytes,
-                deadline=deadline,
-                clock=clock,
+            if "package.json" not in tracked or ("pnpm-lock.yaml" not in tracked and not npm_locks):
+                raise _Skip("root package.json and a supported lock file are not tracked", code="untracked_lock")
+            layout = "pnpm" if "pnpm-lock.yaml" in tracked else "npm"
+            if layout == "npm" and len(npm_locks) != 1:
+                raise _Reject("both package-lock.json and npm-shrinkwrap.json are tracked", code="ambiguous_lock")
+            lock_name = "pnpm-lock.yaml" if layout == "pnpm" else npm_locks[0]
+            lock_bytes = _tracked_blob(
+                workspace, lock_name, max_bytes=max_lock_bytes, deadline=deadline, clock=clock
             )
+            importers = (
+                _lock_importers(lock_bytes, max_bytes=max_lock_bytes, deadline=deadline, clock=clock)
+                if layout == "pnpm"
+                else frozenset()
+            )
+            _root_package_manager(workspace, layout, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock)
+            identity = _identity_for_head(
+                workspace, max_bytes=max_lock_bytes, deadline=deadline, clock=clock, require=_TRACKED_LOCK_FILES
+            )
+            result["identity"] = dict(sorted(identity.items()))
+            if layout == "pnpm":
+                label = "pnpm"
+                roots = _validate_roots(
+                    workspace,
+                    workspace,
+                    found,
+                    tracked,
+                    importers,
+                    lock_bytes,
+                    max_lock_bytes=max_lock_bytes,
+                    deadline=deadline,
+                    clock=clock,
+                )
+                plan = _pnpm_link_contract(
+                    workspace, lock_bytes, identity, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock
+                )
+            else:
+                roots, plan, strict = _qualify_npm_layout(
+                    workspace,
+                    found,
+                    tracked,
+                    lock_name,
+                    lock_bytes,
+                    max_lock_bytes=max_lock_bytes,
+                    max_entries=max_entries,
+                    deadline=deadline,
+                    clock=clock,
+                )
+                layout = label = "npm-workspace" if strict else "npm"
+                if label == "npm":
+                    label = "npm-root"
+        if plan is not None and not strict and plan.resolution:
+            # The layout supported before: P1/P3 are recorded, not enforced (section 3.4).
+            result["resolution_warnings"] = {
+                "count": len(plan.resolution),
+                "codes": sorted({problem.code for problem in plan.resolution}),
+            }
+        # P6 on the real directories, before anything moves.
+        queried = set(
+            _assert_materialized_ignored(
+                workspace, roots, tracked, max_entries=max_entries, deadline=deadline, clock=clock
+            )
+        )
         input_root.mkdir(parents=True, exist_ok=False)
         moved = _move_roots(workspace, input_root, roots)
         try:
@@ -1756,11 +2152,22 @@ def capture_dependency_input(
                 deadline=deadline,
                 clock=clock,
             )
+            if set(materialized_paths(list(entries))) != queried:
+                raise _Reject("the dependency roots changed while they were captured", code="capture_changed")
             manifest = {
                 "schema": MANIFEST_SCHEMA,
+                "basis": "tracked-lock",
+                "layout": label,
                 "roots": list(roots),
                 "identity": dict(sorted(identity.items())),
                 "entries": list(entries),
+                "expected": sorted(plan.expected, key=lambda item: str(item["path"])) if plan else [],
+                "edges": plan.edges if plan else [],
+                # Only a complete, enforced or warning-free edge set may clear an initial root (P5);
+                # the pnpm layout supported before derives no edges at all.
+                "edges_complete": bool(plan is not None and layout != "pnpm" and (strict or not plan.resolution)),
+                "bundled": _bundled_digests(plan.bundled if plan else [], entries),
+                "attestation_sha256": None,
             }
             # The writer and every reader agree on the bytes actually written:
             # compact JSON, checked against the one read bound before sealing.
@@ -2067,6 +2474,10 @@ class DependencySession:
         try:
             self._copy_entries(input_dir, self._entries)
             self._validate_links(roots)
+            # P2: the same full-tree check the verification hand-over and the guard make.
+            unexpected = verify_expected_layout(str(self.worktree), manifest)
+            if unexpected is not None:
+                raise _Reject(f"materialized dependencies are not the expected tree: {unexpected}")
         except BaseException:
             self._rollback()
             raise
@@ -2100,7 +2511,7 @@ class DependencySession:
             payload = json.loads(raw)
         except ValueError as exc:
             raise _Reject(f"dependency manifest is invalid: {exc}") from exc
-        if not isinstance(payload, dict) or payload.get("schema") != MANIFEST_SCHEMA:
+        if not isinstance(payload, dict) or payload.get("schema") not in (MANIFEST_SCHEMA, MANIFEST_SCHEMA_V1):
             raise _Reject("dependency manifest schema is unsupported")
         return payload
 
