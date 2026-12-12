@@ -347,8 +347,8 @@ mtime）。每条派生检查结束时及下一条派生检查开始前逐项比
 `unsupported_layout` > `supported`。`install_drift`、`nested_install_record` 只在 npm workspace 域里判定；
 同一布局有可路由的码（安装偏离或超出支持范围的布局限制，如 `pnpm_shim_absolute_node_path`）时，由安装状态推出的
 `.bin`、遮蔽与链接发现按该码判定，计划外的安全检查、上限与读取失败不受影响。包内发布的测试目录（`test`、`tests`、`__tests__`、`spec`、`fixtures` 等）下的夹具 `node_modules`，在子树里没有 lock
-安装位置、本身与其中的 scope 都是真实目录、其中没有 lock 出现过的包名（含 `runner.js` 这类文件形式与 pnpm snapshot 中的 alias，Node 内建
-模块名除外）、入口（含 `exports` 通配、链接与包内子目录自己的 `package.json`）不指向该目录、包的其他源码也没有相对路径指向它时，只记警告
+安装位置、本身与其中的 scope 都是真实目录、其中没有 lock 出现过的包名（含 `runner.js` 这类文件形式、pnpm snapshot 中的 alias
+与锁定的内建同名包）、入口（含 `exports` 通配、链接与包内子目录自己的 `package.json`）不指向该目录、包的其他源码也没有相对路径指向它时，只记警告
 `nested_fixture_node_modules`（包内名为 `node_modules` 的链接即使悬空也参与判定，链接形式的子目录 manifest 使其不算夹具）；
 交接的 workspace 命令文件在每个恢复边界与每条派生检查启动前按提供者、真实位置与内容核对，命令所在目录到其包之间的 `node_modules`
 也计入交接前的候选根检查；

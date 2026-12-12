@@ -362,6 +362,11 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     形式。用例 `test_a_snapshot_field_that_is_no_map_is_a_finding_not_an_exception`，变异 `pnpm-snapshot-shape`。
 47. **测试精度（非阻塞 3）。** snapshot alias 夹具反例改为断言预检的完整状态、原因与路由；空 bin 反例直接使用双版本 `tool` 布局，覆盖祖先同名
     命令的回退。非阻塞 2（writer 与验证交接对 npm workspace 命令链接的接受范围不同）只影响可用性，本轮未改。
+48. **锁定的内建同名包（阻塞 2，修正第 29 条②）。** 第 29 条②对 Node 内建模块名的豁免取消：`require('buffer/')` 这类带路径的写法绕过内建模块，
+    去 `node_modules` 查找实际安装的包，夹具中的同名包因此可以替代锁定版本。现在夹具中出现任何 lock 中的包名（含内建同名）都不算夹具；
+    未被锁定的内建名（resolve 的 `test/shadowed_core/node_modules/util`）本来就不与锁定名重合，照旧放行。lead 已核对 quill、happy-dom×2 的
+    lock 中没有任何 `node_modules/util` 位置。用例 `test_a_locked_package_named_like_a_built_in_is_no_fixture_exemption`，变异
+    `fixture-built-in-locked`。
 
 非阻塞项：恢复前核对与 `package.json` 解析对过深嵌套的 JSON（`RecursionError`）按读取失败处理；最后一条命令的测试增加了恢复后原始字节的断言。
 

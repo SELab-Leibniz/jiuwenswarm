@@ -530,8 +530,8 @@ while safety checks outside the plan, bounds and read failures keep their own
 rank. A fixture `node_modules` inside a package's published test directory (`test`,
 `tests`, `__tests__`, `spec`, `fixtures`, ...), with no lock location below it,
 itself and its scopes real directories, no package name the lock knows inside
-it (file forms such as `runner.js` and pnpm snapshot aliases included, Node
-built-ins aside), no entry (wildcard exports, links and a subdirectory's own
+it (file forms such as `runner.js`, pnpm snapshot aliases and a locked package
+named like a Node built-in included), no entry (wildcard exports, links and a subdirectory's own
 `package.json` included) reaching that directory and no relative path to it in
 the package's other sources, is only a warning,
 `nested_fixture_node_modules` (a `node_modules` link inside a package counts
