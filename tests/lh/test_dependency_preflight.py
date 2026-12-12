@@ -217,11 +217,12 @@ def npm_workspace(tmp_path: Path, *, drift: bool, nested_record: bool) -> Path:
         (True, True, ("unsafe", "install_drift")),
         (False, True, ("unsafe", "install_drift")),
         (True, False, ("unsafe", "install_drift")),
-        (False, False, ("unsupported_layout", "npm_workspace_roots")),
+        (False, False, ("unsafe", "install_drift")),
     ],
-    ids=["eicrud", "nested-record-drifts", "root-record-drifts", "happy-dom"],
+    ids=["eicrud", "nested-record-drifts", "root-record-drifts", "subroot-drifts"],
 )
 def test_npm_workspace_roots_route_and_install_drift_comes_first(tmp_path, drift, nested_record, expected):
+    """Phase 1: rule B qualifies these layouts; an install that differs from the lock still routes."""
     decision = decide(npm_workspace(tmp_path, drift=drift, nested_record=nested_record))
 
     assert (decision.status, decision.reason_code, decision.layout) == (*expected, "npm-workspace")
@@ -229,11 +230,12 @@ def test_npm_workspace_roots_route_and_install_drift_comes_first(tmp_path, drift
 
 
 def test_a_nested_record_that_agrees_with_the_lock_is_still_a_nested_install_record(tmp_path):
-    repo = npm_workspace(tmp_path, drift=False, nested_record=False)
-    write(
-        repo / "cli/node_modules/.package-lock.json",
-        jtext({"lockfileVersion": 3, "packages": {"node_modules/js-yaml": {"version": "4.1.0"}}}),
-    )
+    from dependency_layout_support import build_npm_workspace, jtext as indented, npm_lock
+
+    repo = build_npm_workspace(tmp_path / "repo")
+    nested = {key[len("packages/a/") :]: value for key, value in npm_lock()["packages"].items()
+              if key.startswith("packages/a/node_modules/")}
+    write(repo / "packages/a/node_modules/.package-lock.json", indented({"lockfileVersion": 3, "packages": nested}))
 
     decision = decide(repo)
 
@@ -241,24 +243,39 @@ def test_a_nested_record_that_agrees_with_the_lock_is_still_a_nested_install_rec
     assert decision.routes
 
 
-def test_pnpm_workspace_without_a_root_manifest_routes(tmp_path):
-    repo = committed(
-        tmp_path / "repo",
-        {
-            ".gitignore": "node_modules/\n",
-            "pnpm-workspace.yaml": "packages:\n  - packages/*\n",
-            "pnpm-lock.yaml": "lockfileVersion: '9.0'\nimporters:\n  packages/core: {}\n",
-            "packages/core/package.json": jtext({"name": "@optique/core"}),
-        },
+def test_a_happy_dom_shaped_npm_workspace_is_supported(tmp_path):
+    from dependency_layout_support import build_npm_workspace
+
+    decision = decide(build_npm_workspace(tmp_path / "repo"))
+
+    assert (decision.status, decision.layout, decision.roots_count, decision.routes) == (
+        "supported", "npm-workspace", 2, False,
     )
-    write(repo / "node_modules/.modules.yaml", "layoutVersion: 5\n")
-    write(repo / "packages/core/node_modules/.bin/.keep", "")
+
+
+def test_an_optique_shaped_pnpm_workspace_is_supported(tmp_path):
+    from dependency_layout_support import build_pnpm_no_root
+
+    decision = decide(build_pnpm_no_root(tmp_path / "repo"))
+
+    assert (decision.status, decision.layout, decision.roots_count, decision.routes) == (
+        "supported", "pnpm-no-root-manifest", 3, False,
+    )
+
+
+def test_pnpm_workspace_without_a_root_manifest_outside_the_supported_range_routes(tmp_path):
+    """A rule-D install made by another pnpm major version is a layout outside the supported range."""
+    from dependency_layout_support import MODULES_YAML, build_pnpm_no_root
+
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    write(repo / "node_modules/.modules.yaml", MODULES_YAML.replace("pnpm@10.26.1", "pnpm@9.15.0"))
 
     decision = decide(repo)
 
     assert (decision.status, decision.reason_code, decision.layout) == (
         "unsupported_layout", "pnpm_no_root_manifest", "pnpm-no-root-manifest",
     )
+    assert decision.routes
 
 
 def test_a_tracked_yarn_lock_over_an_npm_install_is_a_foreign_lock(tmp_path):

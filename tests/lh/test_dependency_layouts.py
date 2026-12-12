@@ -1,0 +1,535 @@
+# Copyright (c) 2026 Chrys. All rights reserved.
+
+"""Rules B and D at capture: the tracked lock alone decides the expected tree (phase 1 of #93).
+
+The happy-dom / quill shape (an npm workspace with installs below workspace
+packages) and the optique shape (a pnpm 10 workspace without a root
+``package.json``) are captured when every location, edge, link and ``.bin``
+entry the lock implies is what the disk holds, and rejected -- with the arena
+left as it was -- when anything differs. The layouts supported before keep
+their behavior (section 3.4 of the design); the range validator is tested on
+its own.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from dependency_layout_support import (
+    MODULES_YAML,
+    PNPM_LOCK,
+    STORE,
+    build_npm_workspace,
+    build_pnpm_no_root,
+    git,
+    install_package,
+    jtext,
+    link,
+    pnpm_shim,
+    write,
+)
+from jiuwenswarm.lh import check_prerequisites
+from jiuwenswarm.lh.dependency_environment import (
+    MANIFEST_SCHEMA,
+    DependencySession,
+    capture_dependency_input,
+    descriptor_cleanup_available,
+    unsupported_dependency_layout,
+)
+from jiuwenswarm.lh.dependency_layouts import LayoutProblem, satisfies
+
+pytestmark = pytest.mark.skipif(
+    not descriptor_cleanup_available(), reason="dependency capture is unavailable on this platform"
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated_git_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    (home / ".config").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+
+
+def capture(repo: Path, tmp_path: Path) -> dict:
+    return capture_dependency_input(repo, tmp_path / "dependency-input", deadline=time.time() + 60)
+
+
+def manifest_of(record: dict) -> dict:
+    return json.loads((Path(record["input_dir"]) / "manifest.json").read_text())
+
+
+def relock(repo: Path, change) -> None:
+    """Change the tracked npm lock (and npm's record of the same entries) and commit it."""
+    lock = json.loads((repo / "package-lock.json").read_text())
+    change(lock["packages"])
+    write(repo / "package-lock.json", jtext(lock))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "change the lock")
+
+
+def rerecord(repo: Path, change) -> None:
+    record_path = repo / "node_modules/.package-lock.json"
+    record = json.loads(record_path.read_text())
+    change(record["packages"])
+    write(record_path, jtext(record))
+
+
+def redeclare(repo: Path, package: str, change) -> None:
+    """Change one tracked package.json and the lock's source entry for it the same way."""
+    path = repo / (f"{package}/package.json" if package else "package.json")
+    manifest = json.loads(path.read_text())
+    change(manifest)
+    write(path, jtext(manifest))
+    relock(repo, lambda packages: change(packages[package]))
+
+
+# -- the range validator (rule A's too) ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("version", "spec", "expected"),
+    [
+        ("1.2.3", "^1.0.0", True), ("2.0.0", "^1.0.0", False), ("0.2.5", "^0.2.3", True), ("0.3.0", "^0.2.3", False),
+        ("0.0.4", "^0.0.3", False), ("1.2.9", "~1.2.3", True), ("1.3.0", "~1.2.3", False), ("1.9.0", "1.x", True),
+        ("3.0.0", "*", True), ("3.0.0", "", True), ("2.3.4", "1.2.3 - 2.3.4", True), ("3.0.0", "1.2 - 2", False),
+        ("1.3.0", ">1.2", True), ("1.2.9", ">1.2", False), ("1.2.0", "<1.2", False), ("1.0.0", ">= 1.0.0 < 2", True),
+        ("4.1.0", "^1 || ^4", True), ("2.0.0", "1.0.0", False),
+        # A prerelease satisfies only a range naming a prerelease of the same release.
+        ("1.0.0-beta", "*", False), ("1.2.3-beta.3", "^1.2.3-beta.2", True), ("1.2.4-beta", "^1.2.3-beta.2", False),
+    ],
+)
+def test_the_range_validator_follows_npm_without_include_prerelease(version, spec, expected):
+    assert satisfies(version, spec) is expected
+
+
+@pytest.mark.parametrize("spec", ["latest", "file:../x", "npm:other@1", "workspace:*", "git+https://x.invalid/x", "1.x.3"])
+def test_range_syntax_outside_the_fixed_grammar_is_refused(spec):
+    with pytest.raises(LayoutProblem) as refused:
+        satisfies("1.0.0", spec)
+    assert refused.value.code == "range_unsupported"
+
+
+# -- rule B: the happy-dom / quill shape -------------------------------------------------------
+
+
+def test_an_npm_workspace_with_installs_below_workspace_packages_is_captured(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["layout"], record["roots"]) == (
+        "ready", "npm-workspace", ["node_modules", "packages/a/node_modules"],
+    )
+    manifest = manifest_of(record)
+    assert (manifest["schema"], manifest["layout"], manifest["basis"]) == (MANIFEST_SCHEMA, "npm-workspace", "tracked-lock")
+    assert manifest["edges_complete"] is True
+    expected = {item["path"]: item for item in manifest["expected"]}
+    assert expected["node_modules/@demo/b"]["target"] == "packages/b"
+    assert expected["packages/a/node_modules/x"]["version"] == "2.1.0"
+    assert expected["packages/a/node_modules/.bin/tool"]["target"] == "../tool/cli.js"
+    # The platform package that was not installed is allowed to be absent: only an optional edge reaches it.
+    assert "node_modules/@esbuild/darwin-arm64" not in expected
+    edge = next(item for item in manifest["edges"] if item["from"] == "packages/a" and item["name"] == "x")
+    assert (edge["to"], edge["kind"], edge["present"]) == ("packages/a/node_modules/x", "required", True)
+    # P4: every identity file is recorded with its Git mode.
+    assert record["identity"]["package.json"].startswith("100644 ")
+
+
+def test_the_writer_copy_of_rule_b_passes_the_full_tree_check_and_is_removed(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    record = capture(repo, tmp_path)
+    git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "writer"), "HEAD")
+    writer = tmp_path / "writer"
+
+    with DependencySession(record, writer, "P0", deadline=time.time() + 60) as session:
+        assert session.report()["status"] == "materialized"
+        assert os.access(writer / "packages/a/node_modules/.bin/tool", os.X_OK)
+        assert (writer / "node_modules/@demo/a").resolve() == (writer / "packages/a").resolve()
+    assert session.report()["status"] == "clean"
+    assert not (writer / "packages/a/node_modules").exists()
+
+
+def _move_helper_below_b(repo: Path) -> None:
+    (repo / "packages/b/node_modules").mkdir()
+    shutil.move(str(repo / "node_modules/helper"), str(repo / "packages/b/node_modules/helper"))
+
+
+def _transitive_missing(repo: Path) -> None:
+    # R4: packages/a/node_modules/y needs x@2 below itself; the root has x@1.
+    redeclare(repo, "packages/a", lambda entry: entry["dependencies"].update({"y": "^1.0.0"}))
+    relock(repo, lambda packages: packages.update({
+        "packages/a/node_modules/y": {"version": "1.0.0", "dependencies": {"x": "^2.0.0"}},
+        "packages/a/node_modules/y/node_modules/x": {"version": "2.0.0"},
+    }))
+    install_package(repo, "packages/a/node_modules/y", {"version": "1.0.0"})
+    rerecord(repo, lambda packages: packages.update({"packages/a/node_modules/y": {"version": "1.0.0"}}))
+
+
+def _range_reaches_the_root(repo: Path) -> None:
+    # The workspace wants x@2.0.0 exactly, its own copy is gone everywhere, the root has x@1.
+    redeclare(repo, "packages/a", lambda entry: entry["dependencies"].update({"x": "2.0.0"}))
+    relock(repo, lambda packages: packages.pop("packages/a/node_modules/x"))
+    shutil.rmtree(repo / "packages/a/node_modules/x")
+    rerecord(repo, lambda packages: packages.pop("packages/a/node_modules/x"))
+
+
+def _optional_subtree(repo: Path) -> None:
+    relock(repo, lambda packages: packages["node_modules/@esbuild/linux-x64"].update({"dependencies": {"libc": "1.0.0"}})
+           or packages.update({"node_modules/libc": {"version": "1.0.0", "optional": True}}))
+
+
+def _bundled_missing(repo: Path) -> None:
+    relock(repo, lambda packages: packages["node_modules/helper"].update({"dependencies": {
+        "runner": "^1.0.0", "inner": "1.0.0"}}) or packages.update({
+        "node_modules/helper/node_modules/inner": {"version": "1.0.0", "inBundle": True}}))
+
+
+def _peer_made_optional(repo: Path) -> None:
+    path = repo / "packages/b/package.json"
+    manifest = json.loads(path.read_text())
+    manifest["peerDependencies"] = {"zz": "^1.0.0"}
+    write(path, jtext(manifest))
+    relock(repo, lambda packages: packages["packages/b"].update(
+        {"peerDependencies": {"zz": "^1.0.0"}, "peerDependenciesMeta": {"zz": {"optional": True}}}))
+
+
+def _link_version_out_of_range(repo: Path) -> None:
+    redeclare(repo, "packages/a", lambda entry: entry["dependencies"].update({"@demo/b": "^2.0.0"}))
+
+
+def _lock_omits_a_declaration(repo: Path) -> None:
+    relock(repo, lambda packages: packages["packages/a"].pop("devDependencies"))
+
+
+def _unresolvable(repo: Path) -> None:
+    redeclare(repo, "packages/b", lambda entry: entry["dependencies"].update({"nowhere": "^1.0.0"}))
+
+
+def _wrong_bin_provider(repo: Path) -> None:
+    # The fstream / rimraf case: same command, same root, another version's file.
+    (repo / "node_modules/.bin/runner").unlink()
+    link(repo / "node_modules/.bin/runner", "../helper/node_modules/runner/bin/run.js")
+
+
+def _bin_as_file(repo: Path) -> None:
+    (repo / "node_modules/.bin/tool").unlink()
+    write(repo / "node_modules/.bin/tool", "#!/bin/sh\nexec node ../tool/cli.js\n", 0o755)
+
+
+def _non_executable_subroot_tool(repo: Path) -> None:
+    # The nested tool 2.0.0 cannot run; the root's 1.0.0 can, and must not stand in for it.
+    (repo / "packages/a/node_modules/tool/cli.js").chmod(0o644)
+
+
+def _missing_subroot_bin(repo: Path) -> None:
+    (repo / "packages/a/node_modules/.bin/tool").unlink()
+
+
+def _relink(repo: Path, location: str, target: str) -> None:
+    (repo / location).unlink()
+    link(repo / location, target)
+
+
+B_REJECTIONS = {
+    "transitive-dependency-missing": _transitive_missing,
+    "range-not-met-by-the-root-copy": _range_reaches_the_root,
+    "whole-subroot-missing": lambda repo: shutil.rmtree(repo / "packages/a/node_modules"),
+    "root-location-provided-in-a-subroot": _move_helper_below_b,
+    "extra-package-in-subroot": lambda repo: install_package(repo, "packages/a/node_modules/extra", {"version": "1.0.0"}),
+    "subroot-version-differs": lambda repo: install_package(repo, "packages/a/node_modules/x", {"version": "2.2.0"})
+    if shutil.rmtree(repo / "packages/a/node_modules/x") is None else None,
+    "subroot-is-a-symlink": lambda repo: (
+        shutil.move(str(repo / "packages/a/node_modules"), str(repo / "elsewhere")),
+        link(repo / "packages/a/node_modules", "../../elsewhere"),
+    ),
+    "workspace-link-target-wrong": lambda repo: _relink(repo, "node_modules/@demo/b", "../../packages/a"),
+    "workspace-link-missing": lambda repo: (repo / "node_modules/@demo/a").unlink(),
+    "workspace-link-replaced-by-a-directory": lambda repo: (
+        (repo / "node_modules/@demo/a").unlink(), shutil.copytree(repo / "packages/a", repo / "node_modules/@demo/a"),
+    ),
+    "shadow-file-next-to-a-package": lambda repo: write(repo / "node_modules/x.js", "module.exports = 'shadow';\n"),
+    "unexpected-directory": lambda repo: write(repo / "node_modules/.cache/state.json", "{}\n"),
+    "installed-optional-not-recorded": lambda repo: rerecord(
+        repo, lambda packages: packages.pop("node_modules/@esbuild/linux-x64")
+    ),
+    "installed-optional-other-version": lambda repo: install_package(
+        repo, "node_modules/@esbuild/linux-x64", {"version": "0.2.0"}
+    ) if shutil.rmtree(repo / "node_modules/@esbuild/linux-x64") is None else None,
+    "optional-package-misses-its-required-dependency": _optional_subtree,
+    "bundled-dependency-missing": _bundled_missing,
+    "peer-required-in-source-optional-in-lock": _peer_made_optional,
+    "link-version-outside-the-range": _link_version_out_of_range,
+    "lock-omits-a-declaration": _lock_omits_a_declaration,
+    "required-edge-has-no-lock-location": _unresolvable,
+    "bin-links-another-version": _wrong_bin_provider,
+    "bin-entry-is-a-regular-file": _bin_as_file,
+    "subroot-bin-not-executable": _non_executable_subroot_tool,
+    "subroot-bin-missing": _missing_subroot_bin,
+    "subroot-has-its-own-lock": lambda repo: write(repo / "packages/a/package-lock.json", "{}\n"),
+}
+
+
+# The first finding the capture stops at, per mutation (a fixed label, never a path).
+B_CODES = {
+    "bin-entry-is-a-regular-file": "bin_link_mismatch",
+    "bin-links-another-version": "bin_link_mismatch",
+    "bundled-dependency-missing": "install_drift",
+    "extra-package-in-subroot": "install_drift",
+    "installed-optional-not-recorded": "install_drift",
+    "installed-optional-other-version": "install_drift",
+    "link-version-outside-the-range": "lock_declaration_mismatch",
+    "lock-omits-a-declaration": "lock_declaration_mismatch",
+    "optional-package-misses-its-required-dependency": "install_drift",
+    "peer-required-in-source-optional-in-lock": "lock_declaration_mismatch",
+    "range-not-met-by-the-root-copy": "lock_declaration_mismatch",
+    "required-edge-has-no-lock-location": "lock_incomplete",
+    "root-location-provided-in-a-subroot": "install_drift",
+    "shadow-file-next-to-a-package": "shadow_entry",
+    "subroot-bin-missing": "bin_missing",
+    "subroot-bin-not-executable": "bin_not_executable",
+    "subroot-has-its-own-lock": "nested_install_record",
+    "subroot-is-a-symlink": "root_not_directory",
+    "subroot-version-differs": "install_drift",
+    "transitive-dependency-missing": "install_drift",
+    "unexpected-directory": "shadow_entry",
+    "whole-subroot-missing": "install_drift",
+    "workspace-link-missing": "install_drift",
+    "workspace-link-replaced-by-a-directory": "workspace_link_mismatch",
+    "workspace-link-target-wrong": "workspace_link_mismatch",
+}
+
+
+@pytest.mark.parametrize("mutation", sorted(B_REJECTIONS))
+def test_a_rule_b_tree_that_is_not_the_locked_one_is_rejected_and_left_in_place(tmp_path, mutation):
+    repo = build_npm_workspace(tmp_path / "repo")
+    B_REJECTIONS[mutation](repo)
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", B_CODES[mutation]), record
+    assert (repo / "node_modules").is_dir()
+    assert not (tmp_path / "dependency-input").exists()
+    assert not unsupported_dependency_layout(repo, deadline=time.time() + 60).status == "supported"
+
+
+def test_an_unsupported_range_in_rule_b_is_a_layout_outside_the_range_and_routes(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    redeclare(repo, "packages/b", lambda entry: entry["dependencies"].update({"tool": "file:../tool"}))
+
+    record = capture(repo, tmp_path)
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "range_unsupported")
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsupported_layout", "range_unsupported", True)
+
+
+def test_a_subroot_ignored_only_by_info_exclude_has_no_legitimate_rule_source(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    write(repo / ".gitignore", "/node_modules/\n")
+    git(repo, "commit", "-q", "-am", "ignore only the root install")
+    write(repo / ".git/info/exclude", "packages/a/node_modules/\n")
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "ignore_source_untracked")
+    assert (repo / "packages/a/node_modules/x").is_dir()
+
+
+@pytest.mark.parametrize(
+    "rules",
+    ["node_modules/**\n!node_modules/**/\n!node_modules/x/index.js\n", "node_modules/\n!node_modules/\n"],
+    ids=["deep-reinclusion", "negated-root"],
+)
+def test_rules_that_leave_a_materialized_path_unignored_reject_the_capture(tmp_path, rules):
+    repo = build_npm_workspace(tmp_path / "repo")
+    write(repo / ".gitignore", rules)
+    git(repo, "commit", "-q", "-am", "re-include")
+
+    record = capture(repo, tmp_path)
+
+    assert record["status"] == "rejected"
+    assert record["reason_code"] in {"root_not_ignored", "entry_not_ignored"}
+
+
+# -- rule D: the optique shape -------------------------------------------------------------------
+
+
+def test_a_pnpm_workspace_without_a_root_manifest_is_captured(tmp_path):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["layout"]) == ("ready", "pnpm-no-root-manifest"), record
+    assert record["roots"] == ["node_modules", "packages/cli/node_modules", "packages/core/node_modules"]
+    expected = {item["path"]: item for item in manifest_of(record)["expected"]}
+    assert expected["packages/cli/node_modules/@demo/core"]["target"] == "packages/core"
+    assert expected["packages/cli/node_modules/tsx"]["link"] == "store"
+    assert expected["node_modules/.pnpm/node_modules/esbuild-lite"]["link"] == "store"
+    assert expected["packages/cli/node_modules/.bin/tsx"]["bin"] == "shim"
+    assert set(record["identity"]) >= {"pnpm-lock.yaml", "pnpm-workspace.yaml", "packages/cli/package.json"}
+
+    git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "writer"), "HEAD")
+    with DependencySession(record, tmp_path / "writer", "P0", deadline=time.time() + 60) as session:
+        assert session.report()["status"] == "materialized"
+    assert session.report()["status"] == "clean"
+
+
+def _uppercase_store_name(repo: Path) -> None:
+    lock = PNPM_LOCK.replace("tiny@1.2.0", "Tiny@1.2.0").replace("      tiny:", "      Tiny:")
+    write(repo / "pnpm-lock.yaml", lock)
+    write(repo / STORE / "lock.yaml", lock)
+    git(repo, "commit", "-q", "-am", "an upper-case package name")
+
+
+D_REJECTIONS = {
+    "package-in-the-root-store": lambda repo: install_package(repo, "node_modules/left-pad", {"version": "1.0.0"}),
+    "bin-in-the-root-store": lambda repo: write(repo / "node_modules/.bin/tsx", pnpm_shim("../.pnpm/x"), 0o755),
+    "installed-lock-differs": lambda repo: write(repo / STORE / "lock.yaml", PNPM_LOCK + "\n# changed\n"),
+    "root-that-is-not-an-importer": lambda repo: (
+        write(repo / "tools/package.json", jtext({"name": "tools"})),
+        git(repo, "add", "-A"), git(repo, "commit", "-q", "-m", "tools"),
+        install_package(repo, "tools/node_modules/dep", {"version": "1.0.0"}),
+    ),
+    "importer-link-to-the-wrong-store-package": lambda repo: _relink(
+        repo, "packages/core/node_modules/tiny", "../../../node_modules/.pnpm/tsx@4.1.0/node_modules/tsx"
+    ),
+    "store-dependency-link-missing": lambda repo: (repo / STORE / "tsx@4.1.0/node_modules/esbuild-lite").unlink(),
+    "store-name-that-pnpm-hashes": _uppercase_store_name,
+    "shim-outside-the-template": lambda repo: write(
+        repo / "packages/cli/node_modules/.bin/tsx", "#!/bin/sh\nexec node \"$(dirname \"$0\")/../tsx/dist/cli.mjs\"\n", 0o755
+    ),
+    "shim-runs-a-file-outside-the-bin-map": lambda repo: write(
+        repo / "packages/cli/node_modules/.bin/tsx", pnpm_shim("../tsx/index.js"), 0o755
+    ),
+    # What pnpm 10 really writes: an absolute NODE_PATH, outside any checkout the copy lands in.
+    "shim-with-an-absolute-node-path": lambda repo: write(
+        repo / "packages/cli/node_modules/.bin/tsx",
+        pnpm_shim("../tsx/dist/cli.mjs", ["/app/node_modules/.pnpm/node_modules"]), 0o755,
+    ),
+    "pnpm-9-install": lambda repo: write(repo / "node_modules/.modules.yaml", MODULES_YAML.replace("10.26.1", "9.15.0")),
+    "hoisted-linker": lambda repo: write(
+        repo / "node_modules/.modules.yaml", MODULES_YAML.replace("nodeLinker: isolated", "nodeLinker: hoisted")
+    ),
+}
+
+
+D_CODES = {
+    "bin-in-the-root-store": "store_not_pure",
+    "hoisted-linker": "pnpm_no_root_manifest",
+    "importer-link-to-the-wrong-store-package": "pnpm_store_mismatch",
+    "installed-lock-differs": "pnpm_lock_drift",
+    "package-in-the-root-store": "store_not_pure",
+    "pnpm-9-install": "pnpm_no_root_manifest",
+    "root-that-is-not-an-importer": "root_not_importer",
+    "shim-outside-the-template": "bin_link_mismatch",
+    "shim-runs-a-file-outside-the-bin-map": "bin_link_mismatch",
+    "shim-with-an-absolute-node-path": "pnpm_no_root_manifest",
+    "store-dependency-link-missing": "pnpm_store_mismatch",
+    "store-name-that-pnpm-hashes": "pnpm_no_root_manifest",
+}
+
+
+@pytest.mark.parametrize("mutation", sorted(D_REJECTIONS))
+def test_a_rule_d_tree_that_is_not_the_locked_one_is_rejected_and_left_in_place(tmp_path, mutation):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    D_REJECTIONS[mutation](repo)
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", D_CODES[mutation]), record
+    assert (repo / STORE).is_dir()
+    assert not (tmp_path / "dependency-input").exists()
+
+
+# -- the layouts supported before (section 3.4) ----------------------------------------------------
+
+
+def test_the_old_pnpm_fixture_keeps_its_undeclared_links_and_only_declared_ones_are_expected(tmp_path):
+    from test_dependency_environment import install_modules, make_repo
+
+    repo = make_repo(tmp_path)
+    install_modules(repo)
+
+    record = capture(repo, tmp_path)
+
+    assert record["status"] == "ready"
+    manifest = manifest_of(record)
+    assert [item["path"] for item in manifest["expected"]] == ["node_modules/offline-ui"]
+    # No complete edge set: any root the candidate commits blocks the hand-over (P5).
+    assert manifest["edges_complete"] is False
+
+
+def test_a_declared_pnpm_link_that_points_elsewhere_is_rejected_in_the_old_layout(tmp_path):
+    from test_dependency_environment import install_modules, make_repo
+
+    repo = make_repo(tmp_path)
+    install_modules(repo)
+    _relink(repo, "node_modules/offline-ui", "../packages/shared")
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "workspace_link_mismatch")
+
+
+def test_the_old_single_root_npm_layout_only_records_resolution_findings(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    lock = {"name": "p", "lockfileVersion": 3, "packages": {"": {"name": "p"}, "node_modules/dep": {"version": "1.0.0"}}}
+    write(repo / "package.json", jtext({"name": "p", "devDependencies": {"dep": "1.0.0"}}))
+    write(repo / "package-lock.json", jtext(lock))
+    write(repo / ".gitignore", "node_modules/\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "baseline")
+    install_package(repo, "node_modules/dep", {"version": "1.0.0"})
+    write(repo / "node_modules/.package-lock.json", jtext({"lockfileVersion": 3, "packages": {
+        "node_modules/dep": {"version": "1.0.0"}}}))
+
+    record = capture(repo, tmp_path)
+
+    # The lock omits the root's declaration: recorded, not enforced, in the layout supported before.
+    assert (record["status"], record["layout"]) == ("ready", "npm")
+    assert record["resolution_warnings"]["codes"] == ["lock_declaration_mismatch"]
+    assert manifest_of(record)["edges_complete"] is False
+
+
+def test_a_lock_change_of_mode_alone_is_an_identity_change(tmp_path):
+    """P4: the same blob with another Git mode is another identity."""
+    from npm_project_support import build_project
+
+    repo = build_project(tmp_path / "repo")
+    record = capture(repo, tmp_path)
+    checkout = tmp_path / "writer"
+    git(repo, "worktree", "add", "-q", "--detach", str(checkout), "HEAD")
+    (checkout / "package-lock.json").chmod(0o755)
+    git(checkout, "update-index", "--chmod=+x", "package-lock.json")
+    git(checkout, "commit", "-q", "-m", "make the lock executable")
+    assert git(checkout, "rev-parse", "HEAD:package-lock.json") == git(repo, "rev-parse", "HEAD:package-lock.json")
+
+    with DependencySession(record, checkout, "P1", deadline=time.time() + 60) as session:
+        assert session.report()["status"] == "skipped"
+        assert "identity changed" in session.report()["reason"]
+    assert check_prerequisites._checkout_identity(str(checkout))["package-lock.json"].startswith("100755 ")
+
+
+def test_capture_and_wrapper_share_the_ignore_verdict_parser():
+    output = b".gitignore\x001\x00node_modules/\x00node_modules/x/\x00\x00\x00\x00keep.js\x00"
+    verdicts = check_prerequisites.parse_ignore_verdicts(output, ["node_modules/x/", "keep.js"])
+
+    assert verdicts == {"node_modules/x/": (".gitignore", "node_modules/"), "keep.js": ("", "")}
+    assert check_prerequisites.ignore_findings(verdicts, {".gitignore"}) == [("keep.js", "not_ignored")]
+    assert check_prerequisites.ignore_findings(
+        {"a": (".gitignore", "!a")}, {".gitignore"}
+    ) == [("a", "not_ignored")]
+    assert check_prerequisites.ignore_findings(
+        {"a": (".git/info/exclude", "a")}, {".gitignore"}
+    ) == [("a", "rule_source")]
+    assert subprocess.run(["git", "--version"], capture_output=True).returncode == 0
