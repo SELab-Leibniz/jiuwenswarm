@@ -1179,7 +1179,14 @@ def _test_directory_behind_wildcard_exports(repo: Path) -> None:
     install_package(repo, "node_modules/helper/test/node_modules/runner", {"version": "9.9.9"})
 
 
+def _exports_pattern_covering_everything(repo: Path) -> None:
+    # "./*" names no directory, yet reaches test/ as much as anything else.
+    _set_manifest(repo, "node_modules/helper", exports={"./*": "./*.js"})
+    install_package(repo, "node_modules/helper/test/node_modules/runner", {"version": "9.9.9"})
+
+
 ROUND_12_B = {
+    "exports-pattern-covering-everything": (_exports_pattern_covering_everything, "shadow_entry"),
     "installed-bin-not-in-the-lock": (_installed_bin_not_in_the_lock, "bin_link_mismatch"),
     "workspace-bin-only-in-its-manifest": (_workspace_bin_only_in_its_manifest, "bin_link_mismatch"),
     "provider-file-inside-a-nested-install": (_provider_file_inside_a_nested_install, "bin_link_mismatch"),
@@ -1330,3 +1337,14 @@ def test_a_store_package_behind_a_link_is_never_read(tmp_path, monkeypatch):
 
     assert not decision.routes
     assert not [path for path in reads if path.startswith(os.path.realpath(outside))]
+
+
+def test_a_store_directory_linked_inside_the_workspace_is_not_a_store_package(tmp_path):
+    """The link stays inside the workspace (no root-link finding): the store check itself must refuse it."""
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    shutil.move(str(repo / STORE / "tiny@1.2.0"), str(repo / "elsewhere"))
+    (repo / STORE / "tiny@1.2.0").symlink_to("../../elsewhere")
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "store_not_pure"), record
