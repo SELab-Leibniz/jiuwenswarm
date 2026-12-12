@@ -284,8 +284,8 @@ nothing on disk the lock does not name, no stray file next to a package, and
 each `.bin` entry linking exactly to the bin file of the one direct child
 package that provides it, executable (a package's own bins are normalised as
 npm does before they are compared with the lock: a string `bin` is named after
-the package name without its scope, and without `bin` every regular file
-below `directories.bin`, walked recursively as npm does, is a command; a link on
+the package name without its scope, and without `bin` (or with one npm drops,
+such as `{}` or `null`) every regular file below `directories.bin`, walked recursively as npm does, is a command; a link on
 that directory's path or two files claiming one command is refused, a missing
 directory has no command, and a side that cannot be normalised never agrees).
 Rule D, a pnpm 10 isolated workspace
@@ -534,9 +534,12 @@ it (file forms such as `runner.js` and pnpm snapshot aliases included, Node
 built-ins aside), no entry (wildcard exports, links and a subdirectory's own
 `package.json` included) reaching that directory and no relative path to it in
 the package's other sources, is only a warning,
-`nested_fixture_node_modules`; handed workspace command files are checked by
-provider, real location and content at every boundary and before every derived
-start; a workspace declaration error the lock and the
+`nested_fixture_node_modules` (a `node_modules` link inside a package counts
+even when it leads nowhere yet, and a linked subdirectory manifest makes it no
+fixture); handed workspace command files are checked by provider, real location
+and content at every boundary and before every derived start, and the
+`node_modules` between a command and its package count among the candidate roots
+checked before the hand-over; a workspace declaration error the lock and the
 tracked manifests decide alone is `workspace_declaration_mismatch`, never
 folded; a pnpm package's own bins may sit in
 its own `node_modules/.bin`. Independent npm subprojects (beside, at most, a root npm

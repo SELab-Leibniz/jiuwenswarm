@@ -336,6 +336,33 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     `confirmation-after-put-back`；用例同时断言第一条检查确实在受监视的副本上运行，避免交接失败使其空过）。`directories-bin-with-one-command-twice`
     让 lock 恰好记下某种遍历顺序会保留的那个文件，因而只有同名检查能拦下（变异 `bins-directories-twins`）。
 
+**J. 第 15 轮复审的修订（待复审）。** 第 14 轮的声明错误路由与跨检查命令身份已关闭。下面回应 3 个阻塞项与非阻塞 1、3；每项先有复现反例的测试
+（在 `782c8f46` 上失败），并有独立变异。不扩大支持的布局，不改路由优先级。
+
+42. **交接命令到其包之间的查找目录（阻塞 1）。** 包内子目录中的命令（`tools/bin/sub/core-cli`）从自己所在目录向上查找依赖，先经过
+    `tools/bin/sub/node_modules`、`tools/bin/node_modules`、`tools/node_modules`，才到捕获边的起点（包自己的 `node_modules`）。P5 的
+    「捕获解析会先查找的根」因此加入每个交接的 workspace 命令从其真实目录到所属包之间的这些目录；候选的初始根命中它们时，与既有规则一样记
+    `candidate_resolution_root`，不交接。判定发生在副本放置之前，经捕获链接（如 `packages/cli/node_modules/@demo/core`）的路径按清单记录的
+    链接目标解析，其余按封存候选的真实路径。用例 `test_a_candidate_root_between_a_workspace_command_and_its_package_blocks_the_hand_over`，
+    变异 `p5-command-roots`、`p5-command-through-links`。
+43. **捕获时悬空的夹具链接（阻塞 2）。** `os.walk` 把悬空链接列为文件，第 36 条③的链接检查因此看不到它。现在包内任何名为 `node_modules`
+    的链接（不论当时指向是否存在）都作为嵌套根参与判定，按第 36 条③不算夹具。用例 `fixture-root-dangling-at-capture`，变异
+    `fixture-dangling-root`。
+44. **链接形式的子目录 manifest（阻塞 2）。** 子目录的 `package.json` 不是普通文件（例如链接）时，Node 会经链接读取它，其入口去向无法不经链接
+    判定，按不算夹具处理。用例 `fixture-behind-a-linked-subdirectory-manifest`，变异 `fixture-linked-subdir-manifest`。
+45. **空 bin 映射（阻塞 3，修正第 39 条）。** 与 npm-normalize-package-bin 一致：`bin` 为假值（缺省、`null`、`""`、`false`、`0`）、类型不可用
+    （`true`、数字）或为空对象 `{}` 时，npm 删除该字段并改读 `directories.bin`；本检查同样处理，入口推导（夹具判定）使用同一规则。非空对象中若有
+    npm 会跳过的条目，仍按无法规范化拒绝。规则 D 按 pnpm 的读法（`@pnpm/package-bins` 只在 `bin` 为假值时读 `directories.bin`，`{}` 即没有命令）。
+    用例 `empty-bin-object-beside-directories-bin`、`null-bin-beside-directories-bin`（本地 `tool@2.0.0` 的命令未入 lock，`packages/a` 的脚本
+    会落到根的 `tool@1.1.0`）、`test_an_empty_bin_map_is_dropped_before_directories_bin_as_npm_does`（完整记录时 `ready`）、
+    `test_pnpm_keeps_an_empty_bin_map_and_reads_no_directory`；变异 `bins-drop-empty-object`、`bins-drop-null`、`bins-pnpm-empty-object`。
+46. **lock 映射字段的类型（非阻塞 1）。** pnpm importer 的依赖字段、snapshot 本身及其 `dependencies`、`optionalDependencies` 必须是映射或缺省，
+    否则记 `lock_invalid`（不路由）。另外，npm 与规则 D 的计划推导中出现的 `TypeError`、`AttributeError`、`KeyError`、`ValueError`、
+    `RecursionError` 都记为 `read_failed`（保持 LH），不再逃出预检与捕获；这一层在前面的类型检查之后，作为纵深保护，没有可单独变异杀死的
+    形式。用例 `test_a_snapshot_field_that_is_no_map_is_a_finding_not_an_exception`，变异 `pnpm-snapshot-shape`。
+47. **测试精度（非阻塞 3）。** snapshot alias 夹具反例改为断言预检的完整状态、原因与路由；空 bin 反例直接使用双版本 `tool` 布局，覆盖祖先同名
+    命令的回退。非阻塞 2（writer 与验证交接对 npm workspace 命令链接的接受范围不同）只影响可用性，本轮未改。
+
 非阻塞项：恢复前核对与 `package.json` 解析对过深嵌套的 JSON（`RecursionError`）按读取失败处理；最后一条命令的测试增加了恢复后原始字节的断言。
 
 尚未处理的非阻塞项：P6 中根目录带斜杠与不带斜杠查询的统一、旧布局中已声明但磁盘缺失的 workspace link 的专门用例、v1 writer identity
