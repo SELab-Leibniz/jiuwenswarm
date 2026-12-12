@@ -2187,6 +2187,8 @@ def capture_dependency_input(
             result["resolution_warnings"] = {
                 "count": len(recorded),
                 "codes": sorted({problem.code for problem in recorded}),
+                # Each names the source, the declared range and the location it resolved to.
+                "samples": [str(problem)[:300] for problem in recorded[:_SEAL_FAILURES_LISTED]],
             }
         # P6 on the real directories, before anything moves.
         queried = set(

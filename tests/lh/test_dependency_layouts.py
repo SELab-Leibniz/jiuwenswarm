@@ -657,3 +657,252 @@ def test_the_relaxed_rules_still_refuse_what_the_lock_does_not_say(tmp_path, tre
     record = capture(repo, tmp_path)
 
     assert (record["status"], record["reason_code"]) == ("rejected", code), record
+
+
+# -- review round 11: counterexamples the first rev-11 relaxations let through --------------------
+
+
+def _plain_spec_on_an_alias_location(repo: Path) -> None:
+    # An ordinary range never authorises another real package under the requested name.
+    _alias(repo, "^4.2.0")
+
+
+def _scoped_alias(repo: Path) -> None:
+    relock(repo, lambda packages: packages["node_modules/helper"]["dependencies"].update({"vendored": "npm:@scope/real@^1.0.0"})
+           or packages.update({"node_modules/vendored": {"name": "@scope/real", "version": "1.2.0"}}))
+    write(repo / "node_modules/vendored/package.json", jtext({"name": "@scope/real", "version": "1.2.0"}))
+    rerecord(repo, lambda packages: packages.update({"node_modules/vendored": {"name": "@scope/real", "version": "1.2.0"}}))
+
+
+def _dev_range_beside_a_dependency_range(repo: Path) -> None:
+    # dependencies.x = ^2 and devDependencies.x = ^1 on the root, which only has x@1: each edge is judged.
+    redeclare(repo, "", lambda entry: entry.update({"dependencies": {"x": "^2.0.0"}, "devDependencies": {
+        "runner": "^3.0.0", "x": "^1.0.0"}}))
+
+
+def _peer_location_missing_with_an_ancestor_copy(repo: Path) -> None:
+    redeclare(repo, "packages/a", lambda entry: entry.update({"peerDependencies": {"zed": "^2.0.0"}}))
+    relock(repo, lambda packages: packages.update({
+        "packages/a/node_modules/zed": {"version": "2.1.0"}, "node_modules/zed": {"version": "1.4.0"},
+    }))
+    install_package(repo, "node_modules/zed", {"version": "1.4.0"})
+    rerecord(repo, lambda packages: packages.update({"node_modules/zed": {"version": "1.4.0"}}))
+
+
+def _workspace_version_differs_behind_a_peer(repo: Path) -> None:
+    def peer_only(entry: dict) -> None:
+        entry["dependencies"].pop("@demo/b")
+        entry["peerDependencies"] = {"@demo/b": "^1.0.0"}
+
+    redeclare(repo, "packages/a", peer_only)
+    relock(repo, lambda packages: packages["packages/b"].update({"version": "1.3.0"}))
+    rerecord(repo, lambda packages: packages["packages/b"].update({"version": "1.3.0"}))
+
+
+def _whole_subroot_bin_directory_missing(repo: Path) -> None:
+    shutil.rmtree(repo / "packages/a/node_modules/.bin")
+
+
+def _unbuilt_workspace_bin_with_an_ancestor_command(repo: Path) -> None:
+    # packages/a links @demo/b itself; b names an unbuilt `runner`; the root's runner@3 would answer instead.
+    redeclare(repo, "packages/b", lambda entry: entry.update({"bin": {"runner": "dist/runner.js"}}))
+    relock(repo, lambda packages: packages.update(
+        {"packages/a/node_modules/@demo/b": {"resolved": "packages/b", "link": True}}))
+    link(repo / "packages/a/node_modules/@demo/b", "../../../b")
+    rerecord(repo, lambda packages: packages.update(
+        {"packages/a/node_modules/@demo/b": {"resolved": "packages/b", "link": True}}))
+
+
+def _provider_file_jumps_to_the_root_version(repo: Path) -> None:
+    (repo / "packages/a/node_modules/tool/cli.js").unlink()
+    link(repo / "packages/a/node_modules/tool/cli.js", "../../../../node_modules/tool/cli.js")
+
+
+def _record_without_a_version(repo: Path) -> None:
+    rerecord(repo, lambda packages: packages["node_modules/x"].pop("version"))
+
+
+def _record_says_directory_for_a_link(repo: Path) -> None:
+    rerecord(repo, lambda packages: packages.update({"node_modules/@demo/a": {"version": "1.0.0"}}))
+
+
+def _member_link_gone_everywhere(repo: Path) -> None:
+    relock(repo, lambda packages: packages.pop("node_modules/@demo/a"))
+    rerecord(repo, lambda packages: packages.pop("node_modules/@demo/a"))
+    (repo / "node_modules/@demo/a").unlink()
+
+
+def _extra_node_modules_inside_a_package(repo: Path) -> None:
+    install_package(repo, "node_modules/helper/lib/node_modules/runner", {"version": "9.9.9"})
+
+
+def _oversized_package_json(repo: Path) -> None:
+    path = repo / "node_modules/x/package.json"
+    path.write_text(path.read_text() + " " * (1024 * 1024 + 1))
+
+
+ROUND_11_B = {
+    "plain-range-on-an-alias-location": (_plain_spec_on_an_alias_location, "lock_declaration_mismatch"),
+    "dev-range-beside-a-dependency-range": (_dev_range_beside_a_dependency_range, "lock_declaration_mismatch"),
+    "peer-location-missing-with-an-ancestor-copy": (_peer_location_missing_with_an_ancestor_copy, "install_drift"),
+    "workspace-version-differs-behind-a-peer": (_workspace_version_differs_behind_a_peer, "lock_declaration_mismatch"),
+    "whole-subroot-bin-directory-missing": (_whole_subroot_bin_directory_missing, "bin_missing"),
+    "unbuilt-workspace-bin-with-an-ancestor-command": (_unbuilt_workspace_bin_with_an_ancestor_command, "bin_missing"),
+    "provider-file-jumps-to-the-root-version": (_provider_file_jumps_to_the_root_version, "bin_link_mismatch"),
+    "record-without-a-version": (_record_without_a_version, "install_drift"),
+    "record-says-directory-for-a-link": (_record_says_directory_for_a_link, "install_drift"),
+    "member-link-gone-everywhere": (_member_link_gone_everywhere, "lock_incomplete"),
+    "extra-node-modules-inside-a-package": (_extra_node_modules_inside_a_package, "shadow_entry"),
+    "oversized-package-json": (_oversized_package_json, "read_bound"),
+}
+
+
+@pytest.mark.parametrize("tree", sorted(ROUND_11_B))
+def test_round_11_rule_b_counterexamples_are_refused(tmp_path, tree):
+    repo = build_npm_workspace(tmp_path / "repo")
+    change, code = ROUND_11_B[tree]
+    change(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert record["status"] in ("rejected", "skipped") and record["reason_code"] == code, record
+    if code == "read_bound":
+        # A bound is a resource finding: the request keeps LH instead of being routed.
+        assert (decision.status, decision.routes) == ("resource", False), decision
+    elif code != "install_drift":
+        assert not decision.routes, decision
+
+
+def test_a_scoped_npm_alias_is_captured(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    _scoped_alias(repo)
+
+    record = capture(repo, tmp_path)
+
+    assert record["status"] == "ready", record
+    assert {item["path"]: item for item in manifest_of(record)["expected"]}["node_modules/vendored"]["package"] == "@scope/real"
+
+
+def test_a_union_with_an_invalid_branch_is_refused_whichever_branch_comes_first():
+    for spec in ("^1 || latest", "latest || ^1"):
+        with pytest.raises(LayoutProblem):
+            satisfies("1.4.0", spec)
+
+
+def test_an_optional_peer_that_is_missing_is_a_recorded_warning(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+
+    def optional_peer(entry: dict) -> None:
+        entry.update({"peerDependencies": {"ghost": "^1.0.0"}, "peerDependenciesMeta": {"ghost": {"optional": True}}})
+
+    redeclare(repo, "packages/b", optional_peer)
+
+    record = capture(repo, tmp_path)
+
+    assert record["status"] == "ready"
+    assert "lock_incomplete" in record["resolution_warnings"]["codes"]
+    assert record["resolution_warnings"]["samples"]
+
+
+# -- review round 11: rule D --------------------------------------------------------------------------
+
+
+def _optional_parent_misses_its_required_child(repo: Path) -> None:
+    lock = PNPM_LOCK.replace(
+        "    devDependencies:\n      tsx:\n", "    optionalDependencies:\n      tsx:\n"
+    )
+    write(repo / "pnpm-lock.yaml", lock)
+    write(repo / STORE / "lock.yaml", lock)
+    cli = json.loads((repo / "packages/cli/package.json").read_text())
+    cli["optionalDependencies"] = cli.pop("devDependencies")
+    write(repo / "packages/cli/package.json", jtext(cli))
+    git(repo, "commit", "-q", "-am", "tsx is optional")
+    shutil.rmtree(repo / STORE / "esbuild-lite@0.2.0")
+    (repo / STORE / "tsx@4.1.0/node_modules/esbuild-lite").unlink()
+    (repo / STORE / "node_modules/esbuild-lite").unlink()
+    write(repo / "node_modules/.modules.yaml", MODULES_YAML.replace(
+        "hoistedDependencies:\n  esbuild-lite@0.2.0:\n    esbuild-lite: private\n", "hoistedDependencies: {}\n"))
+
+
+def _workspace_target_named_otherwise(repo: Path) -> None:
+    core = json.loads((repo / "packages/core/package.json").read_text())
+    core["name"] = "@demo/kernel"
+    write(repo / "packages/core/package.json", jtext(core))
+    git(repo, "commit", "-q", "-am", "rename the core package")
+
+
+def _relative_shim_node_path(repo: Path) -> None:
+    write(repo / "packages/cli/node_modules/.bin/tsx", pnpm_shim("../tsx/dist/cli.mjs", [".."]), 0o755)
+
+
+def _shim_with_another_interpreter(repo: Path) -> None:
+    write(
+        repo / "packages/cli/node_modules/.bin/tsx",
+        pnpm_shim("../tsx/dist/cli.mjs").replace('"$basedir/node"', '"$basedir/bash"').replace("exec node ", "exec bash "),
+        0o755,
+    )
+
+
+def _absolute_node_path_and_a_wrong_target(repo: Path) -> None:
+    write(
+        repo / "packages/cli/node_modules/.bin/tsx",
+        pnpm_shim("../tsx/index.js", ["/app/node_modules/.pnpm/node_modules"]), 0o755,
+    )
+
+
+ROUND_11_D = {
+    "optional-parent-misses-its-required-child": (_optional_parent_misses_its_required_child, "pnpm_store_mismatch"),
+    "workspace-target-named-otherwise": (_workspace_target_named_otherwise, "workspace_link_mismatch"),
+    "relative-shim-node-path": (_relative_shim_node_path, "bin_link_mismatch"),
+    "shim-with-another-interpreter": (_shim_with_another_interpreter, "bin_link_mismatch"),
+    # The safety finding outranks the layout limit: it neither routes nor hides behind it.
+    "absolute-node-path-and-a-wrong-target": (_absolute_node_path_and_a_wrong_target, "bin_link_mismatch"),
+}
+
+
+@pytest.mark.parametrize("tree", sorted(ROUND_11_D))
+def test_round_11_rule_d_counterexamples_are_refused(tmp_path, tree):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    change, code = ROUND_11_D[tree]
+    change(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", code), record
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", code, False), decision
+
+
+def test_rule_d_records_the_store_edges_it_checked(tmp_path):
+    record = capture(build_pnpm_no_root(tmp_path / "repo"), tmp_path)
+
+    edges = manifest_of(record)["edges"]
+    assert {"from": "node_modules/.pnpm/tsx@4.1.0/node_modules/tsx", "name": "esbuild-lite",
+            "to": "node_modules/.pnpm/tsx@4.1.0/node_modules/esbuild-lite", "kind": "required", "present": True} in edges
+
+
+def test_a_declared_link_whose_real_target_differs_from_its_lexical_one_is_refused(tmp_path):
+    """A link below a linked scope directory reads the right text yet resolves elsewhere."""
+    from jiuwenswarm.lh.dependency_layouts import npm_plan
+
+    repo = tmp_path / "repo"
+    write(repo / "packages/a/package.json", jtext({"name": "@s/a", "version": "1.0.0"}))
+    write(repo / "x/packages/a/package.json", jtext({"name": "@s/a", "version": "1.0.0"}))
+    (repo / "x/y/z").mkdir(parents=True)
+    (repo / "node_modules").mkdir()
+    link(repo / "node_modules/@s", "../x/y/z")
+    link(repo / "x/y/z/a", "../../packages/a")
+    locked = {
+        "": {"name": "root"},
+        "packages/a": {"name": "@s/a", "version": "1.0.0"},
+        "node_modules/@s/a": {"resolved": "packages/a", "link": True},
+    }
+    manifests = {"": {"name": "root"}, "packages/a": {"name": "@s/a", "version": "1.0.0"}}
+
+    plan = npm_plan(
+        repo, locked, {}, manifests, {"": "0" * 40, "packages/a": "0" * 40}, ["node_modules"],
+        strict=False, is_private=lambda name: False,
+    )
+
+    assert [problem.code for problem in plan.problems] == ["workspace_link_mismatch"]

@@ -15,6 +15,7 @@ This module reads only the standard library; the pnpm lock and
 
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import re
@@ -25,11 +26,9 @@ from typing import Callable
 
 from .check_prerequisites import (
     lexical_target,
+    read_bounded,
     lookup_directories,
     parse_pnpm_shim,
-    read_bounded,
-    read_package_json,
-    shim_node_path_problem,
 )
 
 
@@ -216,7 +215,10 @@ def satisfies(version: object, spec: object) -> bool:
         raise LayoutProblem(f"installed version is not a semantic version: {str(version)[:80]!r}", code="range_unsupported")
     if not isinstance(spec, str):
         raise _unsupported(spec)
-    return any(_passes(parsed, _comparator_set(alternative.strip())) for alternative in spec.split("||"))
+    # Every branch is parsed before any is tried: an invalid branch refuses the whole
+    # range whatever its position, as npm's own validator does.
+    sets = [_comparator_set(alternative.strip()) for alternative in spec.split("||")]
+    return any(_passes(parsed, comparators) for comparators in sets)
 
 
 # -- disk helpers -------------------------------------------------------------------------
@@ -275,17 +277,104 @@ def _bins(value: object, name: str) -> dict[str, str] | None:
     return found
 
 
+def _within(path: str, base: str) -> bool:
+    try:
+        return os.path.commonpath([path, base]) == base
+    except ValueError:
+        return False
+
+
+def _provider_file(workspace: str, entry: str, provider: str, file: str) -> bool:
+    """Whether ``entry`` really ends at the provider's own ``file``: same real path, inside the provider.
+
+    A provider's file that is itself a link leading into another package (another
+    version of the same tool) fails, even when every literal on the way is right.
+    """
+    resolved = os.path.realpath(os.path.join(workspace, entry))
+    owner = os.path.realpath(os.path.join(workspace, provider))
+    return resolved == os.path.realpath(os.path.join(workspace, file)) and _within(resolved, owner)
+
+
 def _executable(workspace: str, relative: str) -> bool:
     resolved = os.path.realpath(os.path.join(workspace, relative))
-    base = os.path.realpath(workspace)
     try:
         return (
-            os.path.commonpath([resolved, base]) == base
+            _within(resolved, os.path.realpath(workspace))
             and os.path.isfile(resolved)
             and os.access(resolved, os.X_OK)
         )
-    except (OSError, ValueError):
+    except OSError:
         return False
+
+
+def _really_at(workspace: str, link: str, target: str) -> bool:
+    """Whether a link resolves, on the real file system, to the directory it names lexically."""
+    return os.path.realpath(os.path.join(workspace, link)) == os.path.realpath(os.path.join(workspace, target))
+
+
+_MANIFEST_BOUND = 1024 * 1024
+
+
+def _installed_manifest(workspace: str, location: str, plan: "Plan", *, enforce: Callable[..., None]) -> dict | None:
+    """The ``package.json`` of one install location, or ``None`` with the reason recorded.
+
+    A bound and an unreadable or malformed file are their own findings
+    (``read_bound``, ``read_failed``), never an install difference: the
+    decision table keeps LH for them instead of routing. A missing file is an
+    install difference, reported by the caller.
+    """
+    path = os.path.join(workspace, location, "package.json")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        enforce("read_failed", f"cannot inspect an installed package.json: {location}: {exc}")
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    if info.st_size > _MANIFEST_BOUND:
+        enforce("read_bound", f"installed package.json exceeds its read bound: {location}")
+        return None
+    data = read_bounded(path, _MANIFEST_BOUND)
+    try:
+        value = json.loads(data) if data is not None else None
+    except ValueError:
+        value = None
+    if not isinstance(value, dict):
+        enforce("read_failed", f"installed package.json cannot be read: {location}")
+        return None
+    return value
+
+
+def _nested_roots(workspace: str, package: str) -> list[str]:
+    """``node_modules`` directories anywhere inside an installed package other than its own.
+
+    Node searches ``<dir>/node_modules`` from every directory a file is in, so one
+    below ``lib/`` would answer before the package's locked dependencies.
+    """
+    found: list[str] = []
+    for directory, names, _files in os.walk(os.path.join(workspace, package), followlinks=False):
+        relative = os.path.relpath(directory, workspace).replace(os.sep, "/")
+        for name in list(names):
+            if name == "node_modules":
+                if relative != package:
+                    found.append(f"{relative}/{name}")
+                names.remove(name)
+    return found
+
+
+def _ancestor_commands(workspace: str, holder: str, command: str) -> bool:
+    """Whether a ``.bin`` above ``holder`` on npm's script PATH offers ``command``."""
+    directory = holder[: -len("/node_modules")] if holder.endswith("/node_modules") else ""
+    while directory:
+        directory = posixpath.dirname(directory)
+        if posixpath.basename(directory) == "node_modules":
+            continue
+        candidate = f"{directory}/node_modules/.bin/{command}" if directory else f"node_modules/.bin/{command}"
+        if os.path.lexists(os.path.join(workspace, candidate)):
+            return True
+    return False
 
 
 @dataclass
@@ -358,20 +447,22 @@ def _declarations(owner: dict, plan: Plan, where: str) -> dict[str, dict]:
 def _edge_specs(declared: dict[str, dict], *, development: bool) -> list[tuple[str, str, str, bool]]:
     """``(name, spec, kind, peer)`` of every dependency edge one source declares.
 
-    A name that is also an ordinary, optional or development dependency is that
-    edge, not a peer edge.
+    Each declaration is its own edge with its own range: a development range
+    never stands in for a different range the same source declares as a
+    dependency (both must hold). An optional dependency replaces the same name
+    in ``dependencies`` (npm's own normalisation, applied in ``_declarations``).
     """
-    found: dict[str, tuple[str, str, bool]] = {}
-    for name, spec in declared["peerDependencies"].items():
-        found[name] = (spec, "optional" if declared["peerOptional"].get(name) else "required", True)
-    for name, spec in declared["optionalDependencies"].items():
-        found[name] = (spec, "optional", False)
+    found: list[tuple[str, str, str, bool]] = []
     for name, spec in declared["dependencies"].items():
-        found[name] = (spec, "required", False)
+        found.append((name, spec, "required", False))
+    for name, spec in declared["optionalDependencies"].items():
+        found.append((name, spec, "optional", False))
     if development:
         for name, spec in declared["devDependencies"].items():
-            found[name] = (spec, "required", False)
-    return [(name, spec, kind, peer) for name, (spec, kind, peer) in sorted(found.items())]
+            found.append((name, spec, "required", False))
+    for name, spec in declared["peerDependencies"].items():
+        found.append((name, spec, "optional" if declared["peerOptional"].get(name) else "required", True))
+    return sorted(found)
 
 
 def _alias_range(spec: str, real: str) -> str | None:
@@ -431,12 +522,17 @@ def _walk_npm_root(
             plan.drift("shadow_entry", f"unexpected entry in a node_modules directory: {location}")
             return
         locations[location] = kind
-        nested = location + "/node_modules"
-        if kind == "dir" and _kind(workspace, nested) is not None:
-            if _kind(workspace, nested) != "dir":
-                plan.drift("shadow_entry", f"nested node_modules is not a real directory: {nested}")
+        if kind != "dir":
+            return
+        for nested in _nested_roots(workspace, location):
+            # Any other node_modules in the package answers a lookup from the files beside it.
+            plan.drift("shadow_entry", f"a node_modules no lock location names: {nested}")
+        own = location + "/node_modules"
+        if _kind(workspace, own) is not None:
+            if _kind(workspace, own) != "dir":
+                plan.drift("shadow_entry", f"nested node_modules is not a real directory: {own}")
             else:
-                modules(nested)
+                modules(own)
 
     modules(root)
 
@@ -476,16 +572,31 @@ def npm_plan(
         if _kind(base, root) == "dir":
             _walk_npm_root(base, root, plan, is_private, present, bin_directories)
 
+    def real_name(location: str) -> str:
+        """The package a location holds: a link's target manifest, an alias entry's ``name``, or the location's."""
+        entry = locked.get(location) or {}
+        if entry.get("link") is True:
+            return str((manifests.get(str(entry.get("resolved"))) or {}).get("name") or "")
+        return str(entry.get("name") or package_name_of(location))
+
     # Fields every entry needs.
     for key, entry in locked.items():
         if not key:
             continue
         if key in sources:
-            declared_name = (manifests.get(key) or {}).get("name")
-            if key not in manifests:
+            declared = manifests.get(key)
+            if declared is None:
                 plan.drift("lock_invalid", f"workspace package has no tracked package.json: {key}")
-            elif "name" in entry and entry["name"] != declared_name:
+                continue
+            if "name" in entry and entry["name"] != declared.get("name"):
                 plan.drift("lock_invalid", f"workspace name differs between the lock and package.json: {key}")
+            # The source version is checked on its own, whatever edge reaches the package.
+            if "version" in entry and entry["version"] != declared.get("version"):
+                plan.drift("lock_declaration_mismatch", f"workspace version differs between the lock and package.json: {key}")
+            if strict:
+                member = f"node_modules/{declared.get('name')}"
+                if (locked.get(member) or {}).get("resolved") != key or (locked.get(member) or {}).get("link") is not True:
+                    plan.drift("lock_incomplete", f"workspace package has no root workspace link in the lock: {key}")
             continue
         if not _PACKAGE_NAME.fullmatch(package_name_of(key)):
             plan.drift("lock_invalid", f"lock location does not name a package: {key}")
@@ -516,7 +627,12 @@ def npm_plan(
             plan.drift("install_drift", f"workspace link the lock declares is not installed: {key}")
             continue
         literal = _readlink(base, key)
-        if kind != "link" or literal is None or lexical_target(posixpath.dirname(key), literal) != resolved:
+        if (
+            kind != "link"
+            or literal is None
+            or lexical_target(posixpath.dirname(key), literal) != resolved
+            or not _really_at(base, key, resolved)
+        ):
             plan.fail("workspace_link_mismatch", f"workspace link does not resolve where the lock says: {key}")
             continue
         manifest = manifests.get(resolved)
@@ -530,11 +646,7 @@ def npm_plan(
     def version_of(location: str) -> str | None:
         entry = locked.get(location) or {}
         if entry.get("link") is True:
-            target = entry.get("resolved")
-            version = (manifests.get(target) or {}).get("version") if isinstance(target, str) else None
-            locked_version = (locked.get(target) or {}).get("version") if isinstance(target, str) else None
-            if locked_version is not None and locked_version != version:
-                return None
+            version = (manifests.get(str(entry.get("resolved"))) or {}).get("version")
             return version if isinstance(version, str) else None
         return entry.get("version") if isinstance(entry.get("version"), str) else None
 
@@ -543,6 +655,7 @@ def npm_plan(
     for source in edge_sources:
         owner = locked.get(source) or {}
         declared = _declarations(owner, plan, source)
+        where = source or "."
         for name, spec, kind, peer in _edge_specs(declared, development=source == "" or source in sources):
             searched = [f"{directory}/{name}" for directory in lookup_directories(source)]
             target = next((candidate for candidate in searched if candidate in locked), None)
@@ -551,38 +664,47 @@ def npm_plan(
             if peer:
                 edge["peer"] = True
             plan.edges.append(edge)
-            # npm (and --legacy-peer-deps) installs a tree whose peers it could not
-            # satisfy, and its lock records that state: a peer edge that resolves to
-            # nothing or to a version outside its range is recorded, not refused.
-            # Where it does resolve, the three-way check below still holds the
-            # installed version to the lock's.
-            unmet = plan.warn if peer else plan.drift
+            substituted = any(candidate in present for candidate in searched if candidate != target)
             if target is None:
-                if kind == "required":
-                    unmet("lock_incomplete", f"no lock location resolves {name} from {source or '.'}")
+                # Nothing in the lock answers: a peer npm left unresolved is recorded;
+                # any copy on the disk is not in the lock and P3 refuses it.
+                if peer:
+                    plan.warn("lock_incomplete", f"no lock location resolves the peer {name} from {where}")
+                elif kind == "required":
+                    plan.drift("lock_incomplete", f"no lock location resolves {name} from {where}")
                 continue
             if not installed:
-                if kind == "required":
-                    unmet("install_drift", f"required dependency is not installed: {target}")
-                elif any(candidate in present for candidate in searched if candidate != target):
-                    plan.drift("install_drift", f"optional dependency resolves to another install: {name} from {source or '.'}")
+                # The locked location is missing. A required edge, peer or not, is refused:
+                # Node would go on to an ancestor's other version. An optional one may be
+                # absent only when nothing else answers in its place.
+                if kind == "required" or substituted:
+                    plan.drift("install_drift", f"locked dependency location is not installed: {target} ({name} from {where})")
+                elif peer:
+                    plan.warn("install_drift", f"optional peer is not installed: {target} ({name} from {where})")
                 continue
-            version = version_of(target)
-            real = (locked.get(target) or {}).get("name") or package_name_of(target)
+            real = real_name(target)
             if spec.startswith("npm:"):
-                # An alias: the range is the part after the real name, judged on the real package.
-                aliased = _alias_range(spec, str(real))
+                # An explicit alias: the range after the real name, judged on that package.
+                aliased = _alias_range(spec, real)
                 if aliased is None:
                     plan.drift("lock_declaration_mismatch", f"{target} is not the package {name}@{spec} names")
                     continue
                 spec = aliased
+            elif real != name:
+                # Only an explicit alias may bind a name to another real package.
+                plan.drift("lock_declaration_mismatch", f"{target} holds {real}, not {name} ({name} from {where})")
+                continue
+            version = version_of(target)
             try:
                 fits = version is not None and satisfies(version, spec)
             except LayoutProblem as exc:
-                plan.drift(exc.code, f"{exc} ({name} from {source or '.'})")
+                plan.drift(exc.code, f"{exc} ({name} from {where})")
                 continue
             if not fits:
-                unmet("lock_declaration_mismatch", f"{target} does not satisfy {name}@{spec} from {source or '.'}")
+                # npm installs and locks a tree whose peer ranges it could not meet: recorded.
+                (plan.warn if peer else plan.drift)(
+                    "lock_declaration_mismatch", f"{target} ({version}) does not satisfy {name}@{spec} from {where}"
+                )
 
     # Three ways by location: disk, install record and lock.
     record = record or {}
@@ -596,12 +718,16 @@ def npm_plan(
             continue
         bundled = entry.get("inBundle") is True
         if kind == "dir":
-            package = read_package_json(base, location) or {}
-            real = entry.get("name") or package_name_of(location)
-            if package.get("name") != real or package.get("version") != entry.get("version"):
+            findings = len(plan.resolution)
+            package = _installed_manifest(base, location, plan, enforce=plan.drift)
+            if package is None:
+                if len(plan.resolution) == findings:
+                    plan.drift("install_drift", f"installed package has no package.json: {location}")
+                continue
+            if package.get("name") != real_name(location) or package.get("version") != entry.get("version"):
                 plan.drift("install_drift", f"installed package differs from the tracked lock: {location}")
                 continue
-            plan.expected.append({"path": location, "package": real, "version": entry["version"]})
+            plan.expected.append({"path": location, "package": real_name(location), "version": entry["version"]})
             if bundled:
                 parent = location.rsplit("/node_modules/", 1)[0]
                 plan.bundled.append({"parent": parent, "path": location})
@@ -610,7 +736,15 @@ def npm_plan(
             if not bundled:
                 plan.drift("install_drift", f"installed package is not in npm's install record: {location}")
             continue
-        for name in ("version", "resolved", "integrity"):
+        # The record's version and type are required, not compared only when present.
+        if kind == "link":
+            if recorded.get("link") is not True or recorded.get("resolved") != entry.get("resolved"):
+                plan.drift("install_drift", f"install record differs from the tracked lock: {location} (link)")
+                continue
+        elif recorded.get("link") is True or recorded.get("version") != entry.get("version"):
+            plan.drift("install_drift", f"install record differs from the tracked lock: {location} (version)")
+            continue
+        for name in ("resolved", "integrity"):
             if name in recorded and name in entry and recorded[name] != entry[name]:
                 plan.drift("install_drift", f"install record differs from the tracked lock: {location} ({name})")
     for location, recorded in sorted(record.items()):
@@ -618,12 +752,15 @@ def npm_plan(
             plan.drift("install_drift", f"install record names a package the lock does not: {location}")
         elif "node_modules" in location.split("/") and location not in present:
             plan.drift("install_drift", f"install record names a package that is not installed: {location}")
-        elif isinstance(recorded, dict) and recorded.get("link") is True and recorded.get("resolved") != locked[location].get("resolved"):
-            plan.drift("install_drift", f"install record differs from the tracked lock: {location} (link)")
 
-    # .bin: the provider is the direct child of the .bin's node_modules that maps the command.
-    for directory in sorted(bin_directories):
-        holder = directory[: -len("/.bin")]
+    # .bin: the commands every node_modules level's direct children offer, whether or not
+    # its .bin directory is there at all.
+    holders = {directory[: -len("/.bin")] for directory in bin_directories}
+    for location in present:
+        holder = location.rsplit("/node_modules/", 1)[0] + "/node_modules" if "/node_modules/" in location else "node_modules"
+        holders.add(holder)
+    for holder in sorted(holders):
+        directory = f"{holder}/.bin"
         providers: dict[str, list[tuple[str, str, bool]]] = {}
         for location in present:
             if not location.startswith(holder + "/") or "/node_modules/" in location[len(holder) :]:
@@ -631,17 +768,25 @@ def npm_plan(
             entry = locked.get(location) or {}
             linked = entry.get("link") is True and isinstance(entry.get("resolved"), str)
             owner = locked.get(entry["resolved"], {}) if linked else entry
-            bins = _bins(owner.get("bin"), str(entry.get("name") or package_name_of(location)))
+            bins = _bins(owner.get("bin"), real_name(location))
             if bins is None:
                 plan.drift("bin_link_mismatch", f"malformed bin map: {location}")
                 continue
             for command, path in bins.items():
                 providers.setdefault(command, []).append((location, path, linked))
-        names = [name for name in _listing(base, directory) if not is_private(name)]
+        names = [name for name in _listing(base, directory) if not is_private(name)] if _kind(
+            base, directory
+        ) == "dir" else []
         for command, offered in sorted(providers.items()):
-            # A workspace package's bin may name a file its build has not produced:
-            # npm then makes no entry, and there is none to check.
-            if command not in names and not all(linked for _location, _path, linked in offered):
+            if command in names:
+                continue
+            # npm makes no entry only for a workspace package whose build has not produced
+            # the file; and then nothing of the same name may answer from an ancestor.
+            unbuilt = all(
+                linked and not os.path.exists(os.path.join(base, location, path))
+                for location, path, linked in offered
+            )
+            if not unbuilt or _ancestor_commands(base, holder, command):
                 plan.drift("bin_missing", f"a provider's command has no .bin entry: {directory}/{command}")
         for name in names:
             path = f"{directory}/{name}"
@@ -658,7 +803,9 @@ def npm_plan(
                 continue
             location, bin_path = chosen[0]
             file = f"{location}/{bin_path}"
-            if not _executable(base, path):
+            if not _provider_file(base, path, location, file):
+                plan.drift("bin_link_mismatch", f".bin entry does not end at its provider's own file: {path}")
+            elif not _executable(base, path):
                 plan.drift("bin_not_executable", f".bin entry is not an executable file: {path}")
             else:
                 plan.expected.append(
@@ -817,7 +964,12 @@ def pnpm_no_root_plan(
             if required:
                 plan.fail("pnpm_store_mismatch", f"a link the lock requires is missing: {location}")
             return False
-        if _kind(base, location) != "link" or literal is None or lexical_target(posixpath.dirname(location), literal) != target:
+        if (
+            _kind(base, location) != "link"
+            or literal is None
+            or lexical_target(posixpath.dirname(location), literal) != target
+            or not _really_at(base, location, target)
+        ):
             plan.fail("pnpm_store_mismatch", f"a link does not resolve where the lock says: {location}")
             return False
         item = {"path": location, "link": kind, "readlink": literal, "target": target}
@@ -827,24 +979,35 @@ def pnpm_no_root_plan(
         return True
 
     def bin_map(directory: str) -> dict[str, str]:
-        package = read_package_json(base, directory) or {}
+        package = _installed_manifest(base, directory, plan, enforce=plan.fail) or {}
         bins = _bins(package.get("bin"), str(package.get("name") or ""))
         if bins is None:
             plan.fail("bin_link_mismatch", f"malformed bin map: {directory}")
             return {}
         return bins
 
-    def shims(bin_directory: str, providers: dict[str, tuple[str, str]]) -> None:
-        """``providers``: dependency name -> (its link location, its real directory)."""
-        offered: dict[str, list[tuple[str, str, str]]] = {}
-        for name, (location, real) in sorted(providers.items()):
+    def shims(bin_directory: str, providers: dict[str, tuple[str, str, bool]]) -> None:
+        """Check one ``.bin`` against what ``providers`` offer, whether or not the directory is there.
+
+        ``providers``: dependency name -> (its link location, its real
+        directory, whether it is a workspace package).
+        """
+        offered: dict[str, list[tuple[str, str, str, bool]]] = {}
+        for name, (location, real, workspace) in sorted(providers.items()):
             for command, path in bin_map(real).items():
-                offered.setdefault(command, []).append((location, real, path))
+                offered.setdefault(command, []).append((location, real, path, workspace))
         names = [name for name in _listing(base, bin_directory) if not is_private(name)] if _kind(
             base, bin_directory
         ) == "dir" else []
-        for command in sorted(offered):
-            if command not in names:
+        holder = posixpath.dirname(bin_directory)
+        for command, candidates in sorted(offered.items()):
+            if command in names:
+                continue
+            unbuilt = all(
+                workspace and not os.path.exists(os.path.join(base, real, path))
+                for _location, real, path, workspace in candidates
+            )
+            if not unbuilt or _ancestor_commands(base, holder, command):
                 plan.fail("bin_missing", f"a provider's command has no .bin entry: {bin_directory}/{command}")
         for name in names:
             path = f"{bin_directory}/{name}"
@@ -852,30 +1015,42 @@ def pnpm_no_root_plan(
             if len(candidates) != 1:
                 plan.fail("bin_link_mismatch", f".bin entry has {len(candidates)} providers: {path}")
                 continue
-            location, real, bin_path = candidates[0]
+            location, real, bin_path, _workspace = candidates[0]
             data = read_bounded(os.path.join(base, path), 1024 * 1024) if _kind(base, path) == "file" else None
             shim = parse_pnpm_shim(data.decode("utf-8", "replace")) if data is not None else None
             if shim is None:
                 plan.fail("bin_link_mismatch", f".bin entry is not a pnpm 10 shim: {path}")
                 continue
-            if shim_node_path_problem(path, shim["node_path"], roots) is not None:
-                if any(posixpath.isabs(entry) for entry in shim["node_path"] or ()):
-                    # What pnpm 10 writes: the install's absolute paths, which name the caller's
-                    # original tree, outside any checkout the copy lands in and unguarded there.
-                    plan.fail("pnpm_shim_absolute_node_path", f".bin shim's NODE_PATH is absolute: {path}")
-                else:
-                    plan.fail("bin_link_mismatch", f".bin shim's NODE_PATH leaves the captured roots: {path}")
-                continue
+            # Every problem of one shim is recorded, so a safety finding is never hidden
+            # behind the layout limit an absolute NODE_PATH is.
             file = lexical_target(bin_directory, shim["exec"])
-            if file not in (f"{location}/{bin_path}", f"{real}/{bin_path}"):
-                plan.fail("bin_link_mismatch", f".bin shim does not run its provider's file: {path}")
-                continue
-            if not os.access(os.path.join(base, path), os.X_OK) or not os.path.isfile(os.path.join(base, file)):
+            usable = True
+            if shim["prog"] != "node":
+                plan.fail("bin_link_mismatch", f".bin shim runs its file with another interpreter: {path}")
+                usable = False
+            if file not in (f"{location}/{bin_path}", f"{real}/{bin_path}") or not _within(
+                os.path.realpath(os.path.join(base, str(file))), os.path.realpath(os.path.join(base, real))
+            ):
+                plan.fail("bin_link_mismatch", f".bin shim does not run its provider's own file: {path}")
+                usable = False
+            elif not os.access(os.path.join(base, path), os.X_OK) or not os.path.isfile(os.path.join(base, file)):
                 plan.fail("bin_not_executable", f".bin shim is not executable or runs no file: {path}")
-                continue
-            plan.expected.append(
-                {"path": path, "bin": "shim", "exec": shim["exec"], "file": file, "package": location, "bin_key": name}
-            )
+                usable = False
+            node_path = shim["node_path"] or []
+            if any(not posixpath.isabs(entry) for entry in node_path):
+                # A bare relative entry is read against the process's working directory,
+                # not the shim's: where it leads cannot be proved.
+                plan.fail("bin_link_mismatch", f".bin shim exports a relative NODE_PATH: {path}")
+                usable = False
+            elif node_path:
+                # What pnpm 10 writes: the install's absolute paths, which name the caller's
+                # original tree, outside any checkout the copy lands in and unguarded there.
+                plan.fail("pnpm_shim_absolute_node_path", f".bin shim's NODE_PATH is absolute: {path}")
+                usable = False
+            if usable:
+                plan.expected.append(
+                    {"path": path, "bin": "shim", "exec": shim["exec"], "file": file, "package": location, "bin_key": name}
+                )
 
     def holder_children(holder: str, allowed: set[str], *, bins: bool = True) -> None:
         """P3: a node_modules directory holds only the expected names, scopes and (where shims go) ``.bin``."""
@@ -919,14 +1094,21 @@ def pnpm_no_root_plan(
     for dep_path in sorted(installed):
         location = package_location(dep_path)
         found = _DEP_PATH.fullmatch(dep_path)
-        package = read_package_json(base, location) or {}
+        findings = len(plan.problems)
+        package = _installed_manifest(base, location, plan, enforce=plan.fail)
+        if package is None:
+            if len(plan.problems) == findings:
+                plan.fail("pnpm_store_mismatch", f"store package has no package.json: {location}")
+            continue
         if package.get("name") != found["name"] or package.get("version") != found["version"]:
             plan.fail("pnpm_store_mismatch", f"store package differs from the lock: {location}")
             continue
         plan.expected.append({"path": location, "package": found["name"], "version": found["version"]})
+        for nested in _nested_roots(base, location):
+            plan.fail("shadow_entry", f"a node_modules no lock entry names: {nested}")
         holder = f"{store}/{directories[dep_path]}/node_modules"
         snapshot = snapshots.get(dep_path) or {}
-        providers: dict[str, tuple[str, str]] = {}
+        providers: dict[str, tuple[str, str, bool]] = {}
         allowed = {found["name"]}
         for field_name, kind in (("dependencies", True), ("optionalDependencies", False)):
             for name, reference in (snapshot.get(field_name) or {}).items():
@@ -935,24 +1117,40 @@ def pnpm_no_root_plan(
                     plan.fail(unsupported, f"store dependency cannot be derived: {name} of {dep_path}")
                     continue
                 allowed.add(name)
-                if resolved[0] not in installed:
-                    if _kind(base, f"{holder}/{name}") is not None:
-                        plan.fail("pnpm_store_mismatch", f"a link names an absent store package: {holder}/{name}")
+                link_location = f"{holder}/{name}"
+                present = resolved[0] in installed
+                plan.edges.append(
+                    {
+                        "from": location,
+                        "name": name,
+                        "to": link_location,
+                        "kind": "required" if kind else "optional",
+                        "present": present,
+                    }
+                )
+                if not present:
+                    # Whether the parent was reached through an optional edge or not, an
+                    # installed package's required dependency is part of the closure.
+                    if kind:
+                        plan.fail("pnpm_store_mismatch", f"an installed package misses a required dependency: {link_location}")
+                    elif _kind(base, link_location) is not None:
+                        plan.fail("pnpm_store_mismatch", f"a link names an absent store package: {link_location}")
                     continue
-                if expect_link(f"{holder}/{name}", package_location(resolved[0]), "store", required=kind):
-                    providers[name] = (f"{holder}/{name}", package_location(resolved[0]))
+                if expect_link(link_location, package_location(resolved[0]), "store", required=kind):
+                    providers[name] = (link_location, package_location(resolved[0]), False)
         holder_children(holder, allowed, bins=False)
         inner = f"{location}/node_modules"
-        if _kind(base, inner) is not None:
-            if _kind(base, inner) != "dir" or [name for name in _listing(base, inner) if not is_private(name)] != [".bin"]:
-                plan.fail("shadow_entry", f"a store package's node_modules holds more than .bin: {inner}")
-            else:
-                shims(f"{inner}/.bin", providers)
+        if _kind(base, inner) is not None and (
+            _kind(base, inner) != "dir" or [name for name in _listing(base, inner) if not is_private(name)] != [".bin"]
+        ):
+            plan.fail("shadow_entry", f"a store package's node_modules holds more than .bin: {inner}")
+        else:
+            shims(f"{inner}/.bin", providers)
 
     # The hoisted layer .modules.yaml records, private only: the root stays a pure store.
     hoist_holder = f"{store}/node_modules"
     hoist_allowed: set[str] = set()
-    hoist_providers: dict[str, tuple[str, str]] = {}
+    hoist_providers: dict[str, tuple[str, str, bool]] = {}
     for dep_path, aliases in sorted(hoisted.items()):
         dep_path = str(dep_path).lstrip("/")
         if dep_path not in installed or not isinstance(aliases, dict):
@@ -964,7 +1162,7 @@ def pnpm_no_root_plan(
                 continue
             hoist_allowed.add(str(alias))
             if expect_link(f"{hoist_holder}/{alias}", package_location(dep_path), "store", required=True):
-                hoist_providers[str(alias)] = (f"{hoist_holder}/{alias}", package_location(dep_path))
+                hoist_providers[str(alias)] = (f"{hoist_holder}/{alias}", package_location(dep_path), False)
     if _kind(base, hoist_holder) is not None:
         holder_children(hoist_holder, hoist_allowed)
         if _kind(base, f"{hoist_holder}/.bin") is not None:
@@ -1005,6 +1203,9 @@ def pnpm_no_root_plan(
                     if target is None or target not in manifests or target not in blobs:
                         plan.fail("workspace_link_mismatch", f"workspace link names no tracked package: {location}")
                         continue
+                    if manifests[target].get("name") != name:
+                        plan.fail("workspace_link_mismatch", f"workspace link target is another package: {location}")
+                        continue
                     version = manifests[target].get("version")
                     if specifier not in _WORKSPACE_ANY:
                         try:
@@ -1015,7 +1216,7 @@ def pnpm_no_root_plan(
                             plan.fail(unsupported, f"{exc} ({name} of {importer})")
                     present = expect_link(location, target, "workspace", required=required_edge, blob=blobs[target])
                     if present:
-                        providers[name] = (location, target)
+                        providers[name] = (location, target, True)
                 else:
                     resolved = _pnpm_reference(name, reference)
                     if resolved is None or resolved[0] not in directories:
@@ -1032,7 +1233,7 @@ def pnpm_no_root_plan(
                     if not present and resolved[0] not in installed and _kind(base, location) is not None:
                         plan.fail("pnpm_store_mismatch", f"a link names an absent store package: {location}")
                     if present:
-                        providers[name] = (location, package_location(resolved[0]))
+                        providers[name] = (location, package_location(resolved[0]), False)
                 plan.edges.append(
                     {
                         "from": importer,
@@ -1047,8 +1248,7 @@ def pnpm_no_root_plan(
                 plan.fail("root_not_directory", f"importer node_modules is not a real directory: {holder}")
                 continue
             holder_children(holder, allowed)
-            if _kind(base, f"{holder}/.bin") is not None:
-                shims(f"{holder}/.bin", providers)
+            shims(f"{holder}/.bin", providers)
     return plan
 
 
@@ -1084,6 +1284,7 @@ def pnpm_declared_links(
                     target is None
                     or literal is None
                     or lexical_target(posixpath.dirname(location), literal) != target
+                    or not _really_at(base, location, target)
                     or (manifests.get(target) or {}).get("name") != name
                     or target not in blobs
                 ):
