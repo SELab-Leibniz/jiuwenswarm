@@ -318,11 +318,31 @@ _BIN_WALK_ENTRIES = 10000
 _BIN_WALK_DEPTH = 32
 
 
-def _declared_bins(workspace: str, package: str, manifest: dict, name: str) -> dict[str, str] | None:
+def _drops_bin(value: object, *, pnpm: bool = False) -> bool:
+    """Whether the package manager ignores a ``bin`` field, so ``directories.bin`` is read instead.
+
+    npm (npm-normalize-package-bin) removes a falsy ``bin`` (absent, ``null``,
+    ``""``, ``false``, ``0``), one of no usable type (``true``, a number) and an
+    object left without commands (``{}``); a non-empty object with an entry npm
+    would skip stays undecided here and is refused by ``_bins``. pnpm
+    (``@pnpm/package-bins``) reads ``directories.bin`` only for a falsy ``bin``:
+    ``{}`` is no command at all.
+    """
+    if value is None or value is False or value == "" or (isinstance(value, (int, float)) and value == 0):
+        return True
+    if pnpm:
+        return False
+    return value is True or isinstance(value, (int, float)) or (isinstance(value, dict) and not value)
+
+
+def _declared_bins(
+    workspace: str, package: str, manifest: dict, name: str, *, pnpm: bool = False,
+) -> dict[str, str] | None:
     """A package's own bin map as npm normalises it; ``None`` when it cannot be derived safely.
 
-    ``bin`` as a string is ``{last segment of the name: path}``. Without
-    ``bin``, npm walks ``directories.bin`` recursively (read-package-json-fast):
+    ``bin`` as a string is ``{last segment of the name: path}``. Without a
+    ``bin`` the manager keeps (``_drops_bin``; ``pnpm`` selects pnpm's reading),
+    npm walks ``directories.bin`` recursively (read-package-json-fast):
     every regular file below it is one command ``{file name: <dir>/.../<file
     name>}``; names starting with a dot, links and other file types are
     skipped. A directory that is not there is no command, as for npm. One that
@@ -332,7 +352,7 @@ def _declared_bins(workspace: str, package: str, manifest: dict, name: str) -> d
     not derived: ``None``. Paths lose a leading ``./`` and are compared after a
     POSIX normpath.
     """
-    if "bin" in manifest:
+    if not _drops_bin(manifest.get("bin"), pnpm=pnpm):
         return _bins(manifest.get("bin"), name)
     directories = manifest.get("directories")
     folder = directories.get("bin") if isinstance(directories, dict) else None
@@ -501,10 +521,11 @@ def _entry_targets(manifest: dict, base: str = "") -> list[str]:
 
     for field_name in ("main", "module", "browser", "exports", "imports"):
         add(manifest.get(field_name))
-    bins = _bins(manifest.get("bin"), str(manifest.get("name") or "")) if "bin" in manifest else None
+    dropped = _drops_bin(manifest.get("bin"))
+    bins = None if dropped else _bins(manifest.get("bin"), str(manifest.get("name") or ""))
     add(list((bins or {}).values()))
     directories = manifest.get("directories")
-    if "bin" not in manifest and isinstance(directories, dict) and isinstance(directories.get("bin"), str):
+    if dropped and isinstance(directories, dict) and isinstance(directories.get("bin"), str):
         # Every file of directories.bin is a command: the whole directory is an entry.
         add(posixpath.normpath(directories["bin"]))
     return found
@@ -1369,7 +1390,7 @@ def pnpm_no_root_plan(
 
     def bin_map(directory: str) -> dict[str, str]:
         package = _installed_manifest(base, directory, plan, enforce=plan.fail) or {}
-        bins = _declared_bins(base, directory, package, str(package.get("name") or ""))
+        bins = _declared_bins(base, directory, package, str(package.get("name") or ""), pnpm=True)
         if bins is None:
             plan.fail("bin_link_mismatch", f"malformed bin map: {directory}")
             return {}

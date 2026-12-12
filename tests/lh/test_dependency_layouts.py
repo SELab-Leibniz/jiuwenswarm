@@ -1806,9 +1806,28 @@ def _fixture_behind_a_linked_subdirectory_manifest(repo: Path) -> None:
     install_package(repo, "node_modules/helper/test/node_modules/fixture-only", {"version": "9.9.9"})
 
 
+def _local_tool(repo: Path, bin_field: object, lock_bins: dict[str, str] | None) -> None:
+    """tool@2.0.0 below packages/a declares `bin` empty and `directories.bin`: npm drops the empty map."""
+    location = "packages/a/node_modules/tool"
+    for change in (relock, rerecord):
+        change(repo, lambda packages: packages[location].pop("bin"))
+        if lock_bins:
+            change(repo, lambda packages: packages[location].update({"bin": lock_bins}))
+    write(repo / location / "package.json", jtext(
+        {"name": "tool", "version": "2.0.0", "bin": bin_field, "directories": {"bin": "./bin"}}))
+    write(repo / location / "bin/local", "#!/usr/bin/env node\n", 0o755)
+    write(repo / location / "bin/linux/tool", "#!/usr/bin/env node\n", 0o755)
+    (repo / "packages/a/node_modules/.bin/tool").unlink()
+    for command, path in (lock_bins or {}).items():
+        link(repo / f"packages/a/node_modules/.bin/{command}", f"../tool/{path}")
+
+
 ROUND_15 = {
     "fixture-root-dangling-at-capture": (_fixture_root_dangling_at_capture, "shadow_entry"),
     "fixture-behind-a-linked-subdirectory-manifest": (_fixture_behind_a_linked_subdirectory_manifest, "shadow_entry"),
+    # packages/a's scripts would find the root's tool@1.1.0 for `tool`: the local commands are not in the lock.
+    "empty-bin-object-beside-directories-bin": (lambda repo: _local_tool(repo, {}, None), "bin_link_mismatch"),
+    "null-bin-beside-directories-bin": (lambda repo: _local_tool(repo, None, None), "bin_link_mismatch"),
 }
 
 
@@ -1823,3 +1842,30 @@ def test_round_15_counterexamples_are_refused_without_routing(tmp_path, tree):
 
     assert (record["status"], record["reason_code"]) == ("rejected", code), record
     assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", code, False), decision
+
+
+@pytest.mark.parametrize("bin_field", [{}, None], ids=["empty-object", "null"])
+def test_an_empty_bin_map_is_dropped_before_directories_bin_as_npm_does(tmp_path, bin_field):
+    repo = build_npm_workspace(tmp_path / "repo")
+    _local_tool(repo, bin_field, {"local": "bin/local", "tool": "bin/linux/tool"})
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert record["status"] == "ready", record
+
+
+def test_pnpm_keeps_an_empty_bin_map_and_reads_no_directory(tmp_path):
+    # @pnpm/package-bins reads directories.bin only for a falsy bin: `{}` gives tiny no command, no shim.
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    location = STORE + "/tiny@1.2.0/node_modules/tiny"
+    write(repo / location / "package.json", jtext(
+        {"name": "tiny", "version": "1.2.0", "bin": {}, "directories": {"bin": "./bin"}}))
+    write(repo / location / "bin/tiny-cli", "#!/usr/bin/env node\n", 0o755)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert record["status"] == "ready", record
