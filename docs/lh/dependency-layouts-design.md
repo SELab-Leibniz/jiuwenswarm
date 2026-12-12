@@ -5,7 +5,11 @@
 对应 issue：SELab-Leibniz/long-horizon-controller#93。本设计是 #93 的**部分修复**：阶段 1 的 4 题、阶段 2 的 4 题为目标，
 它们都要先通过完整资格检查和真实镜像验证才算「接住」；另 2 题需单独开关评审，2 题继续路由并单独跟踪。
 
-## rev 11 相对 rev 10 的变化：实现反馈（待 Codex 复审）
+## rev 11 相对 rev 10 的变化：实现反馈（第 11 轮复审后修订，待复审）
+
+第 11 轮复审（`lh-review/codex-review-rev11-astra63.md`）裁定第 1 项可以接受，其余放宽或者证明不充分，或者实现放宽过宽；另指出 4 处
+阶段 0/1 实现未落实的安全条件。下面 1–8 已按复审修订（每项末尾的「第 11 轮修订」），9–12 为新增条目。每条修订都先写出复现复审反例的
+测试（在修订前的代码上失败），再改代码，并在变异脚本中有独立变异项。
 
 阶段 0、1 实现后（`eb83cb9b`），在 14 题的真实 DeepSWE 镜像里对 `/app` 副本跑捕获与预检（探针 `lh-review/probes/p93c.py`、
 `p93d.py`、`p93e.py`）：kea、koota（旧 pnpm）`ready`，katex、sql-formatter 按 `foreign_lock` 路由，testem ×2 按
@@ -31,6 +35,13 @@
    未入库的 identity 文件与依赖根下的文件仍必须被忽略；rev 10 第 9 轮复审要求的「规则来源合法」改由差集表达：只靠非入库来源才被忽略
    的相关文件必然出现在差集中并判不一致（`lock-only-in-info-exclude`、`tools/package.json` 只被 `info/exclude` 或用户级 ignore 忽略、
    依赖根只被 `info/exclude` 忽略，都仍判 `worktree_diverges`）。
+   **第 11 轮修订（复审阻塞 1）：** 差集只证明了 S0 不会**多收**文件，没有证明 S0 不会**少收**已跟踪文件。反例：用户级 ignore 忽略
+   `.gitignore`，调用方本地 `core.excludesFile=/dev/null` 把它覆盖掉；新仓库没有这条本地配置，`git add -A` 会漏掉 `.gitignore`，
+   强制加入集合也补不回来。补充的证明：取新仓库实际继承的 excludes 文件（只看 system、global 作用域的 `core.excludesFile`，
+   否则为 `$XDG_CONFIG_HOME/git/ignore`；相对路径直接判不一致），在两种大小写语义下用它（`-c core.excludesFile=…`，覆盖调用方本地值）
+   查询每个已跟踪的相关文件；被忽略且不在调用方强制加入集合中 → `worktree_diverges`。查询同时带上调用方的 `info/exclude`，只会让
+   被忽略的集合更大，且被它忽略的已跟踪文件必然在强制加入集合中，所以不会误判。用例
+   `test_a_tracked_rule_file_a_fresh_repository_would_ignore_never_routes`，变异 `a2-inherited-excludes`。
 
 **B. 规则 B 对真实 npm 树（happy-dom ×2、quill、eicrud）。**
 
@@ -38,6 +49,13 @@
    边的说明符为 `npm:<真名>@<范围>`。改为支持：磁盘 `package.json` 的 `name` 与条目 `name` 比较；范围取 `npm:` 之后、
    真名之后的部分，对落点版本判断；说明符点名的真名与落点条目的 `name` 不同则拒绝。别名不再报 `npm_alias_unsupported`。
    位置、版本、三方核对都不变，所以 T4 不变。
+   **第 11 轮修订（复审阻塞 2）：** 包名绑定按**每一条入边**核对。落点的真名取 lock 条目的 `name`（缺省为位置名），workspace link
+   取已核对的目标 manifest 的 `name`。普通说明符要求真名等于依赖名，只有显式 `npm:<真名>@<范围>` 才能绑定到另一个真名
+   （用例 `plain-range-on-an-alias-location`、`test_a_scoped_npm_alias_is_captured`）。同一来源在多个字段声明同名依赖时，每个字段的
+   范围各成一条边、都必须满足（`dependencies.x=^2` 不再被 `devDependencies.x=^1` 覆盖；optional 覆盖 dependencies 的 npm 规范化保留），
+   用例 `dev-range-beside-a-dependency-range`。范围校验先解析 `||` 的全部分支再判断，任一分支语法非法即拒绝，与分支先后无关
+   （`test_a_union_with_an_invalid_branch_is_refused_whichever_branch_comes_first`）。变异 `alias-binding`、`edges-per-declaration`、
+   `union-all-branches`。
 4. **peer 边。** npm（含 `--legacy-peer-deps`）会装出 peer 不满足的树，lock 记录的就是这个状态（实测：`rxjs` 不满足
    `@angular/*` 的 `^6.5.3`、`vitest` 不满足 `@vitest/ui`、`picomatch` 不满足 `fdir` 的可选 peer、`@webref/css` 的 peer
    `css-tree` 缺失）。改为：**只有 peer 边**（必需或可选）的「找不到落点」「未安装」「范围不满足」降为警告，记入
@@ -46,17 +64,37 @@
    `transitive-dependency-missing` 两个用例，及变异 `peer-only`）。第 5 轮复审 2.1（lock 不能把必需 peer 降成可选）仍成立：
    声明与 lock 源码条目逐项相同（含 `peerDependenciesMeta.optional`）的要求没有放宽，用例 `peer-required-in-source-optional-in-lock`
    仍被拒。放宽后，装出的仍是 lock 锁定的那棵树（T4），只是不再要求它满足 npm 自己都不强制的 peer 范围。
+   **第 11 轮修订（复审阻塞 3）：** 三件事分开判定。①**范围满足性**：只有 peer 边的「范围不满足」和「lock 中根本没有落点」降为警告；
+   ②**锁定位置完整性**：lock 给出了落点、该位置却没有安装，对必需边（peer 与否）一律拒绝，否则 Node 会继续向上找到祖先的另一版本
+   （用例 `peer-location-missing-with-an-ancestor-copy`）；可选边缺失时沿查找顺序不能有任何顶替，否则拒绝，没有顶替的可选 peer 缺失
+   记为警告；③**实际解析位置**：三方核对照旧。workspace 源码条目的 `version` 与其 `package.json` 不同，独立判为
+   `lock_declaration_mismatch`，不再借 peer 警告放过（用例 `workspace-version-differs-behind-a-peer`）。警告带有限条样例
+   （`resolution_warnings.samples`，写明来源、声明范围和落点）。变异 `peer-only`、`locked-location`、`workspace-version`。
 5. **workspace 包提供的 bin。** `happy-dom-sr` 由 workspace 包（`link: true`）提供，包未构建时 npm 不建 `.bin` 链接。改为：提供者是
    workspace 链接时不要求 `.bin` 条目存在；条目存在时仍按 readlink 逐字核对（用例 `workspace-bin-entry-names-another-file` 仍拒）。
    该命令在检出里不存在，检查找不到它时按现有的缺工具归因处理，不会落到别的版本。
+   **第 11 轮修订（复审阻塞 4）：** 上一句不成立——`.bin` 整个目录缺失时检查被整体跳过，workspace 豁免也没有排除祖先同名命令。
+   改为从提供者推导预期命令：每个有已安装直接子包的 `node_modules` 层都要核对，不论其 `.bin` 目录是否存在（用例
+   `whole-subroot-bin-directory-missing`）。workspace 豁免只在两点同时成立时生效：提供者全部是 workspace 包且其 bin 文件确实不存在
+   （未构建），并且 npm 脚本 PATH 上更上层的任何 `node_modules/.bin` 都没有同名命令（用例
+   `unbuilt-workspace-bin-with-an-ancestor-command`）。规则 D 的 importer 与 store 内 `.bin` 同样处理。变异 `bin-directory-missing`、
+   `workspace-bin-ancestor`。
 6. **同层多个提供者。** 根 `.bin/jest`、`.bin/playwright` 各有两个**直接子包**提供同名命令，rev 10 判歧义。改为：readlink 逐字等于
    同一 `node_modules` 层任一提供者的 bin 文件即接受，并记录被选中的提供者；指向更深层的包或非提供者仍拒绝。**第 5 轮复审**（rev 4
    复审 5）的反例——根 `.bin/rimraf` 指向 `../fstream/node_modules/rimraf/bin.js`——仍被拒（`bin-links-another-version`、
    `two-providers-but-a-deeper-file`，及变异 `p2-bin-target`）；交接后「实际可执行」的核对（rev 5 复审 3）不变。
+   **第 11 轮修订（复审阻塞 5）：** 只核对第一层 readlink 不够：提供者的 bin 文件本身可以再链接到根的另一版本。捕获时与复制后都要求
+   `.bin` 项的最终真实路径等于记录的 `file` 的真实路径，且位于所选提供者的真实目录内（用例
+   `provider-file-jumps-to-the-root-version`，捕获与交接各一）。workspace 链接与 store 链接除逐字和词法核对外，还要求真实解析位置等于
+   预期目标（用例 `test_a_declared_link_whose_real_target_differs_from_its_lexical_one_is_refused`）。另加「同一文件换一种写法」的
+   篡改用例 `bin-link-respelled`，使逐字核对有独立的杀死用例。变异 `bin-ownership-capture`、`bin-ownership-copy`、`p2-link-target`、
+   `p2-bin-target`。
 7. **`node_modules` 顶层的点目录（eicrud 的 `.cache`）。** npm 包名不能以 `.` 开头，任何依赖都不会解析到这类目录，它们是运行器缓存。
    改为：任一 `node_modules` 层以 `.` 开头的**目录**不算遮蔽，照常复制、由 guard 监控（其改动按缓存处理，不计入安装放置的条目）；
    以 `.` 开头的**文件**仍按白名单判遮蔽（用例 `dot-file-next-to-the-packages`，变异 `p3-shadow`）。CommonJS 查找 `x.js`、`x.json`
    与 `x/` 并存的遮蔽问题只涉及合法包名，不受影响。改完后 eicrud 判为可路由的 `unsafe` / `install_drift`（80 处真实偏差）。
+   **第 11 轮修订（非阻塞 3）：** 验收归因同步：任一层 `node_modules` 下以 `.` 开头的条目按缓存处理；直接位于 `node_modules` 下的
+   普通文件或链接（`x.js`）按安装放置的条目处理，不能被当成缓存。
 
 **C. 规则 D（optique）。**
 
@@ -65,9 +103,47 @@
    模板解析。shim 中的 `NODE_PATH` 是绝对路径（`/app/node_modules/.pnpm/...`），指向调用方原始的树，不在检出内、也不受 guard 监控，
    **仍然拒绝**，新原因码 `pnpm_shim_absolute_node_path`，归 `unsupported_layout`（可路由）。所以 optique 在阶段 1 仍会被路由，与阶段 0
    相同；放宽需要另行设计 shim 改写，不在本版范围内。
+   **第 11 轮修订（复审阻塞 6）：** ①裸相对 `NODE_PATH` 由 Node 按进程工作目录解释，不能证明归属，判为不可路由的
+   `bin_link_mismatch`（用例 `relative-shim-node-path`）；②解释程序限定为 `node`（用例 `shim-with-another-interpreter`）；
+   ③一个 shim 的全部问题（目标归属、可执行、解释程序、`NODE_PATH`）都记录，不在绝对 `NODE_PATH` 处提前结束，于是错误目标这类
+   安全问题按优先级压过可路由的 `pnpm_shim_absolute_node_path`（用例 `absolute-node-path-and-a-wrong-target`）。复制后的核对同样
+   拒绝任何 `NODE_PATH` 与非 `node` 解释程序。变异 `shim-interpreter`、`shim-relative-node-path`。
 
-不变的部分：P2 的链接目标核对与 `.bin` 实际可执行、P3 的反向检查、P4 的 Git mode、P5 的三类根与恢复边界、P6 的取反判定与规则来源、
-C1 的交接状态表，以及决策表的优先级。
+**D. 第 11 轮复审新增条目（阶段 0/1 实现未落实的条件）。**
+
+9. **规则 B 的 P1/P3（复审阻塞 7）。** ①安装记录中每个已安装的非 bundled 位置必须带有与 lock 相同的 `version`，类型必须一致
+   （lock 是 link 时记录也必须是 `link: true` 且 `resolved` 相同），不再只在双方都有字段时比较（用例 `record-without-a-version`、
+   `record-says-directory-for-a-link`）；②每个 workspace 源码条目都要有根级 `node_modules/<name>` 的 workspace link 条目
+   （用例 `member-link-gone-everywhere`）；③已安装包目录内，除它自己的 `node_modules` 之外，任意深度出现的 `node_modules`
+   都判遮蔽（Node 从文件所在目录开始查找，`helper/lib/node_modules/runner` 会先于锁定的 `helper/node_modules/runner` 命中，用例
+   `extra-node-modules-inside-a-package`）；规则 D 的 store 包同样检查。变异 `record-version`、`record-link-type`、`member-link`、
+   `nested-node-modules`。
+10. **规则 D 的闭包（复审阻塞 8）。** ①每个已安装 store 包的必需依赖都必须已安装，不论父包经可选边还是必需边到达（用例
+    `optional-parent-misses-its-required-child`）；②`link:` 目标的入库 `package.json` 的 `name` 必须等于依赖名（用例
+    `workspace-target-named-otherwise`）；③store 内部实际核对的边也写入 `edges`，`edges_complete` 只在边集合确实完整时为真（用例
+    `test_rule_d_records_the_store_edges_it_checked`）。变异 `d-required-closure`、`d-workspace-name`。
+11. **预检的通用安全边界（复审阻塞 9）。** ①每种布局（包括会路由的独立多根与无 lock 布局）都检查每个根内的符号链接：绝对目标判
+    `absolute_link`，真实解析离开工作区判 `link_escapes`，都是不可路由的 `unsafe`；正式捕获同样检查（用例
+    `test_a_link_inside_a_root_that_leaves_the_workspace_never_routes`）。②根不是真实目录时不再读取其下任何元数据（npm 安装记录、
+    pnpm 的 `.pnpm/lock.yaml`、`.modules.yaml`），先验证各级都是真实目录再读（用例 `test_the_install_record_below_a_linked_root_is_never_read`、
+    `test_the_installed_pnpm_lock_behind_a_linked_store_is_never_read`）。③已安装 `package.json`、安装记录、`.modules.yaml` 的
+    超限归 `read_bound`（`resource`），读取失败或格式错误归 `read_failed`（`inspection_failed`），都不再落成可路由的 `install_drift`
+    （用例 `oversized-package-json`）。变异 `root-links`、`linked-root-no-read`、`read-bound`。
+12. **P5/C1 的统一拒绝（复审阻塞 10）。** ①包装器维护**一个不可逆的完整性失败状态**：外层根扫描失败、删除或恢复失败、恢复确认失败、
+    交接根的 guard 检查或复原失败，都立即进入该状态，之后的**所有**命令（supplied 与 derived）都以 `dependency_integrity` 拒绝（用例
+    `test_an_outer_root_scan_that_fails_stops_every_later_command`、`test_a_guard_that_cannot_restore_stops_later_supplied_commands_too`）。
+    ②外层根初始状态中的文件记录大小、mode、inode、mtime、ctime，链接记录目标与 inode，于是等长改写可见；放回候选后若已跟踪文件因
+    `_put_back` 而换了 inode/时间，只在 Git 刚确认检出干净、且类型、大小、mode（或链接目标）相同时接受并更新基线（用例
+    `test_a_same_length_rewrite_of_a_committed_root_file_is_seen_and_put_back`）。③每条命令结束时都先观察并记录交接根与外层根的变化
+    （各行只记自己的增量），只在下一条 derived 之前和最后一条命令之后恢复，顺序为放回候选、外层根、交接根，再确认。变异
+    `outer-scan-failure`、`integrity-state`、`outer-file-identity`。
+13. **验收资格（非阻塞 4）。** 测试汇总只计已执行（passed、failed）的测试；全部 skipped、todo、pending 判 `no_tests_executed`。变异
+    `executed-tests`。
+
+尚未处理的非阻塞项：P6 中根目录带斜杠与不带斜杠查询的统一、旧布局中已声明但磁盘缺失的 workspace link 的专门用例、v1 writer identity
+兼容测试（非阻塞 5）；正文 §3.3/§3.4 与验收表尚未逐条并入本节（非阻塞 6，本节即当前语义）；真实镜像最终验收（非阻塞 7）。
+
+不变的部分：P4 的 Git mode、P6 的取反判定与规则来源、C1 的交接状态表，以及决策表的优先级。
 
 ## rev 10 相对 rev 9 的变化
 

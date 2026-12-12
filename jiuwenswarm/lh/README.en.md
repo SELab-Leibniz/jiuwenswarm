@@ -288,22 +288,33 @@ tracked), keeps a root `node_modules` that is a pure virtual store
 (`.modules.yaml`, `.pnpm`, `.pnpm-workspace-state-v1.json` only) and every
 importer root: importer links, store packages and their dependency links, the
 private hoisted links `.modules.yaml` records and every `.bin` shim are derived
-from the lock and pnpm 10's store naming and compared with the disk. An npm
-alias (a location named apart from its entry's `name`, specified as
-`npm:<name>@<range>`) is checked by its real name and range; a peer edge npm
-itself tolerates (resolving to nothing, or outside its range) is only recorded,
-and one that resolves is still held to the lock's version; a command a
-workspace package names but whose build produced no file may lack its `.bin`
+from the lock and pnpm 10's store naming and compared with the disk. Package
+names are bound per incoming edge: an ordinary specifier needs the real name
+the location holds, and only an explicit npm alias (`npm:<name>@<range>`)
+binds another real name, checked by that name and range; the same name in
+several fields of one source is one edge per field, each of which must hold;
+a peer edge npm itself tolerates (no lock location, or outside its range) is
+only recorded, while a lock location that is missing is still refused (Node
+would go on to an ancestor's other version); the install record's version and
+type must match the lock, every workspace needs its root link, and a
+`node_modules` at any depth inside a package is a shadow; every `node_modules`
+level with direct children is checked against the commands its providers
+offer, a missing `.bin` directory included, and only an unbuilt workspace
+package's command that nothing higher on npm's script PATH offers may lack its
 entry; where several direct children offer one command, the link must name
-exactly one of their files, never a deeper package's; a dot-directory at a
+exactly one of their files, its final file must really lie inside the chosen
+provider, and never a deeper package's; links must also really resolve to
+their expected targets; a dot-directory at a
 `node_modules` level (a runner's cache: no package name starts with a dot) is
 copied and guarded, while a dot-file is still a shadow. A store name pnpm
 shortens with a hash, an npm alias the lock cannot derive, a range outside the
 fixed grammar (exact, `^`, `~`, comparisons, intersections, `||`, `x`/`*`,
-hyphen ranges; never a project's own `semver`) and a pnpm 10 shim that exports
-an absolute `NODE_PATH` (`pnpm_shim_absolute_node_path`: it names the caller's
-original tree, outside the checkout and unguarded) are outside the supported
-range. In the layouts supported before, these resolution findings are only
+hyphen ranges; never a project's own `semver`; every branch of a union is
+parsed first) and a pnpm 10 shim that exports an absolute `NODE_PATH`
+(`pnpm_shim_absolute_node_path`: it names the caller's original tree, outside
+the checkout and unguarded) are outside the supported range; a relative
+`NODE_PATH` or an interpreter other than `node` is refused, and every problem
+of a shim is recorded so that a safety finding comes first. In the layouts supported before, these resolution findings are only
 recorded (`resolution_warnings`, where peer warnings of every layout go too),
 and only the workspace links the lock declares carry the new link contract. Every path the copy will materialize must
 be ignored by a tracked `.gitignore` (one batch `check-ignore --stdin -z -v -n`;
@@ -378,13 +389,16 @@ changes to them, or to roots that appear later, are recorded on its result as
 `outer_root_residue`; before the first derived check, between derived checks
 and after the last command, the checkout is put back and every added entry that
 Git does not track and ignores is removed, after which these roots must equal
-their initial state (directories by inode and mode only). Supplied commands keep
-sharing the checkout among themselves. When that cannot be confirmed, every
-later command is refused with `dependency_integrity`. Each derived row with a
+their initial state (directories by inode and mode only; files by size, mode,
+inode and times, so a same-length rewrite shows). Supplied commands keep
+sharing the checkout among themselves. Any scan, removal, restore or
+confirmation that fails enters one irreversible integrity-failure state: every
+later command, supplied or derived, is refused with `dependency_integrity`. Each derived row with a
 hand-over carries `acceptance_eligible` and a fixed `acceptance_reason`: only a
 check started from a watched copy, that changed nothing an install put in place,
 left the outer roots alone and whose own output names a test summary with at
-least one test (Jest, Vitest, TAP / node:test, Mocha) is eligible evidence that
+least one executed test (Jest, Vitest, TAP / node:test, Mocha; only passed and
+failed count, never skipped, todo or pending) is eligible evidence that
 handed dependencies reached a real assertion.
 
 "All refused" applies to the whole check collection of the observation: the
@@ -519,7 +533,11 @@ repository's `info/attributes` have no rules; manifests, lock files,
 `.gitignore` and `.gitattributes` are the same on disk (blob without clean
 filters), in the index and in HEAD; no index entry lies below a dependency
 root; untracked manifests and lock files and every file below a dependency
-root are ignored; the files a fresh repository's `git add -A` would take in
+root are ignored; under the excludes file a fresh repository inherits (system
+and global scopes only, else the XDG default) no tracked relevant file is
+ignored unless the caller force-adds it; every link inside every root is
+relative and stays inside the workspace; the files a fresh repository's
+`git add -A` would take in
 because only `info/exclude` or a user-level excludes file hides them (the
 untracked files under the tracked `.gitignore` rules alone, less the caller's
 own view) lie below no dependency root and are no manifest, npm or pnpm lock,

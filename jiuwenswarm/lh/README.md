@@ -220,13 +220,18 @@ arena 中所有外层 `node_modules`。pnpm 工程只有每个 root 都具备被
 入库 `package.json`（入库 `pnpm-workspace.yaml`）的工作区，根 `node_modules` 必须是纯虚拟 store（只有
 `.modules.yaml`、`.pnpm`、`.pnpm-workspace-state-v1.json`），其余每个根都是 importer；importer 链接、store 包及其依赖
 链接、`.modules.yaml` 记录的私有提升链接和每个 `.bin` shim 都由锁文件与 pnpm 10 的 store 命名推出并与磁盘核对。
-npm 别名（位置名与条目 `name` 不同，说明符为 `npm:<真名>@<范围>`）按真名和范围核对；npm 自己容忍的 peer 边
-（找不到落点或版本不满足范围）只记录，落点存在时仍要求版本等于锁文件；workspace 包提供的命令其构建未产生文件时可以
-没有 `.bin` 项；同一层有多个直接子包提供同名命令时，链接逐字指向其中任一个即可，指向更深层的包仍拒绝；`node_modules`
+包名按每条入边绑定：普通说明符要求落点真名等于依赖名，只有显式 npm 别名（`npm:<真名>@<范围>`）才绑定到另一个真名，
+按真名和范围核对；同一来源在多个字段声明的同名依赖各自成边、都要满足；npm 自己容忍的 peer 边（锁文件中没有落点或版本
+不满足范围）只记录，锁文件给出的落点缺失时仍拒绝（否则会落到祖先的另一版本）；安装记录的版本与类型必须与锁文件一致，
+每个 workspace 都要有根级链接，包目录内任意深度多出的 `node_modules` 判遮蔽；每个有直接子包的 `node_modules` 层都按
+提供者推导应有的命令，`.bin` 目录缺失同样拒绝，只有未构建、且上层 PATH 中没有同名命令的 workspace 包命令可以没有
+`.bin` 项；同一层有多个直接子包提供同名命令时，链接逐字指向其中任一个即可，最终文件必须真实位于所选提供者内，指向更深层
+的包仍拒绝；链接还要求真实解析位置等于预期目标；`node_modules`
 顶层以 `.` 开头的目录（运行器缓存，没有包名以 `.` 开头）照常复制并监控，以 `.` 开头的文件仍算遮蔽。
 pnpm 用哈希缩短的 store 名、推不出的别名、固定语法（精确版本、`^`、`~`、比较符、交集、`||`、`x`/`*`、连字符区间；
-从不调用项目自己的 `semver`）之外的范围，以及写了绝对 `NODE_PATH` 的 pnpm 10 shim（`pnpm_shim_absolute_node_path`：
-它指向调用方原始的树，不在检出内、也不受监控），都在支持范围之外。
+从不调用项目自己的 `semver`；并集的每个分支先全部解析）之外的范围，以及写了绝对 `NODE_PATH` 的 pnpm 10 shim
+（`pnpm_shim_absolute_node_path`：它指向调用方原始的树，不在检出内、也不受监控），都在支持范围之外；相对 `NODE_PATH`、
+非 `node` 解释程序则直接拒绝，shim 的全部问题都记录，安全问题优先。
 此前已支持的布局中，这些解析结论只记录（`resolution_warnings`，peer 警告在所有布局都记于此）不拒绝，只有锁文件声明的
 workspace 链接执行新的链接契约。将被材料化的每个路径都必须被入库的 `.gitignore` 忽略（一次批量 `check-ignore --stdin -z -v -n`；匹配规则是
 取反规则即「未忽略」，`info/exclude` 和用户级 excludes 不是合法来源）。否则整组拒绝，任何角色都不会获得工具。接受的 root 会移入控制器私有存储，仅在对应 P0/P1
@@ -270,9 +275,10 @@ Core 每次公开验证都会从候选提交新建一次性检出，其中没有
 检出自己的外层 `node_modules`（候选提交的内容）在检出封存后、复制之前记录初始状态。每条命令对它们（以及之后新长出的
 根）的改动记入该命令结果的 `outer_root_residue`；第一条派生检查之前、派生检查之间和最后一条命令之后，先把检出放回候选，
 再删除新增的、未跟踪且被忽略的条目，然后确认这些根与初始状态相同（目录只按 inode 和 mode）。supplied 命令之间仍共享
-检出。无法确认时，其后的所有命令都以 `dependency_integrity` 拒绝。有交接的派生检查结果带 `acceptance_eligible` 与
+检出。初始文件记录大小、mode、inode 与时间，等长改写也可见。任何扫描、删除、恢复或确认失败都进入一个不可逆的完整性
+失败状态，其后的所有命令（supplied 与派生检查）都以 `dependency_integrity` 拒绝。有交接的派生检查结果带 `acceptance_eligible` 与
 封闭的 `acceptance_reason`：只有从受监控副本启动、没有改动安装放置的条目、外层根保持不变，且自身输出中有测试汇总
-（Jest、Vitest、TAP / node:test、Mocha）并至少执行了一个测试的检查，才可作为「交接的依赖执行到真实断言」的证据。
+（Jest、Vitest、TAP / node:test、Mocha）并至少执行了一个测试（只计 passed、failed，skipped、todo、pending 不算）的检查，才可作为「交接的依赖执行到真实断言」的证据。
 
 「全部拒绝」作用于本次观测的整个检查集合：任务提供方的 supplied 命令与派生检查共用同一检出，所以它们同样不启动，
 每一行都失败并带 `dependency_prerequisite`（`dependency_integrity`，`value` 为 `not run`）。
@@ -345,7 +351,8 @@ mtime）。每条派生检查结束时及下一条派生检查开始前逐项比
 `false`，没有 `core.eol`、`core.attributesFile`、`attr.tree`、`init.templateDir`、`include.*`、
 `includeIf.*`，用户级 attributes 与仓库 `info/attributes` 没有有效规则；manifest、锁文件、
 `.gitignore`、`.gitattributes` 在磁盘（不运行 clean 过滤器的 blob）、索引与 HEAD 三处相同；依赖根下没有索引条目；
-磁盘上未入库的 manifest/锁文件与依赖根下的全部文件都被忽略；只靠 `info/exclude` 或用户级 excludes 才被忽略、因而新仓库的
+磁盘上未入库的 manifest/锁文件与依赖根下的全部文件都被忽略；按新仓库继承的 excludes 文件（只看 system、global 作用域，
+否则为 XDG 默认），已入库的相关文件不会被忽略（或已在调用方强制加入集合中）；每个根内的符号链接都是相对的且不离开工作区；只靠 `info/exclude` 或用户级 excludes 才被忽略、因而新仓库的
 `git add -A` 会多收录的文件（只用入库 `.gitignore` 的 `ls-files --others` 减去调用方视角的结果）不在依赖根下，也不是
 manifest、npm/pnpm 锁文件、workspace 文件或规则文件（其他包管理器的锁文件只会让捕获更倾向拒绝，允许）；忽略与属性的
 答案在 `core.ignoreCase` 为 true/false 时相同；这些入库文件没有 `filter`、`ident`、`working-tree-encoding`，带 `text`、
