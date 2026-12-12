@@ -313,14 +313,24 @@ def _provider_file(workspace: str, entry: str, provider: str, file: str) -> bool
     return "node_modules" not in os.path.relpath(resolved, owner).split(os.sep)
 
 
-def _declared_bins(workspace: str, package: str, manifest: dict, name: str) -> dict[str, str] | None:
-    """A package's own bin map as npm normalises it; ``None`` when it is malformed.
+# Bounds of one directories.bin walk: beyond them the map is not derived (refused).
+_BIN_WALK_ENTRIES = 10000
+_BIN_WALK_DEPTH = 32
 
-    ``bin`` as a string is ``{last segment of the name: path}``; without ``bin``,
-    ``directories.bin`` names a directory of the package whose every regular
-    file is one command ``{file name: <dir>/<file name>}`` (the directory must be
-    a real directory inside the package; nothing is followed through a link).
-    Paths lose a leading ``./`` and are compared after a POSIX normpath.
+
+def _declared_bins(workspace: str, package: str, manifest: dict, name: str) -> dict[str, str] | None:
+    """A package's own bin map as npm normalises it; ``None`` when it cannot be derived safely.
+
+    ``bin`` as a string is ``{last segment of the name: path}``. Without
+    ``bin``, npm walks ``directories.bin`` recursively (read-package-json-fast):
+    every regular file below it is one command ``{file name: <dir>/.../<file
+    name>}``; names starting with a dot, links and other file types are
+    skipped. A directory that is not there is no command, as for npm. One that
+    is there but is no real directory below real directories of the package
+    (a link on the way), one outside the package, two files claiming one
+    command (npm's walk order would decide) and a walk beyond its bounds are
+    not derived: ``None``. Paths lose a leading ``./`` and are compared after a
+    POSIX normpath.
     """
     if "bin" in manifest:
         return _bins(manifest.get("bin"), name)
@@ -333,13 +343,37 @@ def _declared_bins(workspace: str, package: str, manifest: dict, name: str) -> d
     normal = posixpath.normpath(folder)
     if posixpath.isabs(normal) or normal == ".." or normal.startswith("../") or normal == ".":
         return None
-    location = f"{package}/{normal}"
-    if not _real_chain(workspace, location):
-        return {}
+    current = package
+    for part in normal.split("/"):
+        current = f"{current}/{part}"
+        kind = _kind(workspace, current)
+        if kind is None:
+            # Not there: npm reads an empty directory listing.
+            return {}
+        if kind != "dir":
+            # A link or a file on the way: what npm would read is not a directory of the package.
+            return None
     found: dict[str, str] = {}
-    for entry in _listing(workspace, location):
-        if _kind(workspace, f"{location}/{entry}") == "file" and not entry.startswith("."):
-            found[entry] = f"{normal}/{entry}"
+    pending = [normal]
+    seen = 0
+    while pending:
+        directory = pending.pop()
+        if directory.count("/") - normal.count("/") > _BIN_WALK_DEPTH:
+            return None
+        for entry in _listing(workspace, f"{package}/{directory}"):
+            if entry.startswith("."):
+                continue
+            seen += 1
+            if seen > _BIN_WALK_ENTRIES:
+                return None
+            relative = f"{directory}/{entry}"
+            kind = _kind(workspace, f"{package}/{relative}")
+            if kind == "file":
+                if entry in found:
+                    return None
+                found[entry] = relative
+            elif kind == "dir":
+                pending.append(relative)
     return found
 
 

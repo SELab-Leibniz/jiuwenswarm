@@ -1669,6 +1669,36 @@ def _workspace_bins_both_unnormalisable_beside_drift(repo: Path) -> None:
     install_package(repo, "node_modules/x", {"version": "1.4.1"})
 
 
+def _lister(repo: Path, *, lock_bins: dict[str, str], files: dict[str, int], linked_bin: bool = False) -> None:
+    """A package that declares only `directories.bin: ./bin`; npm walks that directory recursively."""
+    location = "node_modules/lister"
+    entry = {"version": "1.0.0", **({"bin": lock_bins} if lock_bins else {})}
+    relock(repo, lambda packages: packages.update({location: entry}))
+    rerecord(repo, lambda packages: packages.update({location: entry}))
+    write(repo / location / "package.json", jtext({"name": "lister", "version": "1.0.0", "directories": {"bin": "./bin"}}))
+    folder = "real-bin" if linked_bin else "bin"
+    for path, mode in files.items():
+        write(repo / location / folder / path, "#!/usr/bin/env node\n", mode)
+    if linked_bin:
+        link(repo / location / "bin", "real-bin")
+    for command, path in lock_bins.items():
+        link(repo / f"node_modules/.bin/{command}", f"../lister/{path}")
+
+
+def _directories_bin_missing_a_nested_command(repo: Path) -> None:
+    _lister(repo, lock_bins={"lister": "bin/lister"}, files={"lister": 0o755, "sub/lister-sub": 0o755})
+
+
+def _directories_bin_through_a_link(repo: Path) -> None:
+    _lister(repo, lock_bins={}, files={"lister": 0o755}, linked_bin=True)
+
+
+def _directories_bin_with_one_command_twice(repo: Path) -> None:
+    # npm keeps whichever `twin` its directory walk meets last: no order to derive it from, even when
+    # the lock happens to name the one a particular walk would keep.
+    _lister(repo, lock_bins={"twin": "bin/a/twin"}, files={"a/twin": 0o755, "b/twin": 0o755})
+
+
 ROUND_14 = {
     "fixture-behind-a-subdirectory-manifest": (_fixture_behind_a_subdirectory_manifest, "shadow_entry"),
     "fixture-file-named-after-a-locked-package": (_fixture_file_named_after_a_locked_package, "shadow_entry"),
@@ -1678,6 +1708,9 @@ ROUND_14 = {
     "workspace-bins-both-unnormalisable-beside-drift": (
         _workspace_bins_both_unnormalisable_beside_drift, "bin_declaration_mismatch",
     ),
+    "directories-bin-missing-a-nested-command": (_directories_bin_missing_a_nested_command, "bin_link_mismatch"),
+    "directories-bin-through-a-link": (_directories_bin_through_a_link, "bin_link_mismatch"),
+    "directories-bin-with-one-command-twice": (_directories_bin_with_one_command_twice, "bin_link_mismatch"),
 }
 
 
@@ -1726,3 +1759,27 @@ def test_a_fixture_holding_a_name_only_a_snapshot_uses_is_refused(tmp_path):
 
     assert (record["status"], record["reason_code"]) == ("rejected", "shadow_entry"), record
     assert not decision.routes, decision
+
+
+NORMALISED_RECURSIVE_BINS = {
+    # npm walks directories.bin into its subdirectories; each regular file is one command.
+    "nested-command": lambda repo: _lister(
+        repo,
+        lock_bins={"lister": "bin/lister", "lister-sub": "bin/sub/lister-sub"},
+        files={"lister": 0o755, "sub/lister-sub": 0o755},
+    ),
+    # A directory that is not there is no command at all, for npm as here.
+    "directory-not-there": lambda repo: _lister(repo, lock_bins={}, files={}),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(NORMALISED_RECURSIVE_BINS))
+def test_directories_bin_is_walked_as_npm_walks_it(tmp_path, shape):
+    repo = build_npm_workspace(tmp_path / "repo")
+    NORMALISED_RECURSIVE_BINS[shape](repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert record["status"] == "ready", record
