@@ -235,13 +235,17 @@ STORE = "node_modules/.pnpm"
 
 
 def pnpm_shim(target: str, node_path: list[str] | None = None) -> str:
-    """What pnpm 10 writes for a ``.bin`` entry that runs ``node <target>``."""
+    """What pnpm 10.26.1 writes for a ``.bin`` entry that runs ``node <target>`` (real bytes, optique image)."""
     text = (
         "#!/bin/sh\n"
         'basedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")\n'
         "\n"
         "case `uname` in\n"
-        '    *CYGWIN*) basedir=`cygpath -w "$basedir"`;;\n'
+        "    *CYGWIN*|*MINGW*|*MSYS*)\n"
+        "        if command -v cygpath > /dev/null 2>&1; then\n"
+        '            basedir=`cygpath -w "$basedir"`\n'
+        "        fi\n"
+        "    ;;\n"
         "esac\n"
         "\n"
     )
@@ -257,7 +261,7 @@ def pnpm_shim(target: str, node_path: list[str] | None = None) -> str:
     return text + (
         'if [ -x "$basedir/node" ]; then\n'
         f'  exec "$basedir/node"  "$basedir/{target}" "$@"\n'
-        "else \n"
+        "else\n"
         f'  exec node  "$basedir/{target}" "$@"\n'
         "fi\n"
     )

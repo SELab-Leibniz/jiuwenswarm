@@ -148,6 +148,41 @@ def test_a_copy_that_fails_the_full_tree_check_refuses_every_check(tmp_path, mon
     assert all(row["dependency_prerequisite"]["kind"] == "dependency_integrity" for row in rows)
 
 
+# A store-internal shim exactly as pnpm 10.26.1 wrote it in the optique image.
+REAL_STORE_SHIM = (
+    '#!/bin/sh\n'
+    'basedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")\n'
+    '\n'
+    'case `uname` in\n'
+    '    *CYGWIN*|*MINGW*|*MSYS*)\n'
+    '        if command -v cygpath > /dev/null 2>&1; then\n'
+    '            basedir=`cygpath -w "$basedir"`\n'
+    '        fi\n'
+    '    ;;\n'
+    'esac\n'
+    '\n'
+    'if [ -z "$NODE_PATH" ]; then\n'
+    '  export NODE_PATH="/app/node_modules/.pnpm/jsesc@3.1.0/node_modules/jsesc/bin/node_modules:/app/node_modules/.pnpm/jsesc@3.1.0/node_modules/jsesc/node_modules:/app/node_modules/.pnpm/jsesc@3.1.0/node_modules:/app/node_modules/.pnpm/node_modules"\n'
+    'else\n'
+    '  export NODE_PATH="/app/node_modules/.pnpm/jsesc@3.1.0/node_modules/jsesc/bin/node_modules:/app/node_modules/.pnpm/jsesc@3.1.0/node_modules/jsesc/node_modules:/app/node_modules/.pnpm/jsesc@3.1.0/node_modules:/app/node_modules/.pnpm/node_modules:$NODE_PATH"\n'
+    'fi\n'
+    'if [ -x "$basedir/node" ]; then\n'
+    '  exec "$basedir/node"  "$basedir/../../../../../../jsesc@3.1.0/node_modules/jsesc/bin/jsesc" "$@"\n'
+    'else\n'
+    '  exec node  "$basedir/../../../../../../jsesc@3.1.0/node_modules/jsesc/bin/jsesc" "$@"\n'
+    'fi\n'
+)
+
+
+def test_the_shim_parser_reads_a_real_pnpm_10_shim():
+    shim = check_prerequisites.parse_pnpm_shim(REAL_STORE_SHIM)
+
+    assert shim is not None
+    assert shim["exec"] == "../../../../../../jsesc@3.1.0/node_modules/jsesc/bin/jsesc"
+    assert shim["node_path"][-1] == "/app/node_modules/.pnpm/node_modules"
+    assert check_prerequisites.parse_pnpm_shim(REAL_STORE_SHIM.replace("else\n", "else \n")) is None
+
+
 def test_the_shim_parser_accepts_only_the_pnpm_10_template():
     from dependency_layout_support import pnpm_shim
 

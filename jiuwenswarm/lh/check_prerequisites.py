@@ -563,13 +563,18 @@ def within_roots(relative: str, roots: list[str] | tuple[str, ...]) -> bool:
     return any(relative == item or relative.startswith(item + "/") for item in roots)
 
 
-# What pnpm 10 (``@zkochan/cmd-shim``) writes for a ``.bin`` entry on a POSIX system.
+# What pnpm 10 (``@zkochan/cmd-shim``, as pnpm 10.26.1 writes it) puts in a ``.bin``
+# entry on a POSIX system, byte for byte outside the program, target and NODE_PATH.
 _SHIM_HEAD = (
     "#!/bin/sh\n"
     'basedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")\n'
     "\n"
     "case `uname` in\n"
-    '    *CYGWIN*) basedir=`cygpath -w "$basedir"`;;\n'
+    "    *CYGWIN*|*MINGW*|*MSYS*)\n"
+    "        if command -v cygpath > /dev/null 2>&1; then\n"
+    '            basedir=`cygpath -w "$basedir"`\n'
+    "        fi\n"
+    "    ;;\n"
     "esac\n"
     "\n"
 )
@@ -583,7 +588,7 @@ _SHIM_NODE_PATH = re.compile(
 _SHIM_EXEC = re.compile(
     r'if \[ -x "\$basedir/(?P<prog>[A-Za-z0-9._+-]+)" \]; then\n'
     r'  exec "\$basedir/(?P=prog)"  "\$basedir/(?P<target>[^"\n$`\\]+)" "\$@"\n'
-    r"else \n"
+    r"else\n"
     r'  exec (?P=prog)  "\$basedir/(?P=target)" "\$@"\n'
     r"fi\n"
 )
