@@ -377,6 +377,14 @@ def _real_directory(path: Path, what: str) -> None:
         raise _Reject(f"{what} is not a real directory", code="entry_unsupported")
 
 
+def _is_real_directory(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+
+
 def _assert_safe_parents(base: Path, relative: str) -> None:
     current = base
     parts = relative.split("/")
@@ -515,7 +523,11 @@ def _validate_roots(
                     _Reject(f"ambiguous package-manager marker under {relative}: {marker}", code="ambiguous_marker"),
                 )
         _passes(findings, _assert_ignored, workspace, relative, deadline=deadline, clock=clock)
-        if not parent:
+        if not parent and not (
+            _is_real_directory(workspace / "node_modules") and _is_real_directory(workspace / "node_modules/.pnpm")
+        ):
+            _note(findings, _Reject("the root pnpm store is not a real directory", code="root_not_directory"))
+        elif not parent:
             installed = workspace / "node_modules/.pnpm/lock.yaml"
             if _passes(
                 findings, _regular_file, workspace / "node_modules/.modules.yaml", "node_modules/.modules.yaml"
@@ -627,7 +639,9 @@ def _qualify_npm_root(
     """
     tracked_set = set(tracked)
     if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        # Nothing below it is read: that would follow the link.
         _note(findings, _Reject("dependency root is not a real directory: node_modules", code="root_not_directory"))
+        return
     if any(path == "node_modules" or path.startswith("node_modules/") for path in tracked):
         _note(findings, _Reject("tracked file exists under dependency root: node_modules", code="tracked_under_root"))
     for lock in _OTHER_LOCKFILES | {"pnpm-lock.yaml"}:
@@ -1080,6 +1094,42 @@ def _common_root_checks(
         _passes(findings, _assert_ignored, workspace, relative, deadline=deadline, clock=clock)
 
 
+def _root_links_contained(
+    workspace: Path,
+    found: list[tuple[str, os.stat_result]],
+    *,
+    max_entries: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+    findings: list[Exception] | None = None,
+) -> None:
+    """Every link below every root stays inside the workspace and is relative.
+
+    Run for every layout, the ones that route included: a root that would hand a
+    check a path outside the workspace is unsafe whatever the layout.
+    """
+    base = os.path.realpath(workspace)
+    seen = 0
+    for relative, info in found:
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            continue
+        for directory, dirnames, filenames in os.walk(workspace / relative, followlinks=False):
+            _check_time(deadline, clock)
+            for name in (*dirnames, *filenames):
+                seen += 1
+                if seen > max_entries:
+                    raise _Skip("dependency roots exceed the scan entry bound", code="scan_bound")
+                path = os.path.join(directory, name)
+                if not os.path.islink(path):
+                    continue
+                target = os.readlink(path)
+                shown = os.path.relpath(path, workspace)
+                if os.path.isabs(target):
+                    _note(findings, _Reject(f"absolute dependency link: {shown}", code="absolute_link"))
+                elif os.path.commonpath([os.path.realpath(path), base]) != base:
+                    _note(findings, _Reject(f"dependency link leaves the workspace: {shown}", code="link_escapes"))
+
+
 def _independent_npm_roots(found: list[tuple[str, os.stat_result]], tracked_set: set[str]) -> bool:
     """Separate npm projects in subdirectories, none of them claimed by a root lock.
 
@@ -1145,7 +1195,7 @@ def _qualify_npm_workspace_roots(
                     _Reject(f"ambiguous package-manager marker under {relative}: {marker}", code="ambiguous_marker")
                 )
         record = workspace / relative / ".package-lock.json"
-        if not os.path.lexists(record):
+        if not _is_real_directory(workspace / relative) or not os.path.lexists(record):
             continue
         findings.append(_Reject(f"workspace package has its own install record: {relative}", code="nested_install_record"))
         if not _passes(findings, _regular_file, record, f"{relative}/.package-lock.json"):
@@ -1282,14 +1332,30 @@ def _plan_problems(plan: Plan, *, strict: bool) -> list[Exception]:
 
 
 def _install_record(workspace: Path, relative: str, *, max_lock_bytes: int) -> dict[str, dict] | None:
-    """npm's own install record below one root, or ``None`` when there is none or it is unreadable."""
-    data = read_bounded(str(workspace / relative / ".package-lock.json"), max_lock_bytes)
-    if data is None:
+    """npm's own install record below one real root, or ``None`` when there is none.
+
+    A record over the bound or one that cannot be read is its own finding
+    (``read_bound``, ``read_failed``), never an install difference.
+    """
+    if not _is_real_directory(workspace / relative):
         return None
+    path = workspace / relative / ".package-lock.json"
     try:
-        return _npm_packages(data, f"{relative}/.package-lock.json", invalid_code="install_record_invalid")
-    except (_Skip, _Reject):
+        info = os.lstat(path)
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise _Skip(f"cannot inspect the install record: {exc}", code="read_failed") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise _Reject("the install record is not a regular file", code="install_record_invalid")
+    if info.st_size > max_lock_bytes:
+        raise _Reject("installed npm lock exceeds the dependency read bound", code="read_bound")
+    data = read_bounded(str(path), max_lock_bytes)
+    if data is None:
+        raise _Skip("cannot read the install record", code="read_failed")
+    return _npm_packages(
+        data, f"{relative}/.package-lock.json", invalid_code="install_record_invalid", version_code="install_record_invalid"
+    )
 
 
 def _tracked_manifests(
@@ -1378,10 +1444,12 @@ def _qualify_npm_layout(
     if not ok:
         return tuple(sorted(paths)), None, strict
     manifests, blobs = read
+    ok, record = _value(findings, _install_record, workspace, "node_modules", max_lock_bytes=max_lock_bytes)
+    if not ok:
+        return tuple(sorted(paths)), None, strict
     try:
         plan = npm_plan(
-            workspace, locked, _install_record(workspace, "node_modules", max_lock_bytes=max_lock_bytes),
-            manifests, blobs, paths, strict=strict, is_private=_is_private,
+            workspace, locked, record, manifests, blobs, paths, strict=strict, is_private=_is_private,
         )
     except OSError as exc:
         _note(findings, _Skip(f"cannot inspect the installed npm tree: {exc}", code="read_failed"))
@@ -1419,6 +1487,25 @@ def _pnpm_link_contract(
     plan = pnpm_declared_links(workspace, lock, manifests, blobs)
     _note_all(findings, _plan_problems(plan, strict=False))
     return plan
+
+
+def _pnpm_modules_metadata(workspace: Path, *, max_bytes: int) -> bytes:
+    """``node_modules/.modules.yaml`` of a real root store, with its own reason when it cannot be read."""
+    path = workspace / "node_modules/.modules.yaml"
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise _Reject("the pnpm store has no node_modules/.modules.yaml", code="pnpm_store_mismatch") from exc
+    except OSError as exc:
+        raise _Skip(f"cannot inspect node_modules/.modules.yaml: {exc}", code="read_failed") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise _Reject("node_modules/.modules.yaml is not a regular file", code="pnpm_store_mismatch")
+    if info.st_size > max_bytes:
+        raise _Reject("node_modules/.modules.yaml exceeds its read bound", code="read_bound")
+    data = read_bounded(str(path), max_bytes)
+    if data is None:
+        raise _Skip("cannot read node_modules/.modules.yaml", code="read_failed")
+    return data
 
 
 def _qualify_pnpm_no_root(
@@ -1464,12 +1551,18 @@ def _qualify_pnpm_no_root(
     )
     if not read:
         return tuple(sorted(paths)), None
+    if not (_is_real_directory(workspace / "node_modules") and _is_real_directory(workspace / "node_modules/.pnpm")):
+        # Nothing below a linked store is read: that would follow the link.
+        _note(findings, _Reject("the root virtual store is not a real directory", code="store_not_pure"))
+        return tuple(sorted(paths)), None
     installed = workspace / "node_modules/.pnpm/lock.yaml"
     if _passes(findings, _regular_file, installed, "node_modules/.pnpm/lock.yaml", code="pnpm_store_mismatch"):
         same_read, same = _value(findings, _same_bytes, installed, lock_bytes)
         if same_read and not same:
             _note(findings, _Reject("installed pnpm lock differs from the tracked lock", code="pnpm_lock_drift"))
-    modules_bytes = read_bounded(str(workspace / "node_modules/.modules.yaml"), max_lock_bytes)
+    ok, modules_bytes = _value(findings, _pnpm_modules_metadata, workspace, max_bytes=max_lock_bytes)
+    if not ok:
+        return tuple(sorted(paths)), None
     try:
         lock = yaml.safe_load(lock_bytes.decode("utf-8"))
         modules = yaml.safe_load(modules_bytes.decode("utf-8")) if modules_bytes is not None else None
@@ -1533,6 +1626,7 @@ def _assess_layout(
     tracked_set = set(tracked)
     paths = [relative for relative, _info in found]
     root_install = "node_modules" in paths
+    _passes(findings, _root_links_contained, workspace, found, max_entries=max_entries, deadline=deadline, clock=clock)
     root_manifest = "package.json" in tracked_set
     npm_locks = [lock for lock in _NPM_LOCKFILES if lock in tracked_set]
     foreign = [lock for lock in ("yarn.lock", "bun.lock", "bun.lockb") if lock in tracked_set]
@@ -1792,14 +1886,21 @@ def _ignore_matches(
     ignore_case: bool,
     deadline: float | None,
     clock: Callable[[], float],
+    excludes_file: str | None = None,
 ) -> dict[str, tuple[str, str]]:
-    """``path -> (source, pattern)`` of the rule that decides each path; ``("", "")`` for none."""
+    """``path -> (source, pattern)`` of the rule that decides each path; ``("", "")`` for none.
+
+    ``excludes_file`` replaces the caller's own ``core.excludesFile`` (for the
+    configuration a fresh repository inherits).
+    """
     if not paths:
         return {}
     if any("\0" in path for path in paths):
         raise _diverges("a path cannot be queried")
+    excludes = ["-c", "core.excludesFile=" + excludes_file] if excludes_file is not None else []
     process = _git(
         workspace,
+        *excludes,
         "-c", f"core.ignoreCase={'true' if ignore_case else 'false'}",
         "check-ignore", "--no-index", "--stdin", "-z", "-v", "-n",
         deadline=deadline, clock=clock, check=False,
@@ -1950,6 +2051,16 @@ def _check_workspace_consistency(
     for path in relevant_head:
         if ignored(path) and path not in force_added:
             raise _diverges("a tracked manifest, lock or rule file would not be in the prepared tree")
+    # The other direction: a tracked file the fresh repository would leave out because a
+    # user-level rule the caller overrides locally applies there again (rev 11, review 1).
+    inherited = _inherited_excludes_file(workspace, deadline=deadline, clock=clock)
+    for flag in (False, True):
+        fresh = _ignore_matches(
+            workspace, list(relevant_head), ignore_case=flag, deadline=deadline, clock=clock, excludes_file=inherited
+        )
+        for path, (_source, pattern) in fresh.items():
+            if pattern and not pattern.startswith("!") and path not in force_added:
+                raise _diverges("a tracked manifest, lock or rule file would be ignored in the prepared repository")
     for path in (*untracked, *root_files):
         if not ignored(path):
             raise _diverges("an untracked file is not ignored by a tracked .gitignore")
@@ -1975,6 +2086,38 @@ def _check_workspace_consistency(
             # Adding a file only turns CRLF into LF: without a CR byte the stored
             # blob is the working bytes, so the raw comparison above still holds.
             raise _diverges("a tracked manifest, lock or rule file with a line-ending attribute holds a CR byte")
+
+
+def _inherited_excludes_file(workspace: Path, *, deadline: float | None, clock: Callable[[], float]) -> str:
+    """The user-level excludes file a fresh repository reads: system and global scopes only.
+
+    The caller's local or worktree ``core.excludesFile`` does not travel to the
+    run's prepared repository, which falls back to the inherited value or to
+    ``$XDG_CONFIG_HOME/git/ignore``.
+    """
+    output = _git(
+        workspace, "config", "--list", "--null", "--show-scope", "--show-origin", "--no-includes",
+        deadline=deadline, clock=clock,
+    ).stdout
+    fields = output.split(b"\0")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    if len(fields) % 3:
+        raise _Skip("Git configuration listing is malformed", code="git_failed")
+    value: str | None = None
+    for index in range(0, len(fields), 3):
+        key, _separator, raw = fields[index + 2].partition(b"\n")
+        if key.decode("utf-8", "replace").lower() == "core.excludesfile" and fields[index] in (b"system", b"global"):
+            value = os.fsdecode(raw)
+    home = os.environ.get("HOME", "")
+    if value is None:
+        xdg = os.environ.get("XDG_CONFIG_HOME") or (os.path.join(home, ".config") if home else "")
+        return os.path.join(xdg, "git", "ignore") if xdg else os.devnull
+    if value.startswith("~/") and home:
+        value = os.path.join(home, value[2:])
+    if not os.path.isabs(value):
+        raise _diverges("the inherited excludes file is named relative to a directory")
+    return value
 
 
 def _holds_carriage_return(path: Path) -> bool:
@@ -2190,6 +2333,10 @@ def capture_dependency_input(
                 # Each names the source, the declared range and the location it resolved to.
                 "samples": [str(problem)[:300] for problem in recorded[:_SEAL_FAILURES_LISTED]],
             }
+        _root_links_contained(
+            workspace, [item for item in found if item[0] in roots], max_entries=max_entries, deadline=deadline,
+            clock=clock,
+        )
         # P6 on the real directories, before anything moves.
         queried = set(
             _assert_materialized_ignored(

@@ -578,3 +578,84 @@ def test_what_only_info_exclude_ignores_never_routes_when_it_decides_the_layout(
         write(repo / ".git/info/exclude", "node_modules/\n")
 
     assert diverges(decide(repo))
+
+
+# -- review round 11 --------------------------------------------------------------------------------
+
+
+def test_a_tracked_rule_file_a_fresh_repository_would_ignore_never_routes(tmp_path, isolated_git_configuration):
+    """The user-level ignore names .gitignore; the caller's local configuration hides that rule, S0 would not."""
+    repo = meriyah(tmp_path)
+    write(isolated_git_configuration / ".config/git/ignore", ".gitignore\n")
+    git(repo, "config", "core.excludesFile", os.devnull)
+
+    assert diverges(decide(repo))
+
+
+@pytest.mark.parametrize("shape", ["independent-projects", "untracked-lock"])
+@pytest.mark.parametrize("target", ["relative-escape", "absolute"])
+def test_a_link_inside_a_root_that_leaves_the_workspace_never_routes(tmp_path, shape, target):
+    repo = delegation(tmp_path) if shape == "independent-projects" else meriyah(tmp_path)
+    root = repo / ("backend/node_modules" if shape == "independent-projects" else "node_modules")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    depth = len(root.relative_to(tmp_path).parts)
+    (root / "evil").symlink_to(("../" * depth + "outside") if target == "relative-escape" else str(outside))
+
+    decision = decide(repo)
+
+    assert (decision.status, decision.routes) == ("unsafe", False), decision
+    assert decision.reason_code in {"link_escapes", "absolute_link"}
+
+
+def test_the_install_record_below_a_linked_root_is_never_read(tmp_path, monkeypatch):
+    from jiuwenswarm.lh import dependency_environment
+
+    repo = tracked_npm(tmp_path)
+    shutil.move(str(repo / "node_modules"), str(tmp_path / "elsewhere"))
+    (repo / "node_modules").symlink_to(tmp_path / "elsewhere")
+
+    def must_not_compare(*args, **kwargs):
+        raise AssertionError("read an install record through a linked root")
+
+    monkeypatch.setattr(dependency_environment, "_compare_install_record", must_not_compare)
+
+    decision = decide(repo)
+
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", "root_not_directory", False)
+
+
+def test_the_installed_pnpm_lock_behind_a_linked_store_is_never_read(tmp_path, monkeypatch):
+    from dependency_layout_support import STORE, build_pnpm_no_root
+    from jiuwenswarm.lh import dependency_environment
+
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    shutil.move(str(repo / STORE), str(tmp_path / "store"))
+    (repo / STORE).symlink_to(tmp_path / "store")
+
+    def must_not_read(*args, **kwargs):
+        raise AssertionError("read the installed lock through a linked store")
+
+    monkeypatch.setattr(dependency_environment, "_same_bytes", must_not_read)
+
+    decision = decide(repo)
+
+    assert (decision.status, decision.routes) == ("unsafe", False), decision
+
+
+@pytest.mark.parametrize(
+    ("attributes", "routes"),
+    [("package.json crlf\n", True), ("package.json text eol=crlf\n", True), ("package.json working-tree-encoding=UTF-16\n", False)],
+    ids=["crlf-without-cr", "eol-crlf-without-cr", "working-tree-encoding"],
+)
+def test_line_ending_attributes_alone_are_harmless_and_other_conversions_are_not(tmp_path, attributes, routes):
+    repo = meriyah(tmp_path)
+    write(repo / ".gitattributes", attributes)
+    git(repo, "add", ".gitattributes")
+    git(repo, "commit", "-q", "-m", "attributes")
+
+    decision = decide(repo)
+
+    assert decision.routes is routes
+    if not routes:
+        assert diverges(decision)
