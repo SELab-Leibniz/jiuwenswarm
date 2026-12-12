@@ -899,8 +899,11 @@ def npm_plan(
             if "version" in entry and entry["version"] != declared.get("version"):
                 plan.drift("lock_declaration_mismatch", f"workspace version differs between the lock and package.json: {key}")
             name = str(declared.get("name") or "")
-            if _bins(entry.get("bin"), name) != _declared_bins(base, key, declared, name):
+            locked_bins = _bins(entry.get("bin"), name)
+            declared_bins = _declared_bins(base, key, declared, name)
+            if locked_bins is None or declared_bins is None or locked_bins != declared_bins:
                 # Both are tracked: a declaration error, never one that follows from the install.
+                # A map this check cannot normalise proves nothing, two of them included.
                 plan.drift("bin_declaration_mismatch", f"the lock and the tracked package.json declare different bins: {key}")
             if strict:
                 member = f"node_modules/{declared.get('name')}"

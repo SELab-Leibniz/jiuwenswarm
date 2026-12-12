@@ -1657,12 +1657,27 @@ def _fixture_scope_linked_elsewhere(repo: Path) -> None:
     link(repo / "node_modules/helper/test/node_modules/@demo", "../../../../node_modules/@demo")
 
 
+def _workspace_bins_both_unnormalisable_beside_drift(repo: Path) -> None:
+    # Both sides name `.helper` (which this check does not normalise); only the manifest names `runner`.
+    path = repo / "packages/b/package.json"
+    manifest = json.loads(path.read_text())
+    manifest["bin"] = {".helper": "dist/help.js", "runner": "dist/runner.js"}
+    write(path, jtext(manifest))
+    git(repo, "commit", "-q", "-am", "b names two bins")
+    relock(repo, lambda packages: packages["packages/b"].update({"bin": {".helper": "dist/help.js"}}))
+    shutil.rmtree(repo / "node_modules/x")
+    install_package(repo, "node_modules/x", {"version": "1.4.1"})
+
+
 ROUND_14 = {
     "fixture-behind-a-subdirectory-manifest": (_fixture_behind_a_subdirectory_manifest, "shadow_entry"),
     "fixture-file-named-after-a-locked-package": (_fixture_file_named_after_a_locked_package, "shadow_entry"),
     "fixture-root-linked-to-the-root-install": (_fixture_root_linked_to_the_root_install, "shadow_entry"),
     "fixture-root-linked-to-unlocked-names": (_fixture_root_linked_to_unlocked_names, "shadow_entry"),
     "fixture-scope-linked-elsewhere": (_fixture_scope_linked_elsewhere, "shadow_entry"),
+    "workspace-bins-both-unnormalisable-beside-drift": (
+        _workspace_bins_both_unnormalisable_beside_drift, "bin_declaration_mismatch",
+    ),
 }
 
 
