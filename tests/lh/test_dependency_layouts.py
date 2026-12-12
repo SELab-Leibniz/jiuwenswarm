@@ -1758,7 +1758,7 @@ def test_a_fixture_holding_a_name_only_a_snapshot_uses_is_refused(tmp_path):
     record = capture(repo, tmp_path)
 
     assert (record["status"], record["reason_code"]) == ("rejected", "shadow_entry"), record
-    assert not decision.routes, decision
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", "shadow_entry", False), decision
 
 
 NORMALISED_RECURSIVE_BINS = {
