@@ -1539,7 +1539,8 @@ def _qualify_npm_layout(
         plan = npm_plan(
             workspace, locked, record, manifests, blobs, paths, strict=strict, is_private=_is_private,
         )
-    except OSError as exc:
+    except (OSError, TypeError, AttributeError, KeyError, ValueError, RecursionError) as exc:
+        # A lock or manifest of an unexpected shape keeps LH: never an exception out of the check.
         _note(findings, _Skip(f"cannot inspect the installed npm tree: {exc}", code="read_failed"))
         return tuple(sorted(paths)), None, strict
     # The root and nested install records were compared already: their drift counts too.
@@ -1692,7 +1693,8 @@ def _qualify_pnpm_no_root(
     manifests, blobs = read_manifests
     try:
         plan = pnpm_no_root_plan(workspace, lock, modules, manifests, blobs, paths, is_private=_is_private)
-    except OSError as exc:
+    except (OSError, TypeError, AttributeError, KeyError, ValueError, RecursionError) as exc:
+        # A lock or manifest of an unexpected shape keeps LH: never an exception out of the check.
         _note(findings, _Skip(f"cannot inspect the installed pnpm tree: {exc}", code="read_failed"))
         return tuple(sorted(paths)), None
     _note_all(findings, _consequences_judged(_plan_problems(plan, strict=True), findings))

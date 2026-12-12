@@ -1856,6 +1856,23 @@ def test_an_empty_bin_map_is_dropped_before_directories_bin_as_npm_does(tmp_path
     assert record["status"] == "ready", record
 
 
+def test_a_snapshot_field_that_is_no_map_is_a_finding_not_an_exception(tmp_path):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    lock = PNPM_LOCK.replace(
+        "  tiny@1.2.0: {}\n",
+        "  tiny@1.2.0: {}\n\n  unused@1.0.0:\n    optionalDependencies: true\n",
+    ).replace("  tiny@1.2.0:\n    resolution", "  unused@1.0.0:\n    resolution: {integrity: sha512-dW51c2Vk}\n\n  tiny@1.2.0:\n    resolution")
+    write(repo / "pnpm-lock.yaml", lock)
+    write(repo / STORE / "lock.yaml", lock)
+    git(repo, "commit", "-q", "-am", "a malformed snapshot")
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "lock_invalid"), record
+    assert (decision.reason_code, decision.routes) == ("lock_invalid", False), decision
+
+
 def test_pnpm_keeps_an_empty_bin_map_and_reads_no_directory(tmp_path):
     # @pnpm/package-bins reads directories.bin only for a falsy bin: `{}` gives tiny no command, no shim.
     repo = build_pnpm_no_root(tmp_path / "repo")

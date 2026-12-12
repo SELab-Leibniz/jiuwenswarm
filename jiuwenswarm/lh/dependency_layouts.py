@@ -1308,7 +1308,20 @@ def pnpm_no_root_plan(
         if name is None or not isinstance(value, dict):
             plan.fail("lock_invalid", f"malformed pnpm importer: {key!r}")
             return plan
+        if any(not isinstance(value.get(field_name), (dict, type(None))) for field_name in _PNPM_FIELDS):
+            plan.fail("lock_invalid", f"malformed pnpm importer dependencies: {key!r}")
+            return plan
         importers[name] = value
+    for dep_path, snapshot in snapshots.items():
+        if snapshot is not None and (
+            not isinstance(snapshot, dict)
+            or any(
+                not isinstance(snapshot.get(field_name), (dict, type(None)))
+                for field_name in ("dependencies", "optionalDependencies")
+            )
+        ):
+            plan.fail("lock_invalid", f"malformed pnpm snapshot: {str(dep_path)[:120]}")
+            return plan
     if "" in importers:
         plan.fail("pnpm_root_importer", "the pnpm lock has a root importer but no tracked root package.json")
 

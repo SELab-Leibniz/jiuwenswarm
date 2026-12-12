@@ -181,10 +181,10 @@
       "sha256": "9fd9de1aa4fac53efd2c0f10c726267a3620f2e607dc4904fbc7fcf11a2e768f"
     },
     "jiuwenswarm/lh/dependency_environment.py": {
-      "sha256": "f5c772d2dd93facf89413a66c666c7fd0822d34d9d07a917dae3391a732c7c33"
+      "sha256": "4f9b8b19a459415a77d4db3bfe22132ab50b42fb7d11248ca47f729157ac519f"
     },
     "jiuwenswarm/lh/dependency_layouts.py": {
-      "sha256": "d00eb7351e8a3597232d401d5aec09e55c12146e68eacc12e3e289e38cf5e537"
+      "sha256": "5e83873ab491c1af6cb7d7778080e71172654f9feee1dcad696df1a57c39b4da"
     },
     "jiuwenswarm/lh/early_acceptance_audit.py": {
       "sha256": "03d4a1d7c70d6883f23cc7bc49b7f5cd333a09efe7eca703051ffdc05ac9b95e",
