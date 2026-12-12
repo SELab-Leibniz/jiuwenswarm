@@ -620,3 +620,32 @@ def test_a_put_back_that_reports_success_is_still_confirmed(tmp_path, monkeypatc
     assert rows["edit"].get("dependency_prerequisite") is None, rows["edit"]
     assert not marker.exists()
     assert rows["next"]["dependency_prerequisite"]["kind"] == "dependency_integrity", rows["next"]
+
+
+def test_a_candidate_root_between_a_workspace_command_and_its_package_blocks_the_hand_over(tmp_path):
+    """Review round 15: a command below its package searches the directories between them first."""
+    from dependency_layout_support import pnpm_shim, write as write_file
+
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    core = json.loads((repo / "packages/core/package.json").read_text())
+    core["directories"] = {"bin": "./tools/bin"}
+    write_file(repo / "packages/core/package.json", json.dumps(core, indent=2) + "\n")
+    write_file(repo / "packages/core/tools/bin/sub/core-cli", "#!/usr/bin/env node\nrequire('tiny');\n", 0o755)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "core ships a command below tools/bin/sub")
+    write_file(
+        repo / "packages/cli/node_modules/.bin/core-cli", pnpm_shim("../@demo/core/tools/bin/sub/core-cli"), 0o755,
+    )
+    record = captured(repo, tmp_path)
+    # The candidate adds a tiny of its own where the command looks before packages/core/node_modules.
+    write_file(repo / "packages/core/tools/node_modules/tiny.js", "module.exports = 'candidate';\n")
+    git(repo, "add", "-f", "packages/core/tools/node_modules/tiny.js")
+    git(repo, "commit", "-q", "-m", "the candidate's own tiny")
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+
+    (row,) = run_wrapper(tmp_path, checkout, candidate, [derived("bare", "true")], handed(record))
+
+    assert (row["dependency_handoff"]["status"], row["dependency_handoff"]["state"]) == (
+        "skipped", "candidate_resolution_root",
+    ), row["dependency_handoff"]

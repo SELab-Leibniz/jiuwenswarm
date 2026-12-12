@@ -837,6 +837,67 @@ def resolution_roots(manifest: dict | None) -> set[str] | None:
     return found
 
 
+_LINK_HOPS = 32
+
+
+def command_resolution_roots(root: str, manifest: dict | None) -> set[str]:
+    """Outer ``node_modules`` a handed workspace command searches before its own package's.
+
+    A command file below its package (``tools/bin/sub/cli``) looks up from its
+    own directory: ``tools/bin/sub/node_modules``, ``tools/bin/node_modules``
+    and ``tools/node_modules`` answer before the package's ``node_modules``,
+    where the captured edges of that importer start. Taken before the copy is
+    placed: a path through a captured link (``packages/cli/node_modules/@demo/
+    core``) is read through the link's recorded target, the rest from the sealed
+    candidate's real paths, as the commands will run.
+    """
+    if not _manifest_is_v2(manifest):
+        return set()
+    links = sorted(
+        (
+            (str(item["path"]), str(item["target"]))
+            for item in manifest.get("expected", ())
+            if "link" in item and isinstance(item.get("path"), str) and isinstance(item.get("target"), str)
+        ),
+        key=lambda pair: -len(pair[0]),
+    )
+
+    def through_links(path: str) -> str:
+        for _ in range(_LINK_HOPS):
+            for link, target in links:
+                if path == link or path.startswith(link + "/"):
+                    path = target + path[len(link) :]
+                    break
+            else:
+                return path
+        return path
+
+    real_root = os.path.realpath(root)
+    real_roots = [_strict_path(os.path.join(root, str(item))) for item in manifest.get("roots", ())]
+    found: set[str] = set()
+    for item in manifest.get("expected", ()):
+        if item.get("bin") not in ("link", "shim"):
+            continue
+        resolved = _strict_path(os.path.join(root, through_links(str(item.get("file")))))
+        provider = _strict_path(os.path.join(root, through_links(str(item.get("package")))))
+        if resolved is None or provider is None:
+            continue
+        if any(base is not None and os.path.commonpath([resolved, base]) == base for base in real_roots):
+            continue
+        if os.path.commonpath([resolved, provider]) != provider or os.path.commonpath([provider, real_root]) != real_root:
+            # Not the provider's own file: the expected-layout check refuses it.
+            continue
+        package = os.path.relpath(provider, real_root).replace(os.sep, "/")
+        own = "node_modules" if package == "." else package + "/node_modules"
+        directory = os.path.relpath(os.path.dirname(resolved), real_root).replace(os.sep, "/")
+        for searched in lookup_directories("" if directory == "." else directory):
+            if searched == own:
+                break
+            if "node_modules" not in searched.split("/")[:-1]:
+                found.add(searched)
+    return found
+
+
 def _outer_state(info: os.stat_result, path: str) -> tuple:
     """The identity of one entry below an outer root.
 
@@ -1325,6 +1386,8 @@ def _receive_dependencies(
     others = sorted(item for item in outer.initial_roots if item not in roots)
     if others:
         searched = resolution_roots(manifest)
+        if searched is not None:
+            searched |= command_resolution_roots(root, manifest)
         blocked = next((item for item in others if searched is None or item in searched), None)
     try:
         handoff = _hand_over(dependency_input, root, manifest, blocked=blocked)
