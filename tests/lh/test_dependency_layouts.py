@@ -1783,3 +1783,43 @@ def test_directories_bin_is_walked_as_npm_walks_it(tmp_path, shape):
 
     assert decision.status == "supported", decision
     assert record["status"] == "ready", record
+
+
+# -- review round 15 -------------------------------------------------------------------------------
+
+
+def _fixture_root_dangling_at_capture(repo: Path) -> None:
+    # Nothing is there when the capture looks; whatever later appears at vendor/ answers from test/.
+    _set_manifest(repo, "node_modules/helper", main="index.js")
+    write(repo / "node_modules/helper/index.js", "module.exports = require('./test/use');\n")
+    write(repo / "node_modules/helper/test/use.js", "module.exports = require('runner');\n")
+    link(repo / "node_modules/helper/test/node_modules", "../../../vendor")
+
+
+def _fixture_behind_a_linked_subdirectory_manifest(repo: Path) -> None:
+    # require('./lib') reads lib/package.json, a link to entry.json whose main leads into test/.
+    _set_manifest(repo, "node_modules/helper", main="index.js")
+    write(repo / "node_modules/helper/index.js", "module.exports = require('./lib');\n")
+    write(repo / "node_modules/helper/entry.json", jtext({"main": "../test/use.js"}))
+    link(repo / "node_modules/helper/lib/package.json", "../entry.json")
+    write(repo / "node_modules/helper/test/use.js", "module.exports = require('fixture-only');\n")
+    install_package(repo, "node_modules/helper/test/node_modules/fixture-only", {"version": "9.9.9"})
+
+
+ROUND_15 = {
+    "fixture-root-dangling-at-capture": (_fixture_root_dangling_at_capture, "shadow_entry"),
+    "fixture-behind-a-linked-subdirectory-manifest": (_fixture_behind_a_linked_subdirectory_manifest, "shadow_entry"),
+}
+
+
+@pytest.mark.parametrize("tree", sorted(ROUND_15))
+def test_round_15_counterexamples_are_refused_without_routing(tmp_path, tree):
+    change, code = ROUND_15[tree]
+    repo = build_npm_workspace(tmp_path / "repo")
+    change(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", code), record
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", code, False), decision

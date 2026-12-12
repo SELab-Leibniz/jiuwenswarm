@@ -461,13 +461,17 @@ def _nested_roots(workspace: str, package: str) -> list[str]:
     below ``lib/`` would answer before the package's locked dependencies.
     """
     found: list[str] = []
-    for directory, names, _files in os.walk(os.path.join(workspace, package), followlinks=False):
+    for directory, names, files in os.walk(os.path.join(workspace, package), followlinks=False):
         relative = os.path.relpath(directory, workspace).replace(os.sep, "/")
         for name in list(names):
             if name == "node_modules":
                 if relative != package:
                     found.append(f"{relative}/{name}")
                 names.remove(name)
+        if relative != package and "node_modules" in files and os.path.islink(os.path.join(directory, "node_modules")):
+            # A link that leads nowhere yet (os.walk lists it with the files): whatever
+            # appears at its target later answers from the files beside it.
+            found.append(f"{relative}/node_modules")
     return found
 
 
@@ -567,7 +571,9 @@ def _imports_directory(workspace: str, package: str, top: str, inner: str = "") 
                 except OSError:
                     return True
                 if not stat.S_ISREG(info.st_mode):
-                    continue
+                    # Node reads a linked manifest through its link: where its entries lead
+                    # is not told by this tree without following it.
+                    return True
                 if files > _SCAN_FILES or info.st_size > _MANIFEST_BOUND:
                     return True
                 data = read_bounded(path, _MANIFEST_BOUND)
