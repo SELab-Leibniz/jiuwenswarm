@@ -102,6 +102,23 @@ def bounded_result(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def fallback_locations(graph: Any, task: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Normalize the deterministic fallback one row at a time.
+
+    The fallback runs after localization already failed. A row the graph
+    cannot pin to one unit is dropped (and reported) instead of raising out
+    of the error path and ending the whole run.
+    """
+    rows: list[dict[str, Any]] = []
+    dropped: list[str] = []
+    for candidate in graph.fallback(task):
+        try:
+            rows.extend(graph.normalize([candidate]))
+        except ValueError as exc:
+            dropped.append(f"{candidate.get('file_path')}:{candidate.get('symbol')}: {exc}"[:300])
+    return rows, dropped
+
+
 async def localize_suite(plugin: Any, context: Any, task: str, s0_identity: str, *,
                          cutoff_at_unix: float | None = None, clock: Callable[[], float] = time.time) -> dict[str, Any]:
     """Model calls remain admitted coding-agent calls; the shared host runs queries."""
@@ -291,9 +308,9 @@ async def localize_suite(plugin: Any, context: Any, task: str, s0_identity: str,
             }
         )
         if graph is not None:
-            fallback = graph.fallback(task)
-            rows = graph.normalize(fallback)
-            trace.append({"event": "deterministic-graph-fallback", "reason": reason, "locations": rows})
+            rows, dropped = fallback_locations(graph, task)
+            trace.append({"event": "deterministic-graph-fallback", "reason": reason, "locations": rows,
+                          **({"dropped": dropped} if dropped else {})})
     except SideCallIntegrityError:
         trace.append({"event": "search-aborted", "reason": "SideCallIntegrityError"})
         raise
@@ -307,9 +324,9 @@ async def localize_suite(plugin: Any, context: Any, task: str, s0_identity: str,
         status, mode, reason = "degraded", "deterministic-graph-fallback", type(exc).__name__
         trace.append({"event": "search-degraded", "reason": reason, "detail": str(exc)[:1500]})
         if graph is not None:
-            fallback = graph.fallback(task)
-            rows = graph.normalize(fallback)
-            trace.append({"event": "deterministic-graph-fallback", "reason": reason, "locations": rows})
+            rows, dropped = fallback_locations(graph, task)
+            trace.append({"event": "deterministic-graph-fallback", "reason": reason, "locations": rows,
+                          **({"dropped": dropped} if dropped else {})})
     finally:
         stop.set()
         # A cancelled/refused search leaves an explicit partial trace, never an

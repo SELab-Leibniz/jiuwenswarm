@@ -523,8 +523,12 @@ class RepositoryGraph:
             path, symbol = row.get("file_path"), row.get("symbol", row.get("function_name", ""))
             if not isinstance(path, str) or path not in self.files or not isinstance(symbol, str):
                 raise ValueError("location does not name an indexed file")
-            matches = (
-                [u for u in self.by_file[path] if symbol in {u.symbol, u.symbol.rsplit(".", 1)[-1]}] if symbol else []
+            # An exact qualified symbol names one unit even when a method of the
+            # same short name exists (``binding`` beside ``Exchange.binding``);
+            # the short name is only a convenience when nothing matches exactly.
+            exact = [u for u in self.by_file[path] if u.symbol == symbol] if symbol else []
+            matches = exact or (
+                [u for u in self.by_file[path] if symbol == u.symbol.rsplit(".", 1)[-1]] if symbol else []
             )
             if symbol and len(matches) != 1:
                 raise ValueError("location symbol is missing or ambiguous")

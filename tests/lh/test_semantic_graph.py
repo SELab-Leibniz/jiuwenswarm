@@ -276,3 +276,71 @@ async def test_actual_shared_suite_graph_reaches_plan_p1_and_seals_resume_eviden
         "bound graph localization evidence changed"
         in json.loads(changed.selection.read_text())["internal_failure"]["detail"]
     )
+
+
+def kombu_like_files(root: Path) -> None:
+    """A module-level function beside a method of the same short name (kombu/entity.py)."""
+    files = {
+        "app/__init__.py": "",
+        "app/entity.py": (
+            "def binding(exchange, routing_key=''):\n    return (exchange, routing_key)\n\n\n"
+            "class Exchange:\n    def binding(self, routing_key=''):\n        return binding(self, routing_key)\n"
+        ),
+        "tests/test_entity.py": "from app.entity import binding\n\ndef test_binding():\n    assert binding('x')\n",
+    }
+    for path, text in files.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+
+def test_an_exact_symbol_is_not_ambiguous_beside_a_same_named_method(tmp_path):
+    kombu_like_files(tmp_path)
+    graph = RepositoryGraph(tmp_path)
+    module_level = graph.normalize([{"file_path": "app/entity.py", "symbol": "binding"}])
+    assert module_level[0]["symbol"] == "binding"
+    method = graph.normalize([{"file_path": "app/entity.py", "symbol": "Exchange.binding"}])
+    assert method[0]["symbol"] == "Exchange.binding"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_search_falls_back_without_crashing_on_a_shared_short_name(tmp_path, monkeypatch):
+    root = tmp_path / "view"
+    kombu_like_files(root)
+    context = SimpleNamespace(
+        snapshot=SimpleNamespace(roots=[SimpleNamespace(view_root=str(root))]), session_dir=tmp_path / "output"
+    )
+
+    async def investigate(*args, **kwargs):
+        return "not json"
+
+    value = SimpleNamespace(investigate=investigate, artifacts=SimpleNamespace(exhausted=TimeoutError))
+    result = await localize_suite(value, context, "Fix binding in entity exchange", "frozen-fixture")
+    assert result["status"] == "degraded" and result["mode"] == "deterministic-graph-fallback"
+    assert any(row["file_path"] == "app/entity.py" for row in result["locations"])
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_row_the_graph_cannot_pin_is_dropped_not_raised(tmp_path, monkeypatch):
+    root = tmp_path / "view"
+    graph_files(root)
+    context = SimpleNamespace(
+        snapshot=SimpleNamespace(roots=[SimpleNamespace(view_root=str(root))]), session_dir=tmp_path / "output"
+    )
+
+    async def investigate(*args, **kwargs):
+        return "not json"
+
+    original = RepositoryGraph.fallback
+
+    def with_unpinnable(self, task):
+        return [{"file_path": "app/storage.py", "symbol": "no_such_symbol", "reason": "x", "confidence": "low"},
+                *original(self, task)]
+
+    monkeypatch.setattr(RepositoryGraph, "fallback", with_unpinnable)
+    value = SimpleNamespace(investigate=investigate, artifacts=SimpleNamespace(exhausted=TimeoutError))
+    result = await localize_suite(value, context, "Fix commit_record callers", "frozen-fixture")
+    assert result["status"] == "degraded"
+    assert all(row["symbol"] != "no_such_symbol" for row in result["locations"])
+    trace = next((tmp_path / "output").rglob("localization-trace.jsonl")).read_text()
+    assert "no_such_symbol" in trace and '"dropped"' in trace
