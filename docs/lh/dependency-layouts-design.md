@@ -140,6 +140,35 @@
 13. **验收资格（非阻塞 4）。** 测试汇总只计已执行（passed、failed）的测试；全部 skipped、todo、pending 判 `no_tests_executed`。变异
     `executed-tests`。
 
+**E. `f657bb39` 真实镜像结果带出的三处判定（待复审）。** quill、happy-dom ×2 在真实树上 `ready`、预检 `supported`；meriyah、ink-grid、
+testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另三题：
+
+14. **delegation 的根目录 lock。** 真实镜像的根目录也入库了 `package.json` 和 `package-lock.json`（只声明根自己的开发依赖），rev 11 的
+    独立多根判据要求根目录没有任何 npm lock，于是落入 `unsafe` / `npm_unrecognised_roots` 不路由。改为：根目录可以有一个 npm lock，
+    只要它的 `packages` 中没有任何位置、源码条目或 workspace link 落在某个子项目 `P` 之内（这样的 lock 不使任何 `P` 成为根的 workspace，
+    第 4 轮复审 2 的「适用域」划分不变）；读不出或解析不了时按原规则不算独立。点名子项目的根 lock 仍落入 `npm_unrecognised_roots`
+    （用例 `test_a_root_lock_that_claims_a_subproject_is_not_independent`）。独立多根仍只做通用安全检查，通用检查现在包含根内链接
+    （第 11 条）。用例 `test_the_real_delegation_shape_is_an_independent_multi_root_layout`，变异 `independent-root-lock`、
+    `independent-claimed`。
+15. **eicrud：偏离的后果按偏离判。** 真实树有 80 处安装偏离，同时有 `.bin` 指向偏离后的版本等由偏离引起的发现，预检取了更高优先级的
+    不可路由 `bin_link_mismatch`。规则：在 npm workspace 域（规则 B）里，只要捕获计划或根/子根安装记录的比对中出现 `install_drift`，
+    计划内由安装状态推出的发现——`bin_link_mismatch`、`bin_missing`、`bin_not_executable`、`shadow_entry`、`workspace_link_mismatch`——
+    一律按 `install_drift` 判定（原因文本保留原发现并注明「随安装偏离而来」）。**不折叠**的：计划之外的全部安全检查（根内链接离开工作区
+    或为绝对路径、根下有入库文件、根不是真实目录、忽略规则来源、包管理器标记）、上限与读取失败（`resource`、`inspection_failed`，
+    优先级本就更高）、以及与磁盘无关的 lock/声明不一致（`lock_declaration_mismatch`、`lock_incomplete`、`lock_invalid`）。为什么安全：
+    路由去的普通模式直接使用镜像里原地的安装，不复制、不交接、不监控，这些发现所防的「把错误的工具交给检查」不会发生；它们本身就是
+    安装偏离的证据，路由与否只决定用哪种模式运行，捕获照旧拒绝。没有偏离时这些发现仍是不可路由的 `unsafe`（第 4、5 轮复审的
+    `.bin` 反例在没有偏离的树上仍拒绝且不路由）。根内绝对链接与偏离并存时仍以 `absolute_link` 不路由
+    （用例 `test_a_link_leaving_the_workspace_still_outranks_the_drift_it_comes_with`）。用例
+    `test_a_drifted_workspace_routes_as_install_drift_even_when_its_bin_follows_the_drift`，变异 `drift-consequences`。
+16. **optique：预检与捕获用同一个判定。** 捕获原先抛出第一个发现（绝对 `NODE_PATH`，可路由），预检按优先级取了不可路由的
+    `bin_link_mismatch`。原因有二：①同一命令有多个直接依赖提供时（pnpm 只链接其中一个），rev 11 要求恰好一个提供者；改为 shim 运行的
+    文件逐字等于其中任一提供者的 bin 文件即接受，并按所选提供者核对归属（与第 6 条 npm 的规则相同，用例
+    `test_one_of_several_pnpm_providers_may_own_a_shim`）；②捕获改为在同一组发现上按决策表的优先级取第一项（与预检相同的 `_rank`），
+    不再取发现顺序中的第一项（用例 `test_the_capture_reports_the_finding_the_decision_table_ranks_first`）。真实形态（每个 shim 都有绝对
+    `NODE_PATH`、一个命令两个提供者）在预检与捕获中都得到可路由的 `unsupported_layout` / `pnpm_shim_absolute_node_path`（用例
+    `test_optique_shaped_shims_route_the_same_way_in_the_preflight_and_the_capture`）。变异 `capture-ranked`、`pnpm-provider-choice`。
+
 尚未处理的非阻塞项：P6 中根目录带斜杠与不带斜杠查询的统一、旧布局中已声明但磁盘缺失的 workspace link 的专门用例、v1 writer identity
 兼容测试（非阻塞 5）；正文 §3.3/§3.4 与验收表尚未逐条并入本节（非阻塞 6，本节即当前语义）；真实镜像最终验收（非阻塞 7）。
 

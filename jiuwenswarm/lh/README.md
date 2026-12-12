@@ -343,7 +343,9 @@ mtime）。每条派生检查结束时及下一条派生检查开始前逐项比
 预检跑完全部检查后按固定优先级汇总：`not_applicable` > 参数校验失败 > `inspection_failed` > `resource` >
 不可路由的 `unsafe` > 可路由的 `unsafe`（`install_drift` > `nested_install_record` > `root_not_ignored`） >
 `unsupported_layout` > `supported`。`install_drift`、`nested_install_record` 只在 npm workspace 域里判定；
-多个独立 npm 子项目只做通用安全检查。
+在该域里有安装偏离时，由偏离引起的 `.bin`、遮蔽与 workspace 链接发现按 `install_drift` 判定，计划外的安全检查、上限与读取
+失败不受影响。多个独立 npm 子项目（根目录可以有一个不涉及任何子项目的 npm lock）只做通用安全检查。正式捕获在同一组发现上
+按同一优先级给出原因。
 
 进入布局检查之前，先对选项副本执行控制器完整的 `BenchmarkArguments` / `BenchConfig` 校验（不建目录、不写任务文件）。
 预检读的是调用方 HEAD，而 LH 实际从工作区副本新建的 S0 出发，所以可能路由的结论还要证明两边一致，否则判为

@@ -517,8 +517,12 @@ All checks run before the findings are summarised by a fixed priority:
 non-routing `unsafe` > routing `unsafe` (`install_drift` >
 `nested_install_record` > `root_not_ignored`) > `unsupported_layout` >
 `supported`. `install_drift` and `nested_install_record` are judged only in
-the npm workspace domain; independent npm subprojects get only the common
-safety checks.
+the npm workspace domain; there, once the install differs from the lock, the
+`.bin`, shadow and workspace-link findings that follow from it are judged as
+`install_drift`, while safety checks outside the plan, bounds and read failures
+keep their own rank. Independent npm subprojects (beside, at most, a root npm
+lock that names none of them) get only the common safety checks. The capture
+gives the same set of findings the same reason, by the same priority.
 
 Before the layout is inspected, the controller's full `BenchmarkArguments` /
 `BenchConfig` contract runs on a copy of the options (no directory created, no
