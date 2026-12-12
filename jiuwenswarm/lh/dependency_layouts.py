@@ -382,7 +382,7 @@ def _installed_manifest(workspace: str, location: str, plan: "Plan", *, enforce:
     data = read_bounded(path, _MANIFEST_BOUND)
     try:
         value = json.loads(data) if data is not None else None
-    except ValueError:
+    except (ValueError, RecursionError):
         value = None
     if not isinstance(value, dict):
         enforce("read_failed", f"installed package.json cannot be read: {location}")
@@ -430,6 +430,18 @@ def _entry_targets(manifest: dict) -> list[str]:
     return found
 
 
+# Node's built-in modules: a bare ``require`` of one never reaches a node_modules, so a
+# fixture package of that name (resolve's ``test/shadowed_core/node_modules/util``)
+# displaces nothing.
+_NODE_BUILTINS = frozenset(
+    {
+        "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto",
+        "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https",
+        "inspector", "module", "net", "os", "path", "perf_hooks", "process", "punycode", "querystring",
+        "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls", "trace_events", "tty",
+        "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
+    }
+)
 # The directory names a package publishes its tests and fixtures under.
 _TEST_DIRECTORIES = frozenset({"test", "tests", "__tests__", "spec", "specs", "fixtures", "__fixtures__"})
 _SOURCE_SUFFIXES = (".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx", ".json", ".node")
@@ -471,7 +483,44 @@ def _imports_directory(workspace: str, package: str, top: str) -> bool:
     return False
 
 
-def _fixture_root(workspace: str, package: str, nested: str, locations: list[str] | tuple[str, ...]) -> bool:
+def _fixture_children(workspace: str, nested: str) -> list[str]:
+    """The package names a fixture ``node_modules`` holds (``name`` or ``@scope/name``)."""
+    found: list[str] = []
+    for name in _listing(workspace, nested) if _kind(workspace, nested) == "dir" else []:
+        if name.startswith("."):
+            continue
+        if name.startswith("@") and _kind(workspace, f"{nested}/{name}") == "dir":
+            found.extend(f"{name}/{member}" for member in _listing(workspace, f"{nested}/{name}"))
+        else:
+            found.append(name)
+    return found
+
+
+def _reaches_into(workspace: str, package: str, top: str) -> bool:
+    """Whether any link of the package outside ``top`` really resolves into it (an entry included)."""
+    base = os.path.join(workspace, package)
+    inside = _strict(os.path.join(base, top))
+    if inside is None:
+        return True
+    for directory, names, filenames in os.walk(base, followlinks=False):
+        if os.path.relpath(directory, base) == ".":
+            names[:] = [name for name in names if name not in ("node_modules", top)]
+        for name in (*names, *filenames):
+            path = os.path.join(directory, name)
+            if os.path.islink(path):
+                resolved = _strict(path)
+                if resolved is None or _within(resolved, inside):
+                    return True
+    return False
+
+
+def _fixture_root(
+    workspace: str,
+    package: str,
+    nested: str,
+    locations: list[str] | tuple[str, ...],
+    names: set[str] | frozenset[str] = frozenset(),
+) -> bool:
     """Whether a ``node_modules`` inside a package below one of its subdirectories is only a fixture.
 
     Node searches from a file's own directory upwards, so ``D/node_modules``
@@ -484,11 +533,15 @@ def _fixture_root(workspace: str, package: str, nested: str, locations: list[str
     subtree = nested[: -len("/node_modules")]
     if any(location == subtree or location.startswith(subtree + "/") for location in locations):
         return False
+    if any(name in names and name not in _NODE_BUILTINS for name in _fixture_children(workspace, nested)):
+        # A locked package name inside a fixture would displace the locked version for
+        # whatever reaches the fixture's directory, however that code was reached.
+        return False
     path = os.path.join(workspace, package, "package.json")
     data = read_bounded(path, _MANIFEST_BOUND)
     try:
         manifest = json.loads(data) if data is not None else None
-    except ValueError:
+    except (ValueError, RecursionError):
         manifest = None
     if not isinstance(manifest, dict):
         return False
@@ -505,6 +558,8 @@ def _fixture_root(workspace: str, package: str, nested: str, locations: list[str
                 return False
         elif target == inner or target.startswith(inner + "/") or target == top or target.startswith(top + "/"):
             return False
+    if _reaches_into(workspace, package, top):
+        return False
     return not _imports_directory(workspace, package, top)
 
 
@@ -628,6 +683,7 @@ def _walk_npm_root(
     locked: tuple[str, ...] = (),
 ) -> None:
     """P3, disk to table: every entry below one npm root, by its install location."""
+    names = {package_name_of(location) for location in locked if "node_modules" in location.split("/")}
 
     def modules(directory: str) -> None:
         for name in _listing(workspace, directory):
@@ -670,7 +726,7 @@ def _walk_npm_root(
         if kind != "dir":
             return
         for nested in _nested_roots(workspace, location):
-            if _fixture_root(workspace, location, nested, locked):
+            if _fixture_root(workspace, location, nested, locked, names):
                 # A published test fixture: nothing the package or the lock runs is below it.
                 plan.warn("nested_fixture_node_modules", f"a fixture node_modules inside a package: {nested}")
                 continue
@@ -742,6 +798,10 @@ def npm_plan(
             # The source version is checked on its own, whatever edge reaches the package.
             if "version" in entry and entry["version"] != declared.get("version"):
                 plan.drift("lock_declaration_mismatch", f"workspace version differs between the lock and package.json: {key}")
+            name = str(declared.get("name") or "")
+            if _bins(entry.get("bin"), name) != _bins(declared.get("bin"), name):
+                # Both are tracked: a declaration error, never one that follows from the install.
+                plan.drift("bin_declaration_mismatch", f"the lock and the tracked package.json declare different bins: {key}")
             if strict:
                 member = f"node_modules/{declared.get('name')}"
                 if (locked.get(member) or {}).get("resolved") != key or (locked.get(member) or {}).get("link") is not True:
@@ -772,6 +832,11 @@ def npm_plan(
         if not isinstance(resolved, str) or resolved not in sources:
             plan.fail("workspace_declaration_mismatch", f"workspace link names no workspace package: {key}")
             continue
+        manifest = manifests.get(resolved)
+        if manifest is None or resolved not in blobs or manifest.get("name") != package_name_of(key):
+            # Decided by the lock and the tracked manifests alone, whatever the disk holds.
+            plan.fail("workspace_declaration_mismatch", f"workspace link target is not the named tracked package: {key}")
+            continue
         if kind is None:
             plan.drift("install_drift", f"workspace link the lock declares is not installed: {key}")
             continue
@@ -783,10 +848,6 @@ def npm_plan(
             or not _really_at(base, key, resolved)
         ):
             plan.fail("workspace_link_mismatch", f"workspace link does not resolve where the lock says: {key}")
-            continue
-        manifest = manifests.get(resolved)
-        if manifest is None or resolved not in blobs or manifest.get("name") != package_name_of(key):
-            plan.fail("workspace_declaration_mismatch", f"workspace link target is not the named tracked package: {key}")
             continue
         plan.expected.append(
             {"path": key, "link": "workspace", "readlink": literal, "target": resolved, "manifest_blob": blobs[resolved]}
@@ -928,7 +989,9 @@ def npm_plan(
                 plan.drift("bin_link_mismatch", f"malformed bin map: {location}")
                 continue
             if own != bins:
-                plan.drift("bin_link_mismatch", f"the lock and the package declare different bins: {location}")
+                if not linked:
+                    # The installed package.json against the lock: a difference of the install.
+                    plan.drift("bin_link_mismatch", f"the lock and the package declare different bins: {location}")
                 bins = {**bins, **own}
             for command, path in bins.items():
                 providers.setdefault(command, []).append((location, path, linked))
@@ -1110,6 +1173,12 @@ def pnpm_no_root_plan(
     on_disk = {name for name in _listing(base, store) if not is_private(name)}
     for name in sorted(on_disk - set(directories.values()) - {"lock.yaml", "node_modules"}):
         plan.fail("pnpm_store_mismatch", f"store directory is not in the lock: {store}/{name}")
+    locked_names = {str(_DEP_PATH.fullmatch(dep_path)["name"]) for dep_path in directories} | {
+        str(name)
+        for entry in importers.values()
+        for field_name in _PNPM_FIELDS
+        for name in (entry.get(field_name) or {})
+    }
     installed = set()
     for dep_path, directory in directories.items():
         if directory not in on_disk:
@@ -1306,7 +1375,7 @@ def pnpm_no_root_plan(
             continue
         plan.expected.append({"path": location, "package": found["name"], "version": found["version"]})
         for nested in _nested_roots(base, location):
-            if _fixture_root(base, location, nested, ()):
+            if _fixture_root(base, location, nested, (), locked_names):
                 plan.warn("nested_fixture_node_modules", f"a fixture node_modules inside a package: {nested}")
                 continue
             plan.fail("shadow_entry", f"a node_modules no lock entry names: {nested}")
@@ -1359,6 +1428,10 @@ def pnpm_no_root_plan(
 
     # The hoisted layer .modules.yaml records, private only: the root stays a pure store.
     hoist_holder = f"{store}/node_modules"
+    if _kind(base, hoist_holder) not in (None, "dir"):
+        # Nothing below a linked hoisted layer is looked at: that would read outside the tree.
+        plan.fail("store_not_pure", f"the hoisted layer is not a real directory: {hoist_holder}")
+        hoisted = {}
     hoist_allowed: set[str] = set()
     hoist_providers: dict[str, tuple[str, str, bool]] = {}
     for dep_path, aliases in sorted(hoisted.items()):
@@ -1373,7 +1446,7 @@ def pnpm_no_root_plan(
             hoist_allowed.add(str(alias))
             if expect_link(f"{hoist_holder}/{alias}", package_location(dep_path), "store", required=True):
                 hoist_providers[str(alias)] = (f"{hoist_holder}/{alias}", package_location(dep_path), False)
-    if _kind(base, hoist_holder) is not None:
+    if _kind(base, hoist_holder) == "dir":
         holder_children(hoist_holder, hoist_allowed)
         if _kind(base, f"{hoist_holder}/.bin") is not None:
             shims(f"{hoist_holder}/.bin", hoist_providers)
@@ -1452,6 +1525,16 @@ def pnpm_no_root_plan(
                         plan.fail("pnpm_store_mismatch", f"a link names an absent store package: {location}")
                     if present:
                         providers[name] = (location, package_location(resolved[0]), False)
+                if not present and not required_edge:
+                    # An absent optional dependency must not be answered further up the lookup.
+                    for directory in lookup_directories(importer):
+                        candidate = f"{directory}/{name}"
+                        if candidate != location and os.path.lexists(os.path.join(base, candidate)):
+                            plan.fail(
+                                "pnpm_store_mismatch",
+                                f"an absent optional dependency resolves to another copy: {location} -> {candidate}",
+                            )
+                            break
                 plan.edges.append(
                     {
                         "from": importer,

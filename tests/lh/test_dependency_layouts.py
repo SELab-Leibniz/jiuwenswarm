@@ -1036,8 +1036,10 @@ def test_the_capture_reports_the_finding_the_decision_table_ranks_first():
 
 
 def _fixture_below_a_test_directory(repo: Path) -> None:
-    # happy-dom: node_modules/app-module-path/test/node_modules; quill: resolve/test/shadowed_core/node_modules.
-    install_package(repo, "node_modules/helper/test/fixtures/node_modules/runner", {"version": "0.0.1"})
+    # happy-dom: node_modules/app-module-path/test/node_modules; quill: resolve/test/shadowed_core/node_modules
+    # (which holds a `util` beside the core module of that name).
+    install_package(repo, "node_modules/helper/test/fixtures/node_modules/fixture-only", {"version": "0.0.1"})
+    install_package(repo, "node_modules/helper/test/shadowed_core/node_modules/util", {"version": "0.0.1"})
 
 
 def test_a_published_fixture_node_modules_is_a_recorded_warning(tmp_path):
@@ -1188,7 +1190,8 @@ def _exports_pattern_covering_everything(repo: Path) -> None:
 ROUND_12_B = {
     "exports-pattern-covering-everything": (_exports_pattern_covering_everything, "shadow_entry"),
     "installed-bin-not-in-the-lock": (_installed_bin_not_in_the_lock, "bin_link_mismatch"),
-    "workspace-bin-only-in-its-manifest": (_workspace_bin_only_in_its_manifest, "bin_link_mismatch"),
+    # Both sides are tracked: a declaration error, kept out of any folding (review round 13).
+    "workspace-bin-only-in-its-manifest": (_workspace_bin_only_in_its_manifest, "bin_declaration_mismatch"),
     "provider-file-inside-a-nested-install": (_provider_file_inside_a_nested_install, "bin_link_mismatch"),
     "provider-file-through-a-missing-component": (_provider_file_through_a_missing_component, "bin_link_mismatch"),
     "test-directory-reached-by-a-static-import": (_test_directory_reached_by_a_static_import, "shadow_entry"),
@@ -1348,3 +1351,130 @@ def test_a_store_directory_linked_inside_the_workspace_is_not_a_store_package(tm
     record = capture(repo, tmp_path)
 
     assert (record["status"], record["reason_code"]) == ("rejected", "store_not_pure"), record
+
+
+# -- review round 13 -------------------------------------------------------------------------------
+
+
+def _optional_alias_importer_answered_by_an_ancestor(repo: Path) -> None:
+    """packages/core/child declares `tiny: npm:other@^2.0.0` optionally; its link is missing; core has tiny@1.2.0."""
+    lock = PNPM_LOCK.replace(
+        "  packages/core:\n",
+        "  packages/core/child:\n    optionalDependencies:\n      tiny:\n        specifier: npm:other@^2.0.0\n"
+        "        version: other@2.0.0\n\n  packages/core:\n",
+    ).replace("  tiny@1.2.0:\n    resolution", "  other@2.0.0:\n    resolution: {integrity: sha512-b3Ro}\n\n  tiny@1.2.0:\n    resolution")
+    lock = lock.replace("  tiny@1.2.0: {}\n", "  other@2.0.0: {}\n\n  tiny@1.2.0: {}\n")
+    write(repo / "pnpm-lock.yaml", lock)
+    write(repo / STORE / "lock.yaml", lock)
+    write(repo / "packages/core/child/package.json", jtext({
+        "name": "@demo/child", "version": "0.1.0", "optionalDependencies": {"tiny": "npm:other@^2.0.0"}}))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "a nested importer with an optional alias")
+    from dependency_layout_support import store_package
+
+    store_package(repo, "other", "2.0.0")
+
+
+def _fixture_reached_through_a_linked_entry(repo: Path) -> None:
+    # helper's main is index.js, a link to test/use.js, which requires runner: test/node_modules/runner answers.
+    _set_manifest(repo, "node_modules/helper", main="index.js")
+    write(repo / "node_modules/helper/test/use.js", "module.exports = require('fixture-only');\n")
+    (repo / "node_modules/helper/index.js").unlink()
+    link(repo / "node_modules/helper/index.js", "test/use.js")
+    install_package(repo, "node_modules/helper/test/node_modules/fixture-only", {"version": "9.9.9"})
+
+
+def _fixture_holding_a_locked_name(repo: Path) -> None:
+    # Reached by a concatenated path no scan can see: a locked name inside a fixture is refused anyway.
+    _set_manifest(repo, "node_modules/helper", main="index.js")
+    write(repo / "node_modules/helper/index.js", "module.exports = require('./te' + 'st/use');\n")
+    write(repo / "node_modules/helper/test/use.js", "module.exports = require('runner');\n")
+    install_package(repo, "node_modules/helper/test/node_modules/runner", {"version": "9.9.9"})
+
+
+def _workspace_declaration_with_its_link_missing(repo: Path) -> None:
+    # The lock places @demo/b's link at packages/a/node_modules/@demo/b but resolves it to packages/a.
+    relock(repo, lambda packages: packages.update(
+        {"packages/a/node_modules/@demo/b": {"resolved": "packages/a", "link": True}}))
+
+
+def _bin_declaration_conflict_beside_drift(repo: Path) -> None:
+    _workspace_bin_only_in_its_manifest(repo)
+    shutil.rmtree(repo / "node_modules/x")
+    install_package(repo, "node_modules/x", {"version": "1.4.1"})
+
+
+ROUND_13 = {
+    "optional-alias-importer-answered-by-an-ancestor": (
+        build_pnpm_no_root, _optional_alias_importer_answered_by_an_ancestor, "pnpm_store_mismatch",
+    ),
+    "fixture-reached-through-a-linked-entry": (build_npm_workspace, _fixture_reached_through_a_linked_entry, "shadow_entry"),
+    "fixture-holding-a-locked-name": (build_npm_workspace, _fixture_holding_a_locked_name, "shadow_entry"),
+    "workspace-declaration-with-its-link-missing": (
+        build_npm_workspace, _workspace_declaration_with_its_link_missing, "workspace_declaration_mismatch",
+    ),
+    "bin-declaration-conflict-beside-drift": (
+        build_npm_workspace, _bin_declaration_conflict_beside_drift, "bin_declaration_mismatch",
+    ),
+}
+
+
+@pytest.mark.parametrize("tree", sorted(ROUND_13))
+def test_round_13_counterexamples_are_refused_without_routing(tmp_path, tree):
+    build, change, code = ROUND_13[tree]
+    repo = build(tmp_path / "repo")
+    change(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", code), record
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", code, False), decision
+
+
+def test_a_linked_hoisted_layer_is_refused_before_anything_below_it_is_read(tmp_path, monkeypatch):
+    """The hoisted layer linked to a directory inside the workspace raises no root-link finding."""
+    from jiuwenswarm.lh import dependency_layouts
+
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    elsewhere = repo / "elsewhere"
+    shutil.move(str(repo / STORE / "node_modules"), str(elsewhere))
+    write(elsewhere / ".bin/tsx", pnpm_shim("../tsx/dist/cli.mjs"), 0o755)
+    (repo / STORE / "node_modules").symlink_to("../../elsewhere")
+    reads: list[str] = []
+    real_read = dependency_layouts.read_bounded
+
+    def recording_read(path, bound):
+        reads.append(os.path.realpath(path))
+        return real_read(path, bound)
+
+    monkeypatch.setattr(dependency_layouts, "read_bounded", recording_read)
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "store_not_pure"), record
+    assert not [path for path in reads if path.startswith(os.path.realpath(elsewhere))]
+
+
+def test_a_linked_old_pnpm_importer_root_is_never_read_through(tmp_path, monkeypatch):
+    from jiuwenswarm.lh import dependency_environment
+    from test_dependency_environment import install_modules, make_repo
+
+    repo = make_repo(tmp_path)
+    install_modules(repo)
+    outside = tmp_path / "outside-root"
+    shutil.move(str(repo / "packages/app/node_modules"), str(outside))
+    write(outside / ".pnpm/lock.yaml", "lockfileVersion: '9.0'\n")
+    (repo / "packages/app/node_modules").symlink_to(outside)
+    real_same = dependency_environment._same_bytes
+
+    def guarded(path, expected):
+        assert not os.path.realpath(path).startswith(os.path.realpath(outside)), path
+        return real_same(path, expected)
+
+    monkeypatch.setattr(dependency_environment, "_same_bytes", guarded)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert not decision.routes and record["status"] == "rejected"
