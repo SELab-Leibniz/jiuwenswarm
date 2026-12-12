@@ -279,7 +279,17 @@ only the role-local dependency copies are optional, and the caller's original
 checkout is never changed. The dependency manifest is written as compact JSON
 and checked against its read bound (16 MiB) before it is sealed; a capture
 beyond the bound is skipped and the roots go back into the arena, so a capture
-never succeeds for a manifest no role can read.
+never succeeds for a manifest no role can read. The manifest is made read-only
+like every captured file; every chmod that fails is recorded in the capture
+record's `seal` (`complete`, `failures`, `failure_count`) instead of being
+ignored. Permission bits are not a hard boundary against a candidate that runs
+arbitrary project code as the same user; the boundary is the process identity
+and the file system. So the capture record also carries `manifest_sha256`, the
+sha256 of the exact manifest bytes written (plus `basis: "tracked-lock"`, and a
+closed `reason_code` on failure). The controller holds that digest in memory;
+writer copies, the check wrapper of every verification (on its command line)
+and the baseline observation all authenticate against the same value and never
+trust a re-read of the file.
 
 Every public verification makes a fresh disposable checkout of the candidate
 commit, which carries none of the ignored dependencies. When the candidate's
@@ -288,11 +298,32 @@ the dependencies were installed for, the check wrapper copies the private
 dependencies into that checkout before the first check: each destination must
 be free, below real directories and ignored by the candidate's own rules, and
 every file is checked against the manifest's size and digest; a failure removes
-what was copied. A candidate that changed a manifest or lock file gets nothing,
-because the installed tools would not be the locked ones. Every derived check
-result carries `dependency_handoff` (`materialized`, or `skipped` with the
-reason). The copied dependencies are ignored files: they never enter a
-candidate commit, and they go when Core removes the checkout.
+each copied root and confirms it is gone. A candidate that changed a manifest or
+lock file gets nothing, because the installed tools would not be the locked
+ones. The wrapper reads the manifest once: the bytes are checked against the
+controller's digest, then parsed, and the parsed object is what the copy and the
+guard use; the manifest is never read again. Every derived check result carries
+`dependency_handoff`: the existing `status` (`materialized` or `skipped`) and
+reason are unchanged, and the new `state` names one of the states below. The
+copied dependencies are ignored files: they never enter a candidate commit, and
+they go when Core removes the checkout.
+
+| `state` | Meaning | Later checks |
+| --- | --- | --- |
+| (no `dependency_handoff`) | nothing was captured for this run | run, without dependencies |
+| `identity_changed` | the candidate changed a manifest or lock file | run, without dependencies |
+| `occupied` | candidate content occupies a destination or its parent | run, without dependencies |
+| `unsealed` | the checkout is not a sealed checkout of the candidate | run, no hand-over |
+| `copy_failed_clean` | nothing copied (destination not ignored by the candidate) or the copy failed and its removal was confirmed | run, without dependencies |
+| `capture_invalid` | digest mismatch, manifest unreadable or malformed | **all refused** |
+| `copy_failed_dirty` | the copy failed and its removal was not confirmed | **all refused** |
+| `materialized_watched` | copied, roots and parents are real directories, guard in place | run, guarded |
+| `materialized_unwatched` | copied, but the post-copy check failed or no guard could be set up | **all refused** |
+
+"All refused" applies to the whole check collection of the observation: the
+task owner's supplied commands share the checkout with the derived checks, so
+they do not start either, and every row fails with `dependency_prerequisite`
+(`dependency_integrity`, `value` `not run`).
 
 After the copy the wrapper records the lstat identity of every copied entry
 (changing content or metadata gives a file a new ctime, replacing an entry
@@ -369,6 +400,75 @@ access, package installation, lifecycle script or private credential is used.
 `--no-dependency-materialization` disables the whole feature for the hosted
 suite, including capture and the per-stage report. `benchmark`, unhosted
 run-json and ordinary direct `--lh` runs are unchanged.
+
+`lh.finished` carries a closed `dependency_capture` block: `preflight_status`,
+`preflight_reason_code`, `capture_status`, `basis`, `layout`, `roots_count` and
+`reason_code`. Every case has a `capture_status`: `disabled` when the run never
+captures, `not_applicable` without a host ceiling, `empty` without any
+`node_modules`, otherwise the capture's own `ready`, `skipped` or `rejected`.
+No path, reason text or Git output is included.
+
+### Dependency preflight and routing to an ordinary run
+
+`--run-json … --lh` has one outer entry. It records one start time, parses the
+run JSON once (fixing the request ID, the input's own when it has one, before
+any record is written), builds the one budget, and owns stdout, the signal
+handlers, logging and the single terminal `result`. The preflight then
+dispatches to LH or to the ordinary one-shot run; both use the same writer and
+the same budget.
+
+The preflight returns a decision object `{status, reason_code, layout}`;
+routing reads only this table:
+
+| `status` | Examples | Routes |
+| --- | --- | --- |
+| `supported` | root pnpm, root npm with a tracked lock | no, runs LH |
+| `unsupported_layout` | `npm_untracked_lock`, `foreign_lock`, `npm_multi_root_independent`, `npm_workspace_roots`, `pnpm_no_root_manifest`, `package_manager_mismatch`, `npm_lock_v1` | **yes** |
+| `unsafe` | only `install_drift`, `nested_install_record`, `root_not_ignored` | **yes** |
+| `unsafe` | anything else (ambiguous markers, tracked files under a root, a root that is a link, ...) | no; the capture rejects and LH records it |
+| `resource` | any bound | no |
+| `inspection_failed` | Git or read failure, deadline, `worktree_diverges` | no |
+| `invalid_arguments` | the controller's option contract fails | no; LH reports the error |
+| `not_applicable` | no `node_modules`, not a suite, opted out, unsupported platform, no host ceiling, stdin, `--control-profile bounded`, explicit `--work-id`, any explicit `--verify`, `JIUWENSWARM_LH_ROUTING=off` | no |
+
+All checks run before the findings are summarised by a fixed priority:
+`not_applicable` > argument validation > `inspection_failed` > `resource` >
+non-routing `unsafe` > routing `unsafe` (`install_drift` >
+`nested_install_record` > `root_not_ignored`) > `unsupported_layout` >
+`supported`. `install_drift` and `nested_install_record` are judged only in
+the npm workspace domain; independent npm subprojects get only the common
+safety checks.
+
+Before the layout is inspected, the controller's full `BenchmarkArguments` /
+`BenchConfig` contract runs on a copy of the options (no directory created, no
+task file written). The preflight reads the caller's HEAD while LH starts from
+an S0 built from a copy of the workspace, so a decision that could route must
+also prove the two agree, or it becomes `inspection_failed`
+(`worktree_diverges`): the workspace is the repository root; in one listing of
+every Git configuration record `core.autocrlf` is only ever `false` and there
+is no `core.eol`, `core.excludesFile`, `core.attributesFile`, `attr.tree`,
+`init.templateDir`, `include.*` or `includeIf.*`, and the user-level
+ignore/attributes files and the repository's `info/exclude` and
+`info/attributes` have no rules; manifests, lock files, `.gitignore` and
+`.gitattributes` are the same on disk (blob without clean filters), in the
+index and in HEAD; no index entry lies below a dependency root; untracked
+manifests and lock files and every file below a dependency root are ignored by
+a tracked, unmodified `.gitignore`; ignore and attribute answers are the same
+with `core.ignoreCase` true and false, and those tracked files carry no
+conversion attribute.
+
+The preflight's time counts against the same budget. A routed request first
+writes one `lh.routed` event (closed fields `decision`, `stage`, `status`,
+`reason_code`, `layout`, `roots_count`, `controller_rev`), leaves one line on
+stderr, and runs the ordinary one-shot run in the same JSONL stream. Its main
+deadline is `min(model deadline, hard deadline - 35 s)` (the model deadline
+keeps the time the caller used before the process started), and each cleanup
+step is bounded by the time left to the hard deadline. A budget used up by the
+preflight ends in `timed_out` without starting a model. A startup that fails
+before `lh.enabled` adds the closed `preflight_status` and
+`startup_failed: true` to its `result.error.details`, next to the existing
+details. A broken output is never retried or written again, and the process
+exits nonzero.
 
 ## Configuration
 

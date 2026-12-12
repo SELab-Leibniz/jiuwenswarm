@@ -215,12 +215,34 @@ arena 中所有外层 `node_modules`。pnpm 工程只有每个 root 都具备被
 调用期间私有复制到该 writer checkout，并在 Core 捕获候选前删除。捕获被跳过时会保留调用方受跟踪文件；
 仅角色本地的依赖副本是可选的，调用方原始 checkout 不会被修改。依赖清单以紧凑 JSON 写入，写入前就按读取上限
 （16 MiB）检查；超过上限的捕获会被跳过并把 root 放回 arena，不会出现采集成功、角色却读不了的情况。
+清单与每个被捕获文件一样设为只读；任何一次 chmod 失败都记入捕获记录的 `seal`（`complete`、`failures`、
+`failure_count`），不会被静默忽略。权限位不是硬边界：候选能以同一用户运行任意项目代码，真正的边界是进程身份与
+文件系统。因此捕获记录同时带 `manifest_sha256`，即实际写出的清单字节的 sha256（另有 `basis: "tracked-lock"`
+和失败时的封闭 `reason_code`）。控制器在内存中持有这个摘要，writer 复制、每次验证的检查包装器（经命令行传入）
+和 baseline 观测都核对同一个值，从不以磁盘重读的结果自我认证。
 
 Core 每次公开验证都会从候选提交新建一次性检出，其中没有被忽略的依赖。只有当候选中被跟踪的 manifest、
 锁文件与工作区配置逐个 blob 与捕获时相同，检查包装器才会在第一条检查前把私有依赖复制进该检出：目标必须空闲、
-位于真实目录下且被候选自己的忽略规则覆盖，每个文件按清单的大小和摘要核对，失败时删除已复制的内容。候选改了
-manifest 或锁文件时不复制，因为已安装的工具不再是锁定的版本。每条派生检查的结果带 `dependency_handoff`
-（`materialized` 或 `skipped` 及原因）。复制的依赖属于被忽略文件，不会进入候选提交，Core 移除检出时随之删除。
+位于真实目录下且被候选自己的忽略规则覆盖，每个文件按清单的大小和摘要核对，失败时逐个删除已复制的 root 并确认
+已不存在。候选改了 manifest 或锁文件时不复制，因为已安装的工具不再是锁定的版本。包装器只读一次清单：读出的字节
+先按控制器给出的摘要核对，再解析，解析出的对象交给复制和监控，之后不再读取清单。每条派生检查的结果带
+`dependency_handoff`：原有的 `status`（`materialized` 或 `skipped`）与原因不变，新增 `state` 给出下表中的细分状态。
+复制的依赖属于被忽略文件，不会进入候选提交，Core 移除检出时随之删除。
+
+| `state` | 含义 | 后续检查 |
+| --- | --- | --- |
+| （无 `dependency_handoff`） | 本次运行没有捕获 | 照常运行，无依赖 |
+| `identity_changed` | 候选改了 manifest 或锁文件 | 照常运行，无依赖 |
+| `occupied` | 目标或其父目录被候选内容占用 | 照常运行，无依赖 |
+| `unsealed` | 检出不是封存的候选检出，拿不到可信的初始状态 | 照常运行，不交接 |
+| `copy_failed_clean` | 未复制（目标未被候选规则忽略）或复制失败，清理后确认目标不存在 | 照常运行，无依赖 |
+| `capture_invalid` | 摘要不符、清单不可读或格式错误 | **全部拒绝** |
+| `copy_failed_dirty` | 复制失败且清理未确认 | **全部拒绝** |
+| `materialized_watched` | 复制完成，根与父目录都是真实目录，监控已建立 | 运行，受监控 |
+| `materialized_unwatched` | 复制完成，但交接后校验失败或监控建不起来 | **全部拒绝** |
+
+「全部拒绝」作用于本次观测的整个检查集合：任务提供方的 supplied 命令与派生检查共用同一检出，所以它们同样不启动，
+每一行都失败并带 `dependency_prerequisite`（`dependency_integrity`，`value` 为 `not run`）。
 
 复制完成后，包装器记下每个副本条目的 lstat 身份（内容或元数据改动会更新 ctime，替换会换 inode，增删条目会更新所在目录的
 mtime）。每条派生检查结束时及下一条派生检查开始前逐项比对，只列出时间变化的目录：检查改动、删除或新增的条目写入该检查结果的
@@ -254,6 +276,50 @@ mtime）。每条派生检查结束时及下一条派生检查开始前逐项比
 包管理器与环境配置（例如 `.npmrc`、`.env`）按名称排除，绝不读取、哈希或复制。全程不使用网络、不安装包、
 不执行 lifecycle 脚本、不读取私有凭据。`--no-dependency-materialization` 会为 hosted suite 关闭整个特性，
 包括捕获与阶段报告；`benchmark`、unhosted run-json 和普通直接 `--lh` 行为不变。
+
+`lh.finished` 带封闭的 `dependency_capture` 块：`preflight_status`、`preflight_reason_code`、`capture_status`、
+`basis`、`layout`、`roots_count`、`reason_code`。`capture_status` 每种情况都有取值：未启用为 `disabled`，
+非 hosted 为 `not_applicable`，没有 `node_modules` 为 `empty`，其余为捕获自己的 `ready`、`skipped` 或
+`rejected`。不包含路径、原因文本或 Git 输出。
+
+### 依赖预检与普通运行路由
+
+`--run-json … --lh` 只有一个外层入口：它记录一次起点时间，只解析一次 run JSON（在写任何记录之前确定 request ID，
+输入里有就用输入的），只建一个预算对象，并统一持有标准输出、信号处理、日志和唯一的终止 `result`。随后按预检结果
+分派给 LH 或普通单次运行；两者用同一个 writer 和同一份预算。
+
+预检返回判定对象 `{status, reason_code, layout}`，路由只看下表：
+
+| `status` | 例子 | 路由 |
+| --- | --- | --- |
+| `supported` | 根 pnpm、根 npm + 入库锁文件 | 否，跑 LH |
+| `unsupported_layout` | `npm_untracked_lock`、`foreign_lock`、`npm_multi_root_independent`、`npm_workspace_roots`、`pnpm_no_root_manifest`、`package_manager_mismatch`、`npm_lock_v1` | **是** |
+| `unsafe` | 只有 `install_drift`、`nested_install_record`、`root_not_ignored` 三个子码 | **是** |
+| `unsafe` | 其他（标记有歧义、根下有入库文件、根是链接等） | 否，捕获会拒绝并由 LH 记录 |
+| `resource` | 各类上限 | 否 |
+| `inspection_failed` | Git 失败、读取失败、截止时间到、`worktree_diverges` | 否 |
+| `invalid_arguments` | 控制器参数校验失败 | 否，由 LH 原样报错 |
+| `not_applicable` | 无 `node_modules`、非 suite、显式关闭、平台不支持、非 hosted、stdin、`--control-profile bounded`、显式 `--work-id`、任何显式 `--verify`、`JIUWENSWARM_LH_ROUTING=off` | 否 |
+
+预检跑完全部检查后按固定优先级汇总：`not_applicable` > 参数校验失败 > `inspection_failed` > `resource` >
+不可路由的 `unsafe` > 可路由的 `unsafe`（`install_drift` > `nested_install_record` > `root_not_ignored`） >
+`unsupported_layout` > `supported`。`install_drift`、`nested_install_record` 只在 npm workspace 域里判定；
+多个独立 npm 子项目只做通用安全检查。
+
+进入布局检查之前，先对选项副本执行控制器完整的 `BenchmarkArguments` / `BenchConfig` 校验（不建目录、不写任务文件）。
+预检读的是调用方 HEAD，而 LH 实际从工作区副本新建的 S0 出发，所以可能路由的结论还要证明两边一致，否则判为
+`inspection_failed`（`worktree_diverges`）：工作区是仓库根；一次读出的全部 Git 配置记录中 `core.autocrlf` 只能为
+`false`，没有 `core.eol`、`core.excludesFile`、`core.attributesFile`、`attr.tree`、`init.templateDir`、`include.*`、
+`includeIf.*`，用户级 ignore/attributes 与仓库 `info/exclude`、`info/attributes` 没有有效规则；manifest、锁文件、
+`.gitignore`、`.gitattributes` 在磁盘（不运行 clean 过滤器的 blob）、索引与 HEAD 三处相同；依赖根下没有索引条目；
+磁盘上未入库的 manifest/锁文件与依赖根下的全部文件都被入库且未改动的 `.gitignore` 忽略；忽略与属性的答案在
+`core.ignoreCase` 为 true/false 时相同，且这些入库文件没有转换属性。
+
+预检耗时计入同一预算。路由时先写一条 `lh.routed` 事件（封闭字段 `decision`、`stage`、`status`、`reason_code`、
+`layout`、`roots_count`、`controller_rev`），stderr 另留一行说明，然后在同一 JSONL 流中运行普通单次运行；其主截止为
+`min(模型截止, 硬截止 − 35 秒)`（模型截止保留调用方起点之前已用掉的时间），每一步清理不超过距硬截止的剩余时间。
+预算在预检期间耗尽时以 `timed_out` 结束，不启动模型。`lh.enabled` 之前失败的启动，其 `result.error.details`
+在原有内容之外加入封闭的 `preflight_status` 与 `startup_failed: true`。输出中断时不重试、不再写入，以非零码退出。
 
 ## MemGraph（默认关闭）
 
