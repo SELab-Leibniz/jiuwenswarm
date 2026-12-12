@@ -203,6 +203,50 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     保守结果）。optique 的真实形态在预检与捕获中都是可路由的 `pnpm_shim_absolute_node_path`。变异 `drift-consequences`（现为折叠总开关）、
     `capture-ranked-all`。
 
+**G. 第 12 轮复审的修订（待复审）。** 第 14、15、16、18 条与第 19 条的优先级调整已被接受；下面逐项回应 8 个阻塞项，每项先写出复现
+复审反例的测试（在 `3ab51964` 上失败），再改代码，并有独立变异。
+
+20. **A2：`info/exclude` 中的取反规则（阻塞 1）。** `info/exclude` 的优先级高于 `core.excludesFile`，其中的 `!pattern` 可以把继承规则忽略的
+    文件重新包含，而新仓库没有调用方的 `info/exclude`。调用方公共目录的 `info/exclude` 只要含有任何有效的取反规则，即判
+    `worktree_diverges`；其余普通规则只会让调用方视角忽略得更多，由第 2 条的差集处理。用例
+    `test_a_negation_in_info_exclude_cannot_hide_an_inherited_rule`，变异 `a2-info-exclude-negation`。
+21. **bin 完整性（阻塞 2）。** ①npm 提供者的 bin 映射同时取自 lock 和包自己的声明（已安装包的 `package.json`，workspace 为入库
+    `package.json`），两者规范化后必须相同，不同即 `bin_link_mismatch`，并按两者的并集推导应有命令（用例
+    `installed-bin-not-in-the-lock`、`workspace-bin-only-in-its-manifest`，变异 `bin-map-consistency`）；②规则 D 的每个 `.bin` 位置先验证是
+    真实目录（链接即 `shadow_entry`），再区分命令是否必须存在（用例 `bin-directory-as-a-link`，变异 `d-bin-directory-link`）。
+22. **P2 实际目标（阻塞 3）。** ①`.bin` 的最终文件必须属于所选提供者本身：位于其真实目录内，且不在其任何 `node_modules` 之下（嵌套安装是
+    另一个包；用例 `provider-file-inside-a-nested-install`，变异 `nested-install-owner`）；②所有真实路径改用严格解析（任一组件不存在即失败），
+    并要求原路径按写法可以到达（`.bin` 项可执行性在原路径上判断，链接目标要求原路径是目录），于是 `missing/../real-cli.js` 这类只在规范化后存在的
+    路径被拒（用例 `provider-file-through-a-missing-component`，变异 `strict-resolution`）。捕获、writer 与复制后核对一致。
+23. **第 17 条夹具例外收紧（阻塞 4）。** 夹具必须同时满足：①`D` 相对包目录的第一级是发布测试目录名之一（`test`、`tests`、`__tests__`、`spec`、
+    `specs`、`fixtures`、`__fixtures__`）；②`D` 子树中没有 lock 安装位置；③包的入口（`main`、`module`、`browser`、`exports`、`bin`）没有任何
+    目标落在该测试目录内，`exports` 的通配模式只要前缀覆盖该目录即不算夹具；④包在该测试目录之外的源码文件（`.js`/`.cjs`/`.mjs`/`.ts`/`.json`
+    等，有文件数与总字节上限，超限即不算夹具）中没有任何相对说明符指向该目录（静态 `require`/`import` 与字符串拼接的相对路径都算）。
+    第 11 轮原始反例 `helper/lib/node_modules/runner`（`lib` 不是测试目录）恢复为 `shadow_entry`；静态导入（`index.js` → `./test/use` → `runner`）
+    与通配 `exports` 指向 `test/` 的变体都被拒。quill 的 `resolve/test/shadowed_core/node_modules`、happy-dom 的
+    `app-module-path/test/node_modules` 满足①–③；若这两个包在测试目录之外的源码中有指向 `test/` 的相对路径，④会让它们重新被拒，
+    这需要在真实镜像上确认。变异 `fixture-test-directory`、`fixture-wildcard`、`fixture-entries`、`fixture-allowed`。
+24. **规则 D 闭包（阻塞 5）。** ①store 边的 `present` 以链接实际存在并核对通过为准，不再以目标 store 包存在为准；②可选子依赖的链接缺失时，
+    若私有提升层 `.pnpm/node_modules/<name>` 存在（Node 会继续查到这里）即拒绝（用例 `optional-child-link-missing-with-a-hoisted-substitute`、
+    `test_an_optional_store_child_that_is_absent_is_recorded_as_absent`）；③importer 的普通说明符要求解析到的真名等于依赖名，只有显式
+    `npm:<真名>@<范围>` 才可绑定到另一真名（用例 `ordinary-importer-name-bound-elsewhere`）。变异 `d-optional-substitute`、`d-present-real`、
+    `d-name-binding`。
+25. **元数据安全读取（阻塞 6）。** ①读取任何已安装 `package.json` 前逐级验证路径都是真实目录，不经链接祖先读取（规则 D 中链接形式的 store 目录直接
+    判 `store_not_pure`，不当作已安装，用例 `test_a_store_package_behind_a_link_is_never_read`）；②捕获先做根内链接检查，再做任何资格读取；
+    ③已装 pnpm lock 的比较先比大小，大小相同才在入库 lock 的长度内读取；旧布局嵌套 `.pnpm` 先验证是真实目录；④`.modules.yaml` 不是映射判
+    不可路由的 `pnpm_store_mismatch`，入库 lock 不是映射判 `lock_invalid`；⑤shim 超限归 `read_bound`、读取失败归 `read_failed`，不再归入可被
+    折叠的 `bin_link_mismatch`（用例 `test_an_oversized_shim_is_a_bound_even_beside_a_layout_limit`）。变异 `store-directory-link`、
+    `modules-not-a-map`、`shim-read-bound`。
+26. **第 19 条折叠与排序边界（阻塞 7）。** ①由 lock 与入库 manifest 即可判定的 workspace 声明错误（link 指向不存在的 workspace、目标名称不符、
+    目标未入库）改用独立原因码 `workspace_declaration_mismatch`，不在折叠集合内；只有磁盘上链接本身的错误仍为 `workspace_link_mismatch`
+    （用例 `workspace-name-wrong-beside-an-absolute-node-path`，变异 `declaration-code`）；②P6 的全部失败路径都进入排序，不只第一条
+    （用例 `test_a_rule_b_ignore_failure_ranks_every_path_not_only_the_first`，变异 `p6-all-paths`）。
+27. **P5 恢复确认（阻塞 8）。** ①外层根初始状态中的每个文件记录 sha256；身份变化的文件只有在大小、mode 相同且内容摘要与初始相同时才更新基线，
+    不再以 Git 干净为证据（`assume-unchanged` 可以隐藏改写；用例 `test_a_rewrite_git_does_not_report_is_not_accepted_as_put_back`，变异
+    `p5-content-proof`）；②处于 `materialized_watched` 的观测在每个恢复边界（含最后一条命令之后）都做：放回前用预期条目核对副本（含 workspace
+    链接指向的入库包），不符即该行不具验收资格；然后放回候选、恢复外层根与交接根，最后再核对一次预期条目，不符即进入完整性失败状态（用例
+    `test_the_last_check_gets_its_final_put_back_and_confirmation`，变异 `final-boundary`）。
+
 尚未处理的非阻塞项：P6 中根目录带斜杠与不带斜杠查询的统一、旧布局中已声明但磁盘缺失的 workspace link 的专门用例、v1 writer identity
 兼容测试（非阻塞 5）；正文 §3.3/§3.4 与验收表尚未逐条并入本节（非阻塞 6，本节即当前语义）；真实镜像最终验收（非阻塞 7）。
 

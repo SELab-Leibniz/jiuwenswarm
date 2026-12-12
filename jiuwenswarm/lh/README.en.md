@@ -521,9 +521,13 @@ the npm workspace domain. Where a layout has a routing finding (an install
 difference, or a layout limit such as `pnpm_shim_absolute_node_path`), the
 `.bin`, shadow and link findings derived from the install are judged with it,
 while safety checks outside the plan, bounds and read failures keep their own
-rank. A published test fixture `node_modules` below a package subdirectory
-(holding no lock location and no file the package's own entries name) is only
-a warning, `nested_fixture_node_modules`; a pnpm package's own bins may sit in
+rank. A fixture `node_modules` inside a package's published test directory (`test`,
+`tests`, `__tests__`, `spec`, `fixtures`, ...), with no lock location below it,
+no entry (wildcard exports included) reaching that directory and no relative
+path to it in the package's other sources, is only a warning,
+`nested_fixture_node_modules`; a workspace declaration error the lock and the
+tracked manifests decide alone is `workspace_declaration_mismatch`, never
+folded; a pnpm package's own bins may sit in
 its own `node_modules/.bin`. Independent npm subprojects (beside, at most, a root npm
 lock that names none of them) get only the common safety checks. The capture
 gives the same set of findings the same reason, by the same priority.
