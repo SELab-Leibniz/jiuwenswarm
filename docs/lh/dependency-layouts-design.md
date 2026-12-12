@@ -289,6 +289,17 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     `resolve/test/resolver/symlinked/_/node_modules`。最后一处的直接父目录是 `_`，判定看的是相对包目录的第一级（`test`）；第 29 条①只统计
     测试目录之外的链接，测试目录内部互指的链接不改变包外代码的解析。
 
+35. **按 npm 的规则规范化包自己的 bin（`f21a1498` 真实镜像，happy-dom 的 editorconfig）。** editorconfig 1.0.4 没有 `bin` 字段，只有
+    `directories.bin: "./bin"`；npm 安装时按该目录展开命令并写入 lock，于是 lock 的 `bin` 与包自己的 `package.json` 字面不同，被判为
+    `bin_link_mismatch`。改为先按 npm 的规则规范化包自己的 bin，再与 lock 比较：①`bin` 为字符串时，命令名取包名去掉 scope 后的最后一段；
+    ②没有 `bin` 而有 `directories.bin` 时，该目录必须是包内的真实目录（相对路径、不越出包、整条路径不经链接），其中每个普通文件
+    （不跟随链接，跳过以 `.` 开头的文件）对应一条 `{文件名: <目录>/<文件名>}`；目录不存在按没有命令处理，取值不是字符串或越出包按畸形处理；
+    ③路径去掉前导 `./` 并做 posix normpath。workspace 源码条目（`bin_declaration_mismatch`）、npm 已安装包与规则 D 的 bin 推导都用同一规范化，
+    `directories.bin` 目录也计入夹具判定的入口字段。规范化后仍不同照旧拒绝。用例
+    `test_a_bin_map_npm_normalises_matches_the_lock`（editorconfig 形态、scope 包的字符串 bin）与
+    `test_a_bin_map_that_still_differs_after_normalising_is_refused`（目录有两个命令而 lock 只记一个），变异 `bins-directories`、
+    `bins-string-scope`。lead 对 happy-dom（70 条）与 quill（79 条）bin 项的扫描在这些规则下没有差异。
+
 非阻塞项：恢复前核对与 `package.json` 解析对过深嵌套的 JSON（`RecursionError`）按读取失败处理；最后一条命令的测试增加了恢复后原始字节的断言。
 
 尚未处理的非阻塞项：P6 中根目录带斜杠与不带斜杠查询的统一、旧布局中已声明但磁盘缺失的 workspace link 的专门用例、v1 writer identity

@@ -216,7 +216,8 @@ arena 中所有外层 `node_modules`。pnpm 工程只有每个 root 都具备被
 的查找顺序解析，区分必需与可选，peer 按 `peerDependenciesMeta.optional`）、每个 workspace 链接和每个 `.bin` 链接都必须
 与磁盘一致：必需边的落点已安装且版本满足声明的范围；根与各 workspace 的声明与锁文件源码条目相同；磁盘、安装记录与
 锁文件按位置三方一致；磁盘上没有锁文件未列出的包，包旁边没有多余文件；每个 `.bin` 项逐字链接到所在 `node_modules`
-中唯一提供该命令的直接子包的 bin 文件，且可执行。规则 D：pnpm 10、`nodeLinker: isolated`、lockfile v9、根目录没有
+中唯一提供该命令的直接子包的 bin 文件，且可执行（包自己的 bin 按 npm 的规则规范化后与锁文件比较：字符串 `bin` 以去掉 scope 的包名为命令名，
+没有 `bin` 时展开 `directories.bin` 目录中的普通文件）。规则 D：pnpm 10、`nodeLinker: isolated`、lockfile v9、根目录没有
 入库 `package.json`（入库 `pnpm-workspace.yaml`）的工作区，根 `node_modules` 必须是纯虚拟 store（只有
 `.modules.yaml`、`.pnpm`、`.pnpm-workspace-state-v1.json`），其余每个根都是 importer；importer 链接、store 包及其依赖
 链接、`.modules.yaml` 记录的私有提升链接和每个 `.bin` shim 都由锁文件与 pnpm 10 的 store 命名推出并与磁盘核对。

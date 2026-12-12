@@ -282,7 +282,10 @@ that satisfies its declared range, the root and workspace declarations equal to
 their lock source entries, disk / install record / lock agreeing by location,
 nothing on disk the lock does not name, no stray file next to a package, and
 each `.bin` entry linking exactly to the bin file of the one direct child
-package that provides it, executable. Rule D, a pnpm 10 isolated workspace
+package that provides it, executable (a package's own bins are normalised as
+npm does before they are compared with the lock: a string `bin` is named after
+the package name without its scope, and without `bin` every regular file of
+`directories.bin` is a command). Rule D, a pnpm 10 isolated workspace
 without a tracked root `package.json` (lockfile v9, `pnpm-workspace.yaml`
 tracked), keeps a root `node_modules` that is a pure virtual store
 (`.modules.yaml`, `.pnpm`, `.pnpm-workspace-state-v1.json` only) and every
