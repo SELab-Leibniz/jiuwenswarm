@@ -744,6 +744,10 @@ async def _run_routed(request: LHRequest, writer: OneShotWriter) -> OneShotRunRe
     )
 
 
+async def _owned_by(signals: Any, operation: Any) -> OneShotRunResult:
+    return await signals.run(operation)
+
+
 def _lh_startup_failure(writer: OneShotWriter, error: BaseException) -> OneShotRunResult:
     return OneShotRunResult(
         sequence=writer.sequence,
@@ -782,7 +786,9 @@ def execute_lh_run_json(source: str, lh_argv: list[str], *, entry: float | None 
         if _budget_spent(request.budget):
             # The preflight used the rest of the budget: no model starts.
             return _timed_out(writer)
-        return run_async(run_lh_document(source, lh_argv, writer, request=request), signals)
+        # The LH run keeps its own event-loop shutdown semantics; only the
+        # task is bound to the one signal owner.
+        return asyncio.run(_owned_by(signals, run_lh_document(source, lh_argv, writer, request=request)))
 
     def annotate(writer: OneShotWriter, result: OneShotRunResult) -> OneShotRunResult:
         request = state["request"]
