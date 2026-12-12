@@ -271,7 +271,35 @@ by the repository rules. An npm project is accepted with exactly one root
 `node_modules/.package-lock.json` locked by it at the same version (and the
 same source and integrity, where both record them), no lock file or marker of
 another package manager, and the root ignored by the repository rules.
-Otherwise the whole set is rejected and no role receives tools. The accepted
+Two more layouts are accepted, and for them the tracked lock alone decides the
+expected tree. Rule B, an npm workspace whose lock installs anything below a
+workspace package (`<P>/node_modules/...`), also keeps those roots: every lock
+location, every dependency edge of every installed package (resolved in Node's
+lookup order inside the lock, required versus optional, peers with their
+`peerDependenciesMeta.optional`), every workspace link and every `.bin` link
+must be what the disk holds -- a required edge's target installed at a version
+that satisfies its declared range, the root and workspace declarations equal to
+their lock source entries, disk / install record / lock agreeing by location,
+nothing on disk the lock does not name, no stray file next to a package, and
+each `.bin` entry linking exactly to the bin file of the one direct child
+package that provides it, executable. Rule D, a pnpm 10 isolated workspace
+without a tracked root `package.json` (lockfile v9, `pnpm-workspace.yaml`
+tracked), keeps a root `node_modules` that is a pure virtual store
+(`.modules.yaml`, `.pnpm`, `.pnpm-workspace-state-v1.json` only) and every
+importer root: importer links, store packages and their dependency links, the
+private hoisted links `.modules.yaml` records and every `.bin` shim are derived
+from the lock and pnpm 10's store naming and compared with the disk. A store
+name pnpm shortens with a hash, an npm alias the lock cannot derive, a range
+outside the fixed grammar (exact, `^`, `~`, comparisons, intersections, `||`,
+`x`/`*`, hyphen ranges; never a project's own `semver`) and a pnpm shim whose
+`NODE_PATH` names directories outside the captured roots are outside the
+supported range. In the layouts supported before, these resolution findings are
+only recorded (`resolution_warnings`), and only the workspace links the lock
+declares carry the new link contract. Every path the copy will materialize must
+be ignored by a tracked `.gitignore` (one batch `check-ignore --stdin -z -v -n`;
+a negation decides "not ignored", and `info/exclude` or a user-level excludes
+file is no legitimate source). Otherwise the whole set is rejected and no role
+receives tools. The accepted
 roots are moved into controller-private storage, then copied privately into one
 writer checkout for the duration of that P0/P1 call and removed before Core
 captures the candidate. Skipped capture preserves the caller's tracked files;
@@ -289,7 +317,10 @@ sha256 of the exact manifest bytes written (plus `basis: "tracked-lock"`, and a
 closed `reason_code` on failure). The controller holds that digest in memory;
 writer copies, the check wrapper of every verification (on its command line)
 and the baseline observation all authenticate against the same value and never
-trust a re-read of the file.
+trust a re-read of the file. The manifest (`long-horizon/dependency-manifest/v2`)
+also carries the `expected` entries, the dependency `edges`, `bundled` packages
+and `layout`, and records each identity file as `"<mode> <blob>"`, so a file
+whose Git mode changed is a changed identity; a v1 manifest stays readable.
 
 Every public verification makes a fresh disposable checkout of the candidate
 commit, which carries none of the ignored dependencies. When the candidate's
@@ -313,12 +344,38 @@ they go when Core removes the checkout.
 | (no `dependency_handoff`) | nothing was captured for this run | run, without dependencies |
 | `identity_changed` | the candidate changed a manifest or lock file | run, without dependencies |
 | `occupied` | candidate content occupies a destination or its parent | run, without dependencies |
+| `candidate_resolution_root` | a `node_modules` the candidate committed lies on the lookup path of a captured dependency edge (or the manifest has no complete edge set) | run, without dependencies |
 | `unsealed` | the checkout is not a sealed checkout of the candidate | run, no hand-over |
 | `copy_failed_clean` | nothing copied (destination not ignored by the candidate) or the copy failed and its removal was confirmed | run, without dependencies |
 | `capture_invalid` | digest mismatch, manifest unreadable or malformed | **all refused** |
 | `copy_failed_dirty` | the copy failed and its removal was not confirmed | **all refused** |
-| `materialized_watched` | copied, roots and parents are real directories, guard in place | run, guarded |
+| `materialized_watched` | copied, every materialized path ignored by the candidate's tracked rules, every expected entry checked, guard in place | run, guarded |
 | `materialized_unwatched` | copied, but the post-copy check failed or no guard could be set up | **all refused** |
+
+After the copy, and before any command gets it, the wrapper asks the candidate's
+rules about every materialized path on the real copied directories; a path that
+is not ignored, or whose rule does not come from a tracked `.gitignore`, removes
+the copy (`copy_failed_clean`, reason `not_ignored_by_candidate`, or
+`copy_failed_dirty` when the removal is not confirmed). It then checks the copy
+against the manifest's expected entries -- each install location's
+`package.json`, each declared link's exact target, each `.bin` entry resolving to
+its provider's executable file -- and the guard repeats that check after every
+restore; the writer copy makes the same check.
+
+The checkout's own outer `node_modules` (what the candidate committed) are
+recorded after the checkout is sealed and before the copy. Each command's
+changes to them, or to roots that appear later, are recorded on its result as
+`outer_root_residue`; before the first derived check, between derived checks
+and after the last command, the checkout is put back and every added entry that
+Git does not track and ignores is removed, after which these roots must equal
+their initial state (directories by inode and mode only). Supplied commands keep
+sharing the checkout among themselves. When that cannot be confirmed, every
+later command is refused with `dependency_integrity`. Each derived row with a
+hand-over carries `acceptance_eligible` and a fixed `acceptance_reason`: only a
+check started from a watched copy, that changed nothing an install put in place,
+left the outer roots alone and whose own output names a test summary with at
+least one test (Jest, Vitest, TAP / node:test, Mocha) is eligible evidence that
+handed dependencies reached a real assertion.
 
 "All refused" applies to the whole check collection of the observation: the
 task owner's supplied commands share the checkout with the derived checks, so
@@ -422,8 +479,8 @@ routing reads only this table:
 
 | `status` | Examples | Routes |
 | --- | --- | --- |
-| `supported` | root pnpm, root npm with a tracked lock | no, runs LH |
-| `unsupported_layout` | `npm_untracked_lock`, `foreign_lock`, `npm_multi_root_independent`, `npm_workspace_roots`, `pnpm_no_root_manifest`, `package_manager_mismatch`, `npm_lock_v1` | **yes** |
+| `supported` | root pnpm, root npm with a tracked lock, rule B (npm workspace roots), rule D (pnpm without a root manifest) | no, runs LH |
+| `unsupported_layout` | `npm_untracked_lock`, `foreign_lock`, `npm_multi_root_independent`, `pnpm_no_root_manifest` (rule D outside the supported pnpm range), `range_unsupported`, `npm_alias_unsupported`, `package_manager_mismatch`, `npm_lock_v1` | **yes** |
 | `unsafe` | only `install_drift`, `nested_install_record`, `root_not_ignored` | **yes** |
 | `unsafe` | anything else (ambiguous markers, tracked files under a root, a root that is a link, ...) | no; the capture rejects and LH records it |
 | `resource` | any bound | no |

@@ -211,7 +211,20 @@ arena 中所有外层 `node_modules`。pnpm 工程只有每个 root 都具备被
 才会被接受。npm 工程只接受根目录唯一的 `node_modules`：根 `package-lock.json` 或 `npm-shrinkwrap.json`
 （二者只能有一个，lockfile 版本 2 及以上）被跟踪，npm 安装记录 `node_modules/.package-lock.json` 中的每个包
 都在被跟踪的锁文件中且版本（及来源、完整性值，若两边都有）相同，没有其它包管理器的锁文件或标记，并且被忽略规则覆盖。
-否则整组拒绝，任何角色都不会获得工具。接受的 root 会移入控制器私有存储，仅在对应 P0/P1
+另外接受两种布局，二者都只由入库锁文件决定预期的依赖树。规则 B：npm workspace 的锁文件在 workspace 包下安装了包
+（`<P>/node_modules/...`）时，这些根也一并接受；锁文件中的每个安装位置、每个已安装包的每条依赖边（在锁文件内按 Node
+的查找顺序解析，区分必需与可选，peer 按 `peerDependenciesMeta.optional`）、每个 workspace 链接和每个 `.bin` 链接都必须
+与磁盘一致：必需边的落点已安装且版本满足声明的范围；根与各 workspace 的声明与锁文件源码条目相同；磁盘、安装记录与
+锁文件按位置三方一致；磁盘上没有锁文件未列出的包，包旁边没有多余文件；每个 `.bin` 项逐字链接到所在 `node_modules`
+中唯一提供该命令的直接子包的 bin 文件，且可执行。规则 D：pnpm 10、`nodeLinker: isolated`、lockfile v9、根目录没有
+入库 `package.json`（入库 `pnpm-workspace.yaml`）的工作区，根 `node_modules` 必须是纯虚拟 store（只有
+`.modules.yaml`、`.pnpm`、`.pnpm-workspace-state-v1.json`），其余每个根都是 importer；importer 链接、store 包及其依赖
+链接、`.modules.yaml` 记录的私有提升链接和每个 `.bin` shim 都由锁文件与 pnpm 10 的 store 命名推出并与磁盘核对。
+pnpm 用哈希缩短的 store 名、推不出的别名、固定语法（精确版本、`^`、`~`、比较符、交集、`||`、`x`/`*`、连字符区间；
+从不调用项目自己的 `semver`）之外的范围，以及 `NODE_PATH` 指向已捕获根之外的 pnpm shim，都在支持范围之外。
+此前已支持的布局中，这些解析结论只记录（`resolution_warnings`）不拒绝，只有锁文件声明的 workspace 链接执行新的链接
+契约。将被材料化的每个路径都必须被入库的 `.gitignore` 忽略（一次批量 `check-ignore --stdin -z -v -n`；匹配规则是
+取反规则即「未忽略」，`info/exclude` 和用户级 excludes 不是合法来源）。否则整组拒绝，任何角色都不会获得工具。接受的 root 会移入控制器私有存储，仅在对应 P0/P1
 调用期间私有复制到该 writer checkout，并在 Core 捕获候选前删除。捕获被跳过时会保留调用方受跟踪文件；
 仅角色本地的依赖副本是可选的，调用方原始 checkout 不会被修改。依赖清单以紧凑 JSON 写入，写入前就按读取上限
 （16 MiB）检查；超过上限的捕获会被跳过并把 root 放回 arena，不会出现采集成功、角色却读不了的情况。
@@ -219,7 +232,9 @@ arena 中所有外层 `node_modules`。pnpm 工程只有每个 root 都具备被
 `failure_count`），不会被静默忽略。权限位不是硬边界：候选能以同一用户运行任意项目代码，真正的边界是进程身份与
 文件系统。因此捕获记录同时带 `manifest_sha256`，即实际写出的清单字节的 sha256（另有 `basis: "tracked-lock"`
 和失败时的封闭 `reason_code`）。控制器在内存中持有这个摘要，writer 复制、每次验证的检查包装器（经命令行传入）
-和 baseline 观测都核对同一个值，从不以磁盘重读的结果自我认证。
+和 baseline 观测都核对同一个值，从不以磁盘重读的结果自我认证。清单（`long-horizon/dependency-manifest/v2`）还带
+`expected` 预期条目、依赖 `edges`、`bundled` 包与 `layout`，并把每个 identity 文件记为 `"<mode> <blob>"`，
+Git mode 改变也算 identity 变化；v1 清单仍可读。
 
 Core 每次公开验证都会从候选提交新建一次性检出，其中没有被忽略的依赖。只有当候选中被跟踪的 manifest、
 锁文件与工作区配置逐个 blob 与捕获时相同，检查包装器才会在第一条检查前把私有依赖复制进该检出：目标必须空闲、
@@ -234,12 +249,25 @@ Core 每次公开验证都会从候选提交新建一次性检出，其中没有
 | （无 `dependency_handoff`） | 本次运行没有捕获 | 照常运行，无依赖 |
 | `identity_changed` | 候选改了 manifest 或锁文件 | 照常运行，无依赖 |
 | `occupied` | 目标或其父目录被候选内容占用 | 照常运行，无依赖 |
+| `candidate_resolution_root` | 候选提交的 `node_modules` 位于某条已捕获依赖边的查找路径上（或清单没有完整的边集合） | 照常运行，无依赖 |
 | `unsealed` | 检出不是封存的候选检出，拿不到可信的初始状态 | 照常运行，不交接 |
 | `copy_failed_clean` | 未复制（目标未被候选规则忽略）或复制失败，清理后确认目标不存在 | 照常运行，无依赖 |
 | `capture_invalid` | 摘要不符、清单不可读或格式错误 | **全部拒绝** |
 | `copy_failed_dirty` | 复制失败且清理未确认 | **全部拒绝** |
-| `materialized_watched` | 复制完成，根与父目录都是真实目录，监控已建立 | 运行，受监控 |
+| `materialized_watched` | 复制完成，全部材料化路径被候选入库规则忽略，预期条目核对通过，监控已建立 | 运行，受监控 |
 | `materialized_unwatched` | 复制完成，但交接后校验失败或监控建不起来 | **全部拒绝** |
+
+复制完成后、任何命令拿到副本之前，包装器在真实目录上按候选的规则批量查询全部材料化路径；未被忽略或规则不来自入库
+`.gitignore` 时删除副本（`copy_failed_clean`，原因 `not_ignored_by_candidate`；删除无法确认则 `copy_failed_dirty`）。
+随后按清单的预期条目核对副本：每个安装位置的 `package.json`、每个声明链接的目标逐字相同、每个 `.bin` 项解析到提供者
+的可执行文件；监控每次复原后重做这项核对，writer 副本也做同样的核对。
+
+检出自己的外层 `node_modules`（候选提交的内容）在检出封存后、复制之前记录初始状态。每条命令对它们（以及之后新长出的
+根）的改动记入该命令结果的 `outer_root_residue`；第一条派生检查之前、派生检查之间和最后一条命令之后，先把检出放回候选，
+再删除新增的、未跟踪且被忽略的条目，然后确认这些根与初始状态相同（目录只按 inode 和 mode）。supplied 命令之间仍共享
+检出。无法确认时，其后的所有命令都以 `dependency_integrity` 拒绝。有交接的派生检查结果带 `acceptance_eligible` 与
+封闭的 `acceptance_reason`：只有从受监控副本启动、没有改动安装放置的条目、外层根保持不变，且自身输出中有测试汇总
+（Jest、Vitest、TAP / node:test、Mocha）并至少执行了一个测试的检查，才可作为「交接的依赖执行到真实断言」的证据。
 
 「全部拒绝」作用于本次观测的整个检查集合：任务提供方的 supplied 命令与派生检查共用同一检出，所以它们同样不启动，
 每一行都失败并带 `dependency_prerequisite`（`dependency_integrity`，`value` 为 `not run`）。
@@ -292,8 +320,8 @@ mtime）。每条派生检查结束时及下一条派生检查开始前逐项比
 
 | `status` | 例子 | 路由 |
 | --- | --- | --- |
-| `supported` | 根 pnpm、根 npm + 入库锁文件 | 否，跑 LH |
-| `unsupported_layout` | `npm_untracked_lock`、`foreign_lock`、`npm_multi_root_independent`、`npm_workspace_roots`、`pnpm_no_root_manifest`、`package_manager_mismatch`、`npm_lock_v1` | **是** |
+| `supported` | 根 pnpm、根 npm + 入库锁文件、规则 B（npm workspace 子根）、规则 D（pnpm 根目录无 package.json） | 否，跑 LH |
+| `unsupported_layout` | `npm_untracked_lock`、`foreign_lock`、`npm_multi_root_independent`、`pnpm_no_root_manifest`（规则 D 超出支持的 pnpm 范围）、`range_unsupported`、`npm_alias_unsupported`、`package_manager_mismatch`、`npm_lock_v1` | **是** |
 | `unsafe` | 只有 `install_drift`、`nested_install_record`、`root_not_ignored` 三个子码 | **是** |
 | `unsafe` | 其他（标记有歧义、根下有入库文件、根是链接等） | 否，捕获会拒绝并由 LH 记录 |
 | `resource` | 各类上限 | 否 |
