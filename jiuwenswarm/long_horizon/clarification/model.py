@@ -484,10 +484,20 @@ class JiuwenClarificationModel(ClarificationModelRunner):
 
     @property
     def public_check_repository_context(self) -> str:
+        # A task's own delivery instruction ("work in a new branch from main and
+        # commit everything") becomes a criterion like any other. Its branch
+        # name is not observable here, but what the delivery leaves in the
+        # candidate checkout is; reporting it unavailable stops the whole review.
         return ("\n\nVerification runtime: registered checks run in the detached candidate checkout. "
                 "Use candidate-local Git history and the supplied frozen commit ID. "
-                "No primary workspace path or branch reflog is supplied. If primary branch evidence is "
-                "explicitly required and unavailable, report unavailable.")
+                "No primary workspace path, branch name or branch reflog is supplied. "
+                "For a generic branch-and-commit delivery criterion, verify the committed candidate using "
+                "candidate-local Git evidence. If a frozen baseline commit ID is supplied, use "
+                "`git merge-base --is-ancestor <id> HEAD` (equality is allowed). Do not require a positive "
+                "commit count, a nonempty diff, or an attached branch. Check that "
+                "`git status --porcelain --untracked-files=all` is empty before running other probes. "
+                "Do not report unavailable solely because HEAD is detached. These checks do not establish "
+                "the primary branch name or its creation.")
 
     def __init__(self, *, worker: Any, snapshot: WorkspaceSnapshot, output_dir: Path,
                  timeout_seconds: float = 7200.0, runtime_evidence: str = "",
