@@ -1906,3 +1906,26 @@ def test_pnpm_keeps_an_empty_bin_map_and_reads_no_directory(tmp_path):
 
     assert decision.status == "supported", decision
     assert record["status"] == "ready", record
+
+
+# -- review round 16 -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field_name", ["dependencies", "devDependencies", "optionalDependencies"])
+def test_an_importer_field_that_is_no_map_is_a_finding_not_an_exception(tmp_path, field_name):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    lock = PNPM_LOCK.replace(
+        "  packages/core:\n    dependencies:\n",
+        f"  packages/core:\n    {field_name}: true\n    dependencies:\n"
+        if field_name != "dependencies"
+        else "  packages/core:\n    dependencies: true\n    devDependencies:\n",
+    )
+    write(repo / "pnpm-lock.yaml", lock)
+    write(repo / STORE / "lock.yaml", lock)
+    git(repo, "commit", "-q", "-am", "a malformed importer field")
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "lock_invalid"), record
+    assert (decision.reason_code, decision.routes) == ("lock_invalid", False), decision

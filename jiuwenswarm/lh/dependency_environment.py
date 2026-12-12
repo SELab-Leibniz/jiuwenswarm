@@ -1669,6 +1669,12 @@ def _qualify_pnpm_no_root(
     if not ok:
         return tuple(sorted(paths)), None
     importers = lock.get("importers") if isinstance(lock.get("importers"), dict) else {}
+    for importer, entry in importers.items():
+        fields = ("dependencies", "devDependencies", "optionalDependencies")
+        if isinstance(entry, dict) and any(not isinstance(entry.get(name), (dict, type(None))) for name in fields):
+            # Checked before anything reads them: a field of another type is a malformed lock.
+            _note(findings, _Reject(f"malformed pnpm importer dependencies: {str(importer)[:120]}", code="lock_invalid"))
+            return tuple(sorted(paths)), None
     directories = sorted(
         {str(key).strip().removeprefix("./").rstrip("/") for key in importers} - {"", "."}
     )
