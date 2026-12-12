@@ -735,7 +735,8 @@ def _member_link_gone_everywhere(repo: Path) -> None:
 
 def _extra_node_modules_inside_a_package(repo: Path) -> None:
     # Review round 11's original input: lib/ is no published test directory, so nothing proves it a fixture.
-    install_package(repo, "node_modules/helper/lib/node_modules/runner", {"version": "9.9.9"})
+    # An unlocked name, so only the test-directory rule refuses it (review round 14).
+    install_package(repo, "node_modules/helper/lib/node_modules/fixture-only", {"version": "9.9.9"})
 
 
 def _oversized_package_json(repo: Path) -> None:
@@ -1172,19 +1173,20 @@ def _provider_file_through_a_missing_component(repo: Path) -> None:
 def _test_directory_reached_by_a_static_import(repo: Path) -> None:
     _set_manifest(repo, "node_modules/helper", main="index.js")
     write(repo / "node_modules/helper/index.js", "module.exports = require('./test/use');\n")
-    write(repo / "node_modules/helper/test/use.js", "module.exports = require('runner');\n")
-    install_package(repo, "node_modules/helper/test/node_modules/runner", {"version": "9.9.9"})
+    write(repo / "node_modules/helper/test/use.js", "module.exports = require('fixture-only');\n")
+    install_package(repo, "node_modules/helper/test/node_modules/fixture-only", {"version": "9.9.9"})
 
 
+# The fixtures below hold an unlocked name: a locked one would be refused before the rule each tests.
 def _test_directory_behind_wildcard_exports(repo: Path) -> None:
     _set_manifest(repo, "node_modules/helper", exports={"./*": "./test/*.js"})
-    install_package(repo, "node_modules/helper/test/node_modules/runner", {"version": "9.9.9"})
+    install_package(repo, "node_modules/helper/test/node_modules/fixture-only", {"version": "9.9.9"})
 
 
 def _exports_pattern_covering_everything(repo: Path) -> None:
     # "./*" names no directory, yet reaches test/ as much as anything else.
     _set_manifest(repo, "node_modules/helper", exports={"./*": "./*.js"})
-    install_package(repo, "node_modules/helper/test/node_modules/runner", {"version": "9.9.9"})
+    install_package(repo, "node_modules/helper/test/node_modules/fixture-only", {"version": "9.9.9"})
 
 
 ROUND_12_B = {
@@ -1376,7 +1378,7 @@ def _optional_alias_importer_answered_by_an_ancestor(repo: Path) -> None:
 
 
 def _fixture_reached_through_a_linked_entry(repo: Path) -> None:
-    # helper's main is index.js, a link to test/use.js, which requires runner: test/node_modules/runner answers.
+    # helper's main is index.js, a link to test/use.js, which requires fixture-only: test/node_modules answers.
     _set_manifest(repo, "node_modules/helper", main="index.js")
     write(repo / "node_modules/helper/test/use.js", "module.exports = require('fixture-only');\n")
     (repo / "node_modules/helper/index.js").unlink()
@@ -1491,10 +1493,11 @@ def _madge_shaped(repo: Path, *, code_reaches_test: bool) -> None:
         main="./lib/api",
         scripts={"test": "mocha test/*.js", "pretest": "./test/output.sh"},
     )
-    body = "module.exports = require('../test/x');\n" if code_reaches_test else "module.exports = {};\n"
+    # test/cjs/x.js is in the fixture's subtree: its `fixture-only` is test/cjs/node_modules/fixture-only.
+    body = "module.exports = require('../test/cjs/x');\n" if code_reaches_test else "module.exports = {};\n"
     write(repo / "node_modules/helper/lib/api.js", body)
     write(repo / "node_modules/helper/CHANGELOG.md", "Moved fixtures to ./test/cjs/ (see `require('./test/x')`).\n")
-    write(repo / "node_modules/helper/test/x.js", "module.exports = require('fixture-only');\n")
+    write(repo / "node_modules/helper/test/cjs/x.js", "module.exports = require('fixture-only');\n")
     install_package(repo, "node_modules/helper/test/cjs/node_modules/fixture-only", {"version": "1.0.0"})
 
 
