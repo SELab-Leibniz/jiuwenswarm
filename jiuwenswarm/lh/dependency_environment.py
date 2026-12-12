@@ -455,10 +455,21 @@ def _value(findings: list[Exception] | None, read: Callable[..., Any], *args: An
 
 
 def _same_bytes(path: Path, expected: bytes) -> bool:
+    """Whether a regular file holds exactly ``expected``; read only when the sizes agree.
+
+    ``expected`` is a tracked blob already held within its read bound, so the
+    read is bounded by it; a file of another size is simply different.
+    """
     try:
-        return path.read_bytes() == expected
+        info = os.lstat(path)
     except OSError as exc:
         raise _Skip(f"cannot read dependency metadata: {exc}", code="read_failed") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_size != len(expected):
+        return False
+    data = read_bounded(str(path), len(expected))
+    if data is None:
+        raise _Skip("cannot read dependency metadata", code="read_failed")
+    return data == expected
 
 
 def _validate_roots(
@@ -540,7 +551,9 @@ def _validate_roots(
                     )
         else:
             nested_lock = workspace / relative / ".pnpm/lock.yaml"
-            if os.path.lexists(nested_lock) and _passes(
+            if os.path.lexists(workspace / relative / ".pnpm") and not _is_real_directory(workspace / relative / ".pnpm"):
+                _note(findings, _Reject(f"nested pnpm store is not a real directory: {relative}", code="root_not_directory"))
+            elif os.path.lexists(nested_lock) and _passes(
                 findings, _regular_file, nested_lock, f"{relative}/.pnpm/lock.yaml"
             ):
                 read, same = _value(findings, _same_bytes, nested_lock, lock_bytes)
@@ -1324,14 +1337,15 @@ def _assert_materialized_ignored(
         _note(findings, _Skip("dependency Git inspection failed: check-ignore", code="git_failed"))
         return paths
     sources = {path for path in tracked if path.rsplit("/", 1)[-1] == ".gitignore"}
+    problems: list[Exception] = []
     for path, kind in ignore_findings(verdicts, sources):
         if path.rstrip("/") in roots and kind == "not_ignored":
             code = "root_not_ignored"
         else:
             code = "entry_not_ignored" if kind == "not_ignored" else "ignore_source_untracked"
-        _note(findings, _Reject(f"materialized dependency path is not ignored by a tracked rule: {path}", code=code))
-        if findings is not None:
-            break
+        problems.append(_Reject(f"materialized dependency path is not ignored by a tracked rule: {path}", code=code))
+    # Every failing path takes part in the ranking, not only the first one (review round 12).
+    _note_all(findings, problems)
     return paths
 
 
@@ -1638,8 +1652,11 @@ def _qualify_pnpm_no_root(
     except (UnicodeDecodeError, yaml.YAMLError) as exc:
         _note(findings, _Reject(f"pnpm metadata is not safe YAML: {exc}", code="lock_invalid"))
         return tuple(sorted(paths)), None
-    if not isinstance(lock, dict) or not isinstance(modules, dict):
-        _note(findings, _Reject("pnpm lock or node_modules/.modules.yaml is unusable", code="pnpm_no_root_manifest"))
+    if not isinstance(lock, dict):
+        _note(findings, _Reject("the tracked pnpm lock is not a map", code="lock_invalid"))
+        return tuple(sorted(paths)), None
+    if not isinstance(modules, dict):
+        _note(findings, _Reject("node_modules/.modules.yaml is not a map", code="pnpm_store_mismatch"))
         return tuple(sorted(paths)), None
     ok, identity = _value(findings, _identity_for_head, workspace, deadline=deadline, clock=clock)
     if not ok:
@@ -1821,6 +1838,17 @@ def _effective_rules(path: Path) -> bool:
     except OSError as exc:
         raise _Skip(f"cannot read a Git rule file: {exc}", code="read_failed") from exc
     return any(line.strip() and not line.strip().startswith(b"#") for line in lines)
+
+
+def _negates(path: Path) -> bool:
+    """Whether a Git rule file holds a negation (``!pattern``) among its effective rules."""
+    if not _effective_rules(path):
+        return False
+    try:
+        lines = path.read_bytes()[: _MAX_TREE_BYTES].splitlines()
+    except OSError as exc:
+        raise _Skip(f"cannot read a Git rule file: {exc}", code="read_failed") from exc
+    return any(line.strip().startswith(b"!") for line in lines)
 
 
 def _config_problem(workspace: Path, *, deadline: float | None, clock: Callable[[], float]) -> str | None:
@@ -2131,6 +2159,14 @@ def _check_workspace_consistency(
             raise _diverges("a tracked manifest, lock or rule file would not be in the prepared tree")
     # The other direction: a tracked file the fresh repository would leave out because a
     # user-level rule the caller overrides locally applies there again (rev 11, review 1).
+    # The caller's info/exclude outranks core.excludesFile, and a negation there can
+    # re-include a file the inherited rules ignore; the fresh repository has neither.
+    common = _git(workspace, "rev-parse", "--git-common-dir", deadline=deadline, clock=clock).stdout.strip()
+    common_dir = Path(os.fsdecode(common))
+    if not common_dir.is_absolute():
+        common_dir = workspace / common_dir
+    if _negates(common_dir / "info" / "exclude"):
+        raise _diverges("the repository's info/exclude re-includes paths")
     inherited = _inherited_excludes_file(workspace, deadline=deadline, clock=clock)
     for flag in (False, True):
         fresh = _ignore_matches(
@@ -2342,6 +2378,7 @@ def capture_dependency_input(
         # Every qualification finding is collected, then the one the decision table ranks
         # first is the capture's reason: the same reason the preflight gives (section 4.2).
         findings: list[Exception] = []
+        _passes(findings, _root_links_contained, workspace, found, max_entries=max_entries, deadline=deadline, clock=clock)
         if "pnpm-lock.yaml" in tracked and "package.json" not in tracked:
             # Rule D: the workspace file and the pnpm lock stand in for the root manifest.
             layout, label = "pnpm-no-root-manifest", "pnpm-no-root-manifest"
@@ -2418,10 +2455,6 @@ def capture_dependency_input(
                 # Each names the source, the declared range and the location it resolved to.
                 "samples": [str(problem)[:300] for problem in recorded[:_SEAL_FAILURES_LISTED]],
             }
-        _passes(
-            findings, _root_links_contained, workspace, [item for item in found if item[0] in roots],
-            max_entries=max_entries, deadline=deadline, clock=clock,
-        )
         # P6 on the real directories, before anything moves.
         ok, paths = _value(
             findings, _assert_materialized_ignored, workspace, roots, tracked,

@@ -689,3 +689,13 @@ def test_a_root_lock_that_claims_a_subproject_is_not_independent(tmp_path):
     decision = decide(delegation_with_a_root_lock(tmp_path, claims=True))
 
     assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", "npm_unrecognised_roots", False)
+
+
+def test_a_negation_in_info_exclude_cannot_hide_an_inherited_rule(tmp_path, isolated_git_configuration):
+    """Review round 12: info/exclude outranks core.excludesFile, and the fresh repository has no info/exclude."""
+    repo = meriyah(tmp_path)
+    write(isolated_git_configuration / ".config/git/ignore", ".gitignore\n")
+    git(repo, "config", "core.excludesFile", os.devnull)
+    write(repo / ".git/info/exclude", "!.gitignore\n")
+
+    assert diverges(decide(repo))
