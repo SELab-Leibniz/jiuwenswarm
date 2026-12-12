@@ -517,12 +517,12 @@ def lh_unsupported_reason(source: str, lh_argv: list[str]) -> str | None:
         if workspace is None or not workspace.cwd:
             return None
         target = Path(workspace.cwd).expanduser().resolve(strict=True)
-        reason = unsupported_dependency_layout(target, deadline=time.time() + 60.0)
+        decision = unsupported_dependency_layout(target, deadline=time.time() + 60.0)
     except Exception:  # noqa: BLE001 - routing must never fail the run
         return None
-    if reason is None:
+    if not decision.routes:
         return None
-    return f"unsupported dependency layout for public checks: {reason}"[:500]
+    return f"unsupported dependency layout for public checks: {decision.status}/{decision.reason_code}"
 
 
 async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter) -> OneShotRunResult:

@@ -27,6 +27,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_git_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The preflight reads every Git configuration scope; keep the test machine's own out of it."""
+    home = tmp_path / "home"
+    (home / ".config").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+
+
 def git(repo: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
 
@@ -68,12 +77,14 @@ def test_a_project_without_node_modules_keeps_lh(tmp_path):
     write(repo / "main.py", "print(1)\n")
     git(repo, "add", ".")
     git(repo, "-c", "user.email=a@b.invalid", "-c", "user.name=a", "commit", "-qm", "b")
-    assert unsupported_dependency_layout(repo) is None
+    decision = unsupported_dependency_layout(repo)
+    assert (decision.status, decision.reason_code, decision.routes) == ("not_applicable", "no_node_modules", False)
 
 
 def test_a_supported_root_npm_install_keeps_lh(tmp_path):
     repo = npm_repo(tmp_path, track_lock=True, roots=("node_modules",))
-    assert unsupported_dependency_layout(repo) is None
+    decision = unsupported_dependency_layout(repo)
+    assert (decision.status, decision.routes) == ("supported", False)
     # The preflight agrees with the capture it predicts.
     record = capture_dependency_input(repo, tmp_path / "input")
     assert record["status"] == "ready"
@@ -82,23 +93,41 @@ def test_a_supported_root_npm_install_keeps_lh(tmp_path):
 def test_an_untracked_lock_is_reported_and_leaves_the_workspace_untouched(tmp_path):
     repo = npm_repo(tmp_path, track_lock=False, roots=("node_modules",))
     before = sorted(str(p.relative_to(repo)) for p in repo.rglob("*"))
-    reason = unsupported_dependency_layout(repo)
-    assert reason == "root package.json and a supported lock file are not tracked"
+    decision = unsupported_dependency_layout(repo)
+    assert (decision.status, decision.reason_code, decision.routes) == (
+        "unsupported_layout", "npm_untracked_lock", True,
+    )
     assert sorted(str(p.relative_to(repo)) for p in repo.rglob("*")) == before
     assert capture_dependency_input(repo, tmp_path / "input")["status"] == "skipped"
 
 
 def test_npm_roots_outside_the_repository_root_are_reported(tmp_path):
     repo = npm_repo(tmp_path, track_lock=True, roots=("backend/node_modules", "frontend/node_modules"))
-    reason = unsupported_dependency_layout(repo)
-    assert reason == "npm dependency roots other than the root node_modules are not supported"
+    # The root lock claims neither subdirectory and neither has its own lock: not a
+    # layout the decision table names, so the run keeps --lh and the capture rejects it.
+    decision = unsupported_dependency_layout(repo)
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", "npm_unrecognised_roots", False)
     assert capture_dependency_input(repo, tmp_path / "input")["status"] == "rejected"
+
+
+def test_independent_npm_projects_are_reported(tmp_path):
+    repo = npm_repo(tmp_path, track_lock=True, roots=("backend/node_modules", "frontend/node_modules"))
+    for project in ("backend", "frontend"):
+        (repo / project / "package-lock.json").write_text((repo / "package-lock.json").read_text())
+    git(repo, "rm", "-q", "package-lock.json")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "independent projects")
+    decision = unsupported_dependency_layout(repo)
+    assert (decision.status, decision.reason_code, decision.routes) == (
+        "unsupported_layout", "npm_multi_root_independent", True,
+    )
 
 
 def test_a_git_failure_is_not_reported_as_a_layout(tmp_path, monkeypatch):
     repo = npm_repo(tmp_path, track_lock=False, roots=("node_modules",))
     (repo / ".git").rename(repo / ".git-moved")
-    assert unsupported_dependency_layout(repo) is None
+    decision = unsupported_dependency_layout(repo)
+    assert (decision.status, decision.routes) == ("inspection_failed", False)
 
 
 def run_document(tmp_path: Path, workspace: Path) -> Path:
