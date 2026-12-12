@@ -247,6 +247,38 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     链接指向的入库包），不符即该行不具验收资格；然后放回候选、恢复外层根与交接根，最后再核对一次预期条目，不符即进入完整性失败状态（用例
     `test_the_last_check_gets_its_final_put_back_and_confirmation`，变异 `final-boundary`）。
 
+**H. 第 13 轮复审的修订（待复审）。** 6 个阻塞项逐项回应，每项先有复现反例的测试（在 `7a1dd316` 上失败），并有独立变异。另更正第 22 条与
+第 27 条的变异描述：「严格解析」与「原路径按写法可达」两道检查拦同一棵树，任一单独都能拦住，没有可被单点变异杀死的形式，变异脚本中以注释说明；
+`final-boundary` 变异只去掉放回前的核对，最终放回与恢复后核对由 `test_the_last_check_gets_its_final_put_back_and_confirmation` 新增的
+「工作区 manifest 恢复为提交时的字节」断言保护。
+
+28. **规则 D 可选 importer 边的祖先替代（阻塞 1）。** 任何缺失的可选 importer 依赖（普通名称、显式 `npm:` alias、`link:` 都算）沿该 importer 的
+    完整查找路径（`lookup_directories`）检查：除预期位置外有任何同名条目即拒绝（`pnpm_store_mismatch`）。用例
+    `optional-alias-importer-answered-by-an-ancestor`（嵌套 importer `packages/core/child` 的 `tiny: npm:other@^2.0.0` 缺失，祖先
+    `packages/core/node_modules/tiny` 会作答），变异 `d-optional-ancestor`。
+29. **夹具的真实运行入口（阻塞 2）。** 在第 23 条之外再加两条：①包内（测试目录之外）任何符号链接——包括入口文件本身——的严格解析结果落在
+    该测试目录内即不算夹具（用例 `fixture-reached-through-a-linked-entry`，变异 `fixture-linked-entry`）；②夹具 `node_modules` 中只要有任何
+    lock 中出现过的包名（Node 内建模块名除外：裸 `require` 对它们永远返回内建模块），就不算夹具——无论该目录经何种路径（包括字符串拼接的
+    相对导入，静态扫描看不到）被到达，被锁定的版本都不会被顶替（用例 `fixture-holding-a-locked-name`，变异 `fixture-locked-names`）。
+    夹具中只能有不在 lock 中的包名，于是即使测试目录的代码被运行，也只会得到 lock 根本不提供的包，而不会改变任何锁定依赖的解析。
+30. **npm 声明错误在磁盘检查之前判定（阻塞 3）。** ①workspace link 的目标名称与入库 manifest 的核对移到磁盘状态检查之前（用例
+    `workspace-declaration-with-its-link-missing`，变异 `link-declaration-first`）；②workspace 源码条目在 lock 中的 `bin` 与入库 `package.json`
+    的 `bin` 不同，改用独立的不可折叠原因码 `bin_declaration_mismatch`（只在严格布局中强制），不再写成会被折叠的 `bin_link_mismatch`
+    （用例 `bin-declaration-conflict-beside-drift`、`workspace-bin-only-in-its-manifest`，变异 `bin-declaration`）。已安装包的 `package.json`
+    与 lock 之间的 bin 差异仍是安装状态的差异（`bin_link_mismatch`）。
+31. **A2 识别首行 BOM（阻塞 4）。** 判断取反规则前先去掉规则文件开头的 UTF-8 BOM，与 Git 的读法一致（用例
+    `test_a_negation_after_a_byte_order_mark_is_still_a_negation`，变异 `bom-negation`）。
+32. **交接的 workspace 命令（阻塞 5）。** 交接后对每个 `.bin` 项最终落在捕获根之外（即候选自己的 workspace 源码中）的命令文件记录 sha256，
+    取自封存的候选检出，候选提交本身的修改因此保留；每个恢复边界的放回前核对、放回后确认，以及每条派生检查启动前都比对，不同即进入完整性
+    失败状态（放回前的不同使该行不具验收资格）。用例 `test_a_handed_workspace_command_rewritten_behind_git_stops_the_next_check`，变异
+    `workspace-commands`。
+33. **T6 链接祖先（阻塞 6）。** ①旧 pnpm 布局中不是真实目录的根，记 `root_not_directory` 后不再检查其下任何标记或 lock（不经链接读取）；
+    npm workspace 子根、独立多根与规则 D 的标记检查也先确认根是真实目录；②规则 D 的私有提升层 `.pnpm/node_modules` 不是真实目录时判
+    `store_not_pure`，其下的链接与 shim 都不再查看。用例 `test_a_linked_old_pnpm_importer_root_is_never_read_through`、
+    `test_a_linked_hoisted_layer_is_refused_before_anything_below_it_is_read`，变异 `legacy-linked-root`、`hoist-linked`。
+
+非阻塞项：恢复前核对与 `package.json` 解析对过深嵌套的 JSON（`RecursionError`）按读取失败处理；最后一条命令的测试增加了恢复后原始字节的断言。
+
 尚未处理的非阻塞项：P6 中根目录带斜杠与不带斜杠查询的统一、旧布局中已声明但磁盘缺失的 workspace link 的专门用例、v1 writer identity
 兼容测试（非阻塞 5）；正文 §3.3/§3.4 与验收表尚未逐条并入本节（非阻塞 6，本节即当前语义）；真实镜像最终验收（非阻塞 7）。
 

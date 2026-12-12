@@ -345,7 +345,8 @@ mtime）。每条派生检查结束时及下一条派生检查开始前逐项比
 `unsupported_layout` > `supported`。`install_drift`、`nested_install_record` 只在 npm workspace 域里判定；
 同一布局有可路由的码（安装偏离或超出支持范围的布局限制，如 `pnpm_shim_absolute_node_path`）时，由安装状态推出的
 `.bin`、遮蔽与链接发现按该码判定，计划外的安全检查、上限与读取失败不受影响。包内发布的测试目录（`test`、`tests`、`__tests__`、`spec`、`fixtures` 等）下的夹具 `node_modules`，在子树里没有 lock
-安装位置、入口（含 `exports` 通配）不指向该目录、包的其他源码也没有相对路径指向它时，只记警告 `nested_fixture_node_modules`；
+安装位置、其中没有 lock 出现过的包名（Node 内建模块名除外）、入口（含 `exports` 通配与链接）不指向该目录、包的其他源码也没有
+相对路径指向它时，只记警告 `nested_fixture_node_modules`；交接的 workspace 命令文件在每个恢复边界与每条派生检查启动前按内容核对；
 可由 lock 与入库 manifest 判定的 workspace 声明错误使用独立的 `workspace_declaration_mismatch`，从不折叠；pnpm 包自己的 bin 可以出现在
 它自己的 `node_modules/.bin`。多个独立 npm 子项目（根目录可以有一个不涉及任何子项目的 npm lock）只做通用安全检查。正式捕获在同一组发现上
 按同一优先级给出原因。

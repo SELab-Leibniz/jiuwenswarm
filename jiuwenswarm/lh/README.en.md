@@ -523,8 +523,11 @@ difference, or a layout limit such as `pnpm_shim_absolute_node_path`), the
 while safety checks outside the plan, bounds and read failures keep their own
 rank. A fixture `node_modules` inside a package's published test directory (`test`,
 `tests`, `__tests__`, `spec`, `fixtures`, ...), with no lock location below it,
-no entry (wildcard exports included) reaching that directory and no relative
-path to it in the package's other sources, is only a warning,
+no package name the lock knows (Node built-ins aside) inside it, no entry
+(wildcard exports and links included) reaching that directory and no relative
+path to it in the package's other sources, is only a warning (handed workspace
+command files are checked by content at every boundary and before every
+derived start),
 `nested_fixture_node_modules`; a workspace declaration error the lock and the
 tracked manifests decide alone is `workspace_declaration_mismatch`, never
 folded; a pnpm package's own bins may sit in

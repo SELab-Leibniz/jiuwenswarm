@@ -148,7 +148,7 @@
       "source_sha256": "1dd32d90e8ceeb0a5d5a0589d5444d85bc893bc627f40d6aa116f83c6f3ceed8"
     },
     "jiuwenswarm/lh/check_prerequisites.py": {
-      "sha256": "7cb9f78a70d3c666729b7b4f74dda97088e0bad85c6c6a6992de9bf2863402f5",
+      "sha256": "6a3f4f08260349906782d53a813962722d555d0a87bdc59c34c2ad8a98e4ddde",
       "source": "src/long_horizon/check_prerequisites.py",
       "source_sha256": "d58ac2f833315cf8a613584862f440c6c2b5a1c3a4d4bfc1a70cbaa31e9d641a"
     },
@@ -181,10 +181,10 @@
       "sha256": "9fd9de1aa4fac53efd2c0f10c726267a3620f2e607dc4904fbc7fcf11a2e768f"
     },
     "jiuwenswarm/lh/dependency_environment.py": {
-      "sha256": "f7b43ea71d20140070b90b6de1537c09029d871c38a1a276d0ba831c187989e4"
+      "sha256": "f5c772d2dd93facf89413a66c666c7fd0822d34d9d07a917dae3391a732c7c33"
     },
     "jiuwenswarm/lh/dependency_layouts.py": {
-      "sha256": "b6b7e9807e1182bcf425e92c803e459adcc8d96b584e4e7cd0d1ee8ecca2fee2"
+      "sha256": "15c49a0ecc60cc327c747e4dce2feaab466231a95fa6b39265ffbcfe8b63491b"
     },
     "jiuwenswarm/lh/early_acceptance_audit.py": {
       "sha256": "03d4a1d7c70d6883f23cc7bc49b7f5cd333a09efe7eca703051ffdc05ac9b95e",
