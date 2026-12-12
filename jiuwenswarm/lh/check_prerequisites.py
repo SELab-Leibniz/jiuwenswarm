@@ -12,7 +12,14 @@ left in it is recorded on that check's result.
 A Git checkout of the candidate carries none of the project's installed,
 ignored dependencies. When the controller captured them for this Work and the
 candidate still has the manifests and lock files they were installed for, the
-checkout receives its own copy before the first check (``_hand_over``). A
+checkout receives its own copy before the first check (``_hand_over``). The
+captured manifest is read once, authenticated against the digest the
+controller recorded at capture and passed on the command line, and the parsed
+object is what the copy and the guard use. The hand-over ends in one state of
+a closed table (``dependency_handoff.state``); a capture that cannot be
+authenticated, a partial copy whose removal is not confirmed, or a complete
+copy that cannot be watched refuses every check of the observation, supplied
+commands included. A
 failed derived check that names a project tool the checkout does not have is
 recorded as a missing dependency, not as candidate behavior: a tool named by
 its ``.bin`` name, or a file named by its path inside the install location of
@@ -69,6 +76,7 @@ import stat
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 # Only execution tools supplied by the runtime. A missing candidate executable
@@ -179,12 +187,31 @@ _DEPENDENCY_IDENTITY_NAMES = frozenset(
 _DEPENDENCY_MANIFEST_SCHEMA = "long-horizon/dependency-manifest/v1"
 _DEPENDENCY_MANIFEST_BYTES = 16 * 1024 * 1024
 _HANDOFF_SCHEMA = "long-horizon/dependency-handoff/v1"
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+# The hand-over states after which no check of the observation may start: the
+# capture cannot be authenticated, a partial copy could not be confirmed
+# removed, or a complete copy cannot be vouched for between checks.
+_REFUSING_HANDOFF_STATES = frozenset({"capture_invalid", "copy_failed_dirty", "materialized_unwatched"})
 _NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
 _PACKAGE_RUNNERS = frozenset({"npm", "pnpm", "yarn"})
 _TOKEN = re.compile(r"[A-Za-z0-9@._:+/-]+")
 # An npm package name as an install location spells it: ``name`` or ``@scope/name``.
 _PACKAGE_NAME = re.compile(r"(?:@[A-Za-z0-9][\w.~-]*/)?[A-Za-z0-9][\w.~-]*")
 _CHUNK = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class DependencyBinding:
+    """The controller-private dependency input of one Work and the digest its capture recorded.
+
+    The digest is the sha256 of the exact ``manifest.json`` bytes the capture
+    wrote. The controller holds it in memory; every consumer (writer copies,
+    each verification wrapper, the baseline observation) authenticates the
+    manifest it reads against this one value instead of trusting the file.
+    """
+
+    input_dir: Path
+    manifest_sha256: str
 
 
 def _git(arguments: list[str], root: str) -> subprocess.CompletedProcess:
@@ -288,12 +315,30 @@ def _checkout_identity(root: str) -> dict[str, str] | None:
     return identity
 
 
-def _read_dependency_manifest(input_dir: Path) -> dict:
+def _load_dependency_manifest(input_dir: Path, digest: object) -> dict:
+    """Read the captured manifest once, authenticate its bytes, then parse them.
+
+    ``digest`` is the value the controller holds from the capture record. The
+    bytes are read exactly once: the same bytes are hashed and parsed, so no
+    later reader can be handed a different manifest than the one that was
+    authenticated. Any failure is a ``ValueError`` (``capture_invalid``).
+    """
+    if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+        raise ValueError("the capture recorded no usable manifest digest")
     path = input_dir / "manifest.json"
     info = os.lstat(path)
     if not stat.S_ISREG(info.st_mode) or info.st_size > _DEPENDENCY_MANIFEST_BYTES:
         raise ValueError("dependency manifest is not a regular file within its read bound")
-    manifest = json.loads(path.read_bytes())
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        raw = stream.read(_DEPENDENCY_MANIFEST_BYTES + 1)
+    if len(raw) > _DEPENDENCY_MANIFEST_BYTES:
+        raise ValueError("dependency manifest exceeds its read bound")
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("dependency manifest differs from the one the capture recorded")
+    manifest = json.loads(raw)
+    if not isinstance(manifest, dict):
+        raise ValueError("dependency manifest is malformed")
     roots, entries, identity = manifest.get("roots"), manifest.get("entries"), manifest.get("identity")
     if (
         manifest.get("schema") != _DEPENDENCY_MANIFEST_SCHEMA
@@ -333,47 +378,68 @@ def _copy_dependency_file(source: Path, destination: Path, entry: dict) -> None:
         raise ValueError("captured dependency file changed: " + entry["path"])
 
 
-def _remove_copied(root: str, roots: list[str]) -> None:
+def _remove_copied(root: str, roots: list[str]) -> bool:
+    """Remove the roots this hand-over created and confirm each one is gone.
+
+    Every root is removed on its own and confirmed absent afterwards; no error
+    is ignored. A root that is no longer the real directory the copy created
+    (a link or a file put in its place) is not followed and counts as not
+    removed. ``False`` means the checkout may still hold part of the copy.
+    """
+    clean = True
     for relative in roots:
         target = os.path.join(root, relative)
-        if not os.path.lexists(target) or os.path.islink(target):
-            continue
-        for directory, _dirs, _files in os.walk(target):
-            try:
-                os.chmod(directory, 0o700)
-            except OSError:
-                pass
-        shutil.rmtree(target, ignore_errors=True)
+        try:
+            if os.path.lexists(target):
+                if os.path.islink(target) or not os.path.isdir(target):
+                    clean = False
+                    continue
+                _remove_tree(target)
+        except OSError:
+            clean = False
+        if os.path.lexists(target):
+            clean = False
+    return clean
 
 
-def _hand_over(input_dir: Path, root: str, manifest: dict | None = None) -> dict:
+def _handoff_status(state: str) -> str:
+    """The compatible two-valued ``status`` of a hand-over state."""
+    return "materialized" if state in ("materialized", "materialized_watched", "materialized_unwatched") else "skipped"
+
+
+def _hand_over(input_dir: Path, root: str, manifest: dict) -> dict:
     """Give this checkout its own copy of the dependencies captured for the Work.
 
-    Only for a candidate whose tracked manifests and lock files are, blob for
-    blob, the ones the dependencies were installed for: a candidate that
+    ``manifest`` is the one the wrapper read and authenticated; it is never read
+    again here. Only for a candidate whose tracked manifests and lock files are,
+    blob for blob, the ones the dependencies were installed for: a candidate that
     changed them gets nothing, because the installed tools would not be the
     locked ones. Destinations must be free, ignored by the candidate's own
     rules and below real directories. Every file is checked against the
     manifest's size and digest while it is copied; a failure removes what was
-    copied. Nothing outside this checkout is written.
+    copied and confirms the removal. Nothing outside this checkout is written.
+
+    The returned ``state`` is one of ``identity_changed``, ``occupied``,
+    ``copy_failed_clean``, ``copy_failed_dirty`` or ``materialized``; the
+    caller settles ``materialized`` as watched or unwatched.
     """
     started = time.monotonic()
-    summary: dict = {"schema": _HANDOFF_SCHEMA, "status": "skipped", "reason": "", "roots": []}
+    summary: dict = {"schema": _HANDOFF_SCHEMA, "status": "skipped", "state": "", "reason": "", "roots": []}
 
-    def done(status: str, reason: str = "") -> dict:
-        summary.update(status=status, reason=reason[:300], seconds=round(time.monotonic() - started, 3))
+    def done(state: str, reason: str = "") -> dict:
+        summary.update(
+            status=_handoff_status(state),
+            state=state,
+            reason=reason[:300],
+            seconds=round(time.monotonic() - started, 3),
+        )
         return summary
 
-    if manifest is None:
-        try:
-            manifest = _read_dependency_manifest(input_dir)
-        except (OSError, ValueError, AttributeError) as exc:
-            return done("skipped", f"captured dependency manifest is unavailable: {exc}")
     roots = list(manifest["roots"])
     summary["roots"] = roots
     if _checkout_identity(root) != manifest["identity"]:
         return done(
-            "skipped",
+            "identity_changed",
             "the candidate's package manifests or lock files are not the ones the dependencies were installed for",
         )
     for relative in roots:
@@ -381,12 +447,19 @@ def _hand_over(input_dir: Path, root: str, manifest: dict | None = None) -> dict
         for part in relative.split("/")[:-1]:
             parent = os.path.join(parent, part)
             if os.path.islink(parent) or not os.path.isdir(parent):
-                return done("skipped", f"dependency destination parent is not a real directory: {relative}")
+                return done("occupied", f"dependency destination parent is not a real directory: {relative}")
         if os.path.lexists(os.path.join(root, relative)):
-            return done("skipped", f"occupied dependency destination: {relative}")
+            return done("occupied", f"occupied dependency destination: {relative}")
         # The root does not exist yet: the trailing slash lets a directory-only rule match it.
-        if _git(["check-ignore", "-q", "--no-index", "--", relative + "/"], root).returncode != 0:
-            return done("skipped", f"dependency root is not ignored by the candidate's rules: {relative}")
+        ignored = _git(["check-ignore", "-q", "--no-index", "--", relative + "/"], root).returncode
+        if ignored != 0:
+            # Nothing has been copied: the destination is confirmed absent above.
+            reason = (
+                f"dependency root is not ignored by the candidate's rules: {relative}"
+                if ignored == 1
+                else f"the candidate's ignore rules could not be read: {relative}"
+            )
+            return done("copy_failed_clean", reason)
     source = input_dir / "roots"
     created: list[str] = []
     files = size = 0
@@ -417,10 +490,96 @@ def _hand_over(input_dir: Path, root: str, manifest: dict | None = None) -> dict
             # Directories stay owner-writable so that Core can remove the checkout.
             os.chmod(os.path.join(root, entry["path"]), (mode | 0o700) if entry["kind"] == "dir" else mode)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        _remove_copied(root, created)
-        return done("skipped", f"dependency copy failed: {exc}")
+        if _remove_copied(root, created):
+            return done("copy_failed_clean", f"dependency copy failed: {exc}")
+        return done("copy_failed_dirty", f"dependency copy failed and its removal was not confirmed: {exc}")
     summary.update(files=files, bytes=size)
     return done("materialized")
+
+
+def _handed_roots_intact(root: str, roots: list[str]) -> str | None:
+    """The v1 check after a hand-over: every copied root is a real directory below real directories."""
+    for relative in roots:
+        current = root
+        for part in relative.split("/"):
+            current = os.path.join(current, part)
+            try:
+                info = os.lstat(current)
+            except OSError:
+                return f"copied dependency root is missing: {relative}"
+            if not stat.S_ISDIR(info.st_mode):
+                return f"copied dependency root or its parent is not a real directory: {relative}"
+    return None
+
+
+def _receive_dependencies(
+    dependency_input: Path, digest: object, root: str, checkout: dict | None
+) -> tuple[dict, dict | None, "_DependencyGuard | None"]:
+    """Authenticate the captured input, hand it over and settle the hand-over state.
+
+    Returns the ``dependency_handoff`` record, the authenticated manifest (or
+    ``None`` when it could not be authenticated) and the guard watching the
+    copy. The manifest is read once, here; ``_hand_over`` and the guard get the
+    parsed object. States in ``_REFUSING_HANDOFF_STATES`` mean no check of this
+    observation may start.
+    """
+    started = time.monotonic()
+
+    def record(state: str, reason: str, roots: list | None = None, **extra) -> dict:
+        return {
+            "schema": _HANDOFF_SCHEMA,
+            "status": _handoff_status(state),
+            "state": state,
+            "reason": reason[:300],
+            "roots": list(roots or []),
+            **extra,
+            "seconds": round(time.monotonic() - started, 3),
+        }
+
+    try:
+        manifest = _load_dependency_manifest(dependency_input, digest)
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        return record("capture_invalid", f"captured dependency manifest cannot be authenticated: {exc}"), None, None
+    roots = list(manifest["roots"])
+    if checkout is None:
+        # Without a sealed checkout there is no trusted starting state to hand over into.
+        return record("unsealed", "the verification checkout is not a sealed checkout of the candidate", roots), (
+            manifest
+        ), None
+    try:
+        handoff = _hand_over(dependency_input, root, manifest)
+    except (OSError, subprocess.SubprocessError) as exc:
+        # Raised before or around the copy: whether anything is left decides the state.
+        left = [relative for relative in roots if os.path.lexists(os.path.join(root, relative))]
+        state = "copy_failed_dirty" if left else "copy_failed_clean"
+        return record(state, f"dependency hand-over failed: {exc}", roots), manifest, None
+    if handoff.get("state") != "materialized":
+        return handoff, manifest, None
+    problem = _handed_roots_intact(root, roots)
+    guard = None
+    if problem is None:
+        try:
+            guard = _DependencyGuard(dependency_input, root, manifest)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            # Without its identity the copy cannot be vouched for between checks.
+            problem = f"copied dependencies cannot be watched: {exc}"
+    if problem is not None:
+        handoff.update(status="materialized", state="materialized_unwatched", watched=False, reason=problem[:300])
+        return handoff, manifest, None
+    handoff.update(state="materialized_watched", watched=True)
+    return handoff, manifest, guard
+
+
+def _collection_refusal(handoff: dict) -> str:
+    """The command every check of a refused observation runs instead of its own."""
+    message = (
+        "dependency_integrity: the captured project dependencies could not be handed to this verification ("
+        + str(handoff.get("state"))
+        + ": "
+        + str(handoff.get("reason") or "")
+        + "); this check was not run"
+    )
+    return "printf '%s\\n' " + shlex.quote(message) + " >&2; exit 1"
 
 
 def _project_json(root: str, name: str) -> dict:
@@ -1215,7 +1374,13 @@ def _record_completed_check(payload, manifest, index, observation):
     return index + 1
 
 
-def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, dependency_input: Path | None = None):
+def run_observed(
+    runner: Path,
+    manifest_path: Path,
+    manifest_digest: str,
+    dependency_input: Path | None = None,
+    dependency_digest: str | None = None,
+):
     raw = manifest_path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != manifest_digest:
         raise SystemExit("check_manifest_changed")
@@ -1244,23 +1409,15 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
     dependencies = None
     derived = any(check.get("source") == "derived" for check in checks)
     guard = None
+    # Set when the hand-over ended in a state no check may run after: every check
+    # of this observation, supplied or derived, then runs the refusal instead.
+    collection_refusal: str | None = None
     if derived and dependency_input is not None:
-        try:
-            dependencies = _read_dependency_manifest(dependency_input)
-        except (OSError, ValueError, AttributeError):
-            dependencies = None
-        try:
-            handoff = _hand_over(dependency_input, root, dependencies)
-        except (OSError, subprocess.SubprocessError) as exc:
-            handoff = {"schema": _HANDOFF_SCHEMA, "status": "skipped", "reason": str(exc)[:300], "roots": []}
-        if handoff.get("status") == "materialized" and dependencies is not None:
-            try:
-                guard = _DependencyGuard(dependency_input, root, dependencies)
-                handoff["watched"] = True
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                # Without its identity the copy cannot be vouched for between checks.
-                guard = None
-                handoff.update(watched=False, reason=f"copied dependencies cannot be watched: {exc}"[:300])
+        # The one read of the captured manifest: authenticated against the digest
+        # the controller holds, then handed to the copy and the guard as an object.
+        handoff, dependencies, guard = _receive_dependencies(dependency_input, dependency_digest, root, checkout)
+        if handoff.get("state") in _REFUSING_HANDOFF_STATES:
+            collection_refusal = _collection_refusal(handoff)
     try:
         declared = _declared_tools(root, dependencies) if derived else frozenset()
         packages = _declared_packages(root, dependencies) if derived else frozenset()
@@ -1319,6 +1476,17 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
             self._prerequisite_observation = []
             started = None
             if (
+                collection_refusal is not None
+                and isinstance(args, str)
+                and index < len(checks)
+                and checks[index]["command"] == args
+                and kwargs.get("shell") is True
+            ):
+                # The hand-over refused the whole observation: neither a supplied
+                # command nor a derived check starts in this checkout.
+                refused[index] = str(handoff.get("reason") or handoff.get("state"))[:300]
+                args = collection_refusal
+            elif (
                 isinstance(args, str)
                 and index < len(checks)
                 and checks[index]["source"] == "derived"
@@ -1462,6 +1630,15 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
                         "reason": refused[index],
                         "restored": False,
                     }
+            elif index in refused:
+                # A supplied command of a refused observation did not run either.
+                row["dependency_handoff"] = handoff
+                row["dependency_prerequisite"] = {
+                    "kind": "dependency_integrity",
+                    "value": "not run",
+                    "reason": refused[index],
+                    "restored": False,
+                }
             if guard is not None and guard.trusted and (
                 row.get("source") == "derived"
                 or (following < len(checks) and checks[following].get("source") == "derived")
@@ -1524,11 +1701,15 @@ def run_observed(runner: Path, manifest_path: Path, manifest_digest: str, depend
         finish_occurrence(observation)
 
 
-def observed_command(config, installed_runner, dependency_input: Path | None = None):
+def observed_command(config, installed_runner, dependency_input: DependencyBinding | None = None):
     """Wrap only the exact Core-generated manifest invocation.
 
     ``dependency_input`` is the controller-private dependency input captured
-    for this Work; the wrapper hands a copy of it to the verification checkout.
+    for this Work together with the manifest digest its capture recorded; the
+    wrapper authenticates the manifest against that digest and hands a copy of
+    the input to the verification checkout. An input given without a digest is
+    passed with ``-`` in its place, which the wrapper refuses as an
+    unauthenticated capture.
     """
     manifest_path = config.plan_file.with_suffix(".checks.json")
     if os.name != "posix" or not config.verify_command or not manifest_path.is_file():
@@ -1537,7 +1718,11 @@ def observed_command(config, installed_runner, dependency_input: Path | None = N
     expected = [sys.executable, "-I", str(installed_runner), str(manifest_path), digest]
     if config.verify_command != shlex.join(expected):
         return config.verify_command
-    handed = [str(Path(dependency_input))] if dependency_input is not None else []
+    handed: list[str] = []
+    if dependency_input is not None:
+        directory = getattr(dependency_input, "input_dir", dependency_input)
+        recorded = getattr(dependency_input, "manifest_sha256", None)
+        handed = [str(Path(directory)), recorded if isinstance(recorded, str) and recorded else "-"]
     return shlex.join([*expected[:2], str(Path(__file__).resolve()), *expected[2:], *handed])
 
 
@@ -1547,4 +1732,5 @@ if __name__ == "__main__":
         Path(sys.argv[2]),
         sys.argv[3],
         Path(sys.argv[4]) if len(sys.argv) > 4 else None,
+        sys.argv[5] if len(sys.argv) > 5 else None,
     )

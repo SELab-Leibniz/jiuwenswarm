@@ -56,6 +56,7 @@ VERIFICATION_RECEIPT_SCHEMA = "pact-core/verification/v1"
 _CHECK_ROUTINE = re.compile(r"round-(\d+)-verification\.json\Z")
 _COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _BASELINE_TIMEOUT_SECONDS = 600.0
 
 
@@ -101,16 +102,30 @@ def command_identity(argv: list[str], slot: int) -> str:
     return _digest(words)
 
 
-def dependency_identity(dependency_input: Path | str | None) -> dict[str, Any] | None:
-    """The captured dependency binding, read from its manifest rather than its path."""
+def dependency_identity(dependency_input: Any) -> dict[str, Any] | None:
+    """The captured dependency binding, bound to the digest its capture recorded.
+
+    ``dependency_input`` is the controller's ``DependencyBinding``: the input
+    directory and the manifest digest from the capture record. The digest is
+    that recorded value, never one recomputed from disk; the manifest is read
+    only to name its identity and roots, and only when its bytes still match the
+    recorded digest. Without a recorded digest (or when the manifest no longer
+    matches it) the binding is ``unavailable``, which is never comparable.
+    """
     if dependency_input is None:
         return None
-    manifest = Path(dependency_input) / "manifest.json"
+    digest = getattr(dependency_input, "manifest_sha256", None)
+    directory = getattr(dependency_input, "input_dir", None)
+    if directory is None or not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+        return {"status": "unavailable"}
+    manifest = Path(directory) / "manifest.json"
     try:
         info = manifest.lstat()
         if not manifest.is_file() or manifest.is_symlink() or info.st_size > _MAX_MANIFEST_BYTES:
             return {"status": "unavailable"}
         raw = manifest.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            return {"status": "unavailable"}
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             return {"status": "unavailable"}
@@ -118,7 +133,7 @@ def dependency_identity(dependency_input: Path | str | None) -> dict[str, Any] |
         roots = payload.get("roots")
         return {
             "status": "bound",
-            "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+            "manifest_sha256": digest,
             "identity_sha256": _digest(identity if isinstance(identity, dict) else {}),
             "roots": sorted(str(root) for root in roots) if isinstance(roots, list) else [],
         }
@@ -126,7 +141,7 @@ def dependency_identity(dependency_input: Path | str | None) -> dict[str, Any] |
         return {"status": "unavailable"}
 
 
-def execution_key(dependency_input: Path | str | None = None) -> str:
+def execution_key(dependency_input: Any = None) -> str:
     """A stable key for re-entry: the captured dependencies and the runner bytes.
 
     This is never a hash of the controller's process environment.  It names what
@@ -164,8 +179,14 @@ def started_in(row: object) -> str:
 
 
 def _handoff_of(row: object) -> str | None:
-    """What the captured dependencies did for this check: its own hand-over status."""
+    """What the captured dependencies did for this check: its own hand-over state.
+
+    The detailed ``state`` is read when the wrapper recorded one; an older row
+    carries only the two-valued ``status``.
+    """
     handoff = row.get("dependency_handoff") if isinstance(row, dict) else None
+    if isinstance(handoff, dict) and isinstance(handoff.get("state"), str) and handoff["state"]:
+        return str(handoff["state"])
     if isinstance(handoff, dict) and isinstance(handoff.get("status"), str):
         return str(handoff["status"])
     return None
@@ -271,7 +292,7 @@ def observed_command(command: object) -> tuple[list[str], int, dict[str, Any]] |
 
 
 def candidate_observation(
-    verification: Any, definitions: list[dict[str, Any]], dependency_input: Path | str | None = None,
+    verification: Any, definitions: list[dict[str, Any]], dependency_input: Any = None,
 ) -> dict[str, Any]:
     """What Core actually ran for the candidate, read from Core's own receipts.
 
@@ -405,7 +426,7 @@ def run(
     baseline_commit: str,
     expected_tree: str,
     candidate: dict[str, Any],
-    dependency_input: Path | str | None,
+    dependency_input: Any,
     destination: Path,
     deadline: float | None,
 ) -> dict[str, Any]:

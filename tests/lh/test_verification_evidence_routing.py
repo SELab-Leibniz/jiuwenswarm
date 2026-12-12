@@ -28,7 +28,11 @@ import pytest
 from jiuwenswarm.pact_core.runtime import AcceptancePolicy
 
 from jiuwenswarm.lh import partial_review_feedback as feedback
-from jiuwenswarm.lh.dependency_environment import descriptor_cleanup_available
+from jiuwenswarm.lh.dependency_environment import (
+    DependencyBinding,
+    dependency_binding,
+    descriptor_cleanup_available,
+)
 from jiuwenswarm.lh.harbor_unified.candidate_artifacts import make_evidence_runtime
 from jiuwenswarm.lh.method_routing import method_diagnosis, only_method_failures
 from jiuwenswarm.lh.regression_handoff import _bound_rows
@@ -105,7 +109,7 @@ def test_a_candidate_that_changed_its_lock_gets_no_copy_and_the_same_decision_ev
         (workdir / "package-lock.json").write_text(json_text(lock))
 
     _runtime, state = verified(
-        tmp_path, repo, {"suffix": probe("suffix", SUFFIX)}, author=change_lock, handed=Path(captured["input_dir"])
+        tmp_path, repo, {"suffix": probe("suffix", SUFFIX)}, author=change_lock, handed=dependency_binding(captured)
     )
 
     assert rows(state)["suffix"]["dependency_prerequisite"]["handoff"] == "skipped"
@@ -123,7 +127,7 @@ def test_an_installed_tool_that_ran_the_candidate_and_failed_goes_to_the_author_
             (workdir / "src/words.js").unlink()
 
     _runtime, state = verified(
-        tmp_path, repo, {"suffix": probe("suffix", SUFFIX)}, author=author, handed=Path(captured["input_dir"])
+        tmp_path, repo, {"suffix": probe("suffix", SUFFIX)}, author=author, handed=dependency_binding(captured)
     )
 
     row = rows(state)["suffix"]
@@ -185,11 +189,11 @@ def test_a_witness_counts_only_on_a_failed_row_bound_to_its_registered_definitio
 # -- copied dependencies inside one verification ------------------------------
 
 
-def _captured_project(tmp_path: Path, words: str = DRAFT) -> tuple[Path, Path]:
+def _captured_project(tmp_path: Path, words: str = DRAFT) -> tuple[Path, DependencyBinding]:
     repo = build_project(tmp_path / "repo", words)
     captured = capture(repo, tmp_path)
     assert captured["status"] == "ready"
-    return repo, Path(captured["input_dir"])
+    return repo, dependency_binding(captured)
 
 
 def _repair(workdir: Path) -> None:
@@ -257,7 +261,7 @@ def test_a_link_swapped_in_for_a_dependency_directory_never_reaches_the_candidat
 
 def test_a_capture_that_no_longer_matches_its_manifest_leaves_the_next_check_undecided(tmp_path):
     repo, handed = _captured_project(tmp_path)
-    source = handed / "roots" / TOOL_FILE
+    source = handed.input_dir / "roots" / TOOL_FILE
     # The private capture is read-only to ordinary writes; a check that reaches it can still change it.
     poison = (
         f"chmod u+w {source.parent} {source} && printf 'process.exit(0)\\n' > {source} && " + TAMPER + "true"
@@ -343,7 +347,7 @@ def _tool_that_keeps_its_results(monkeypatch, written: str) -> None:
     monkeypatch.setattr(npm_project_support, "TOOL_SOURCE", source.replace(SUMMARY, SUMMARY + keep))
 
 
-def _captured_with_results(tmp_path: Path, held: str | None) -> tuple[Path, Path]:
+def _captured_with_results(tmp_path: Path, held: str | None) -> tuple[Path, DependencyBinding]:
     """The draft project, its dependencies captured with ``held`` already in the results file (or no file)."""
     repo = build_project(tmp_path / "repo")
     if held is not None:
@@ -351,8 +355,8 @@ def _captured_with_results(tmp_path: Path, held: str | None) -> tuple[Path, Path
         (repo / RESULTS).write_text(held)
     captured = capture(repo, tmp_path)
     assert captured["status"] == "ready"
-    handed = Path(captured["input_dir"])
-    manifest = json.loads((handed / "manifest.json").read_text())
+    handed = dependency_binding(captured)
+    manifest = json.loads((handed.input_dir / "manifest.json").read_text())
     assert (RESULTS in {entry["path"] for entry in manifest["entries"]}) is (held is not None)
     return repo, handed
 
@@ -422,7 +426,9 @@ def test_a_check_that_breaks_the_installed_tool_beside_its_results_is_not_the_ca
     assert found["suffix"]["status"] == "passed"
 
 
-def _verified_after_a_supplied_command(tmp_path, repo: Path, supplied: str, checks: dict[str, str], handed: Path):
+def _verified_after_a_supplied_command(
+    tmp_path, repo: Path, supplied: str, checks: dict[str, str], handed: DependencyBinding
+):
     """``verified`` with a task owner's own verification command, which runs before the derived checks."""
     runtime = make_evidence_runtime(
         repo,

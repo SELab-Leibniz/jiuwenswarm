@@ -1580,9 +1580,16 @@ class _Stage:
                 if row is not None and isinstance(row.get("dependency_prerequisite"), dict):
                     entry["dependency_prerequisite"] = row["dependency_prerequisite"]
                 if row is not None and isinstance(row.get("dependency_handoff"), dict):
+                    handoff = row["dependency_handoff"]
                     entry["dependency_handoff"] = {
-                        key: row["dependency_handoff"].get(key) for key in ("status", "reason", "roots")
+                        key: handoff.get(key) for key in ("status", "reason", "roots")
                     }
+                    # The detailed hand-over state (and, once a capture names one,
+                    # its basis) when the wrapper recorded them; older rows keep
+                    # their three fields.
+                    for key in ("state", "basis"):
+                        if isinstance(handoff.get(key), str):
+                            entry["dependency_handoff"][key] = handoff[key]
                 for key in ("dependency_restored_before_start", "dependency_residue"):
                     # What the shared runner entry put back of the captured
                     # dependencies, which is the only evidence this stage has

@@ -20,8 +20,10 @@ from jiuwenswarm.pact_core.runtime import AcceptancePolicy
 
 from jiuwenswarm.lh import check_prerequisites, dependency_environment
 from jiuwenswarm.lh.dependency_environment import (
+    DependencyBinding,
     DependencySession,
     capture_dependency_input,
+    dependency_binding,
     descriptor_cleanup_available,
     verification_dependency_input,
 )
@@ -54,7 +56,7 @@ def capture(repo: Path, tmp_path: Path) -> dict:
     return capture_dependency_input(repo, tmp_path / "dependency-input", deadline=time.time() + 60)
 
 
-def verified(tmp_path, repo: Path, checks: dict[str, str], *, author=None, handed: Path | None = None):
+def verified(tmp_path, repo: Path, checks: dict[str, str], *, author=None, handed: DependencyBinding | None = None):
     """Save the author's candidate, register ``checks`` and run Core's verification of it."""
     runtime = make_evidence_runtime(
         repo,
@@ -169,7 +171,10 @@ def test_wrapper_and_capture_agree_on_identity_files_and_the_manifest_bound():
 
 
 def test_only_a_ready_hosted_suite_capture_reaches_verification(tmp_path):
-    ready = {"schema": dependency_environment.CAPTURE_SCHEMA, "status": "ready", "input_dir": str(tmp_path)}
+    ready = {
+        "schema": dependency_environment.CAPTURE_SCHEMA, "status": "ready", "input_dir": str(tmp_path),
+        "manifest_sha256": "a" * 64,
+    }
 
     def args(**changes):
         values = {"dependency_capture": ready, "dependency_materialization": True, "hosted_run_json": True,
@@ -177,7 +182,10 @@ def test_only_a_ready_hosted_suite_capture_reaches_verification(tmp_path):
         values.update(changes)
         return type("Args", (), values)()
 
-    assert verification_dependency_input(args()) == tmp_path
+    # The directory travels with the digest its capture recorded, never without it.
+    assert verification_dependency_input(args()) == DependencyBinding(tmp_path, "a" * 64)
+    unbound = {key: value for key, value in ready.items() if key != "manifest_sha256"}
+    assert verification_dependency_input(args(dependency_capture=unbound)) == DependencyBinding(tmp_path, "")
     for change in (
         {"dependency_materialization": False},
         {"hosted_run_json": False},
@@ -193,7 +201,7 @@ def test_only_a_ready_hosted_suite_capture_reaches_verification(tmp_path):
 
 def test_checks_run_the_project_tool_and_the_draft_fails_at_its_assertion(tmp_path):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
 
     _, state = verified(tmp_path, repo, {"suffix": SUFFIX_PROBE, "unchanged": UNCHANGED_PROBE}, handed=handed)
 
@@ -209,7 +217,7 @@ def test_checks_run_the_project_tool_and_the_draft_fails_at_its_assertion(tmp_pa
 
 def test_the_same_tool_passes_the_repaired_candidate(tmp_path):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
 
     _, state = verified(
         tmp_path, repo, {"suffix": SUFFIX_PROBE, "default": DEFAULT_PROBE}, author=repair, handed=handed
@@ -221,7 +229,7 @@ def test_the_same_tool_passes_the_repaired_candidate(tmp_path):
 
 def test_probe_left_by_a_failing_check_does_not_reach_the_next_one(tmp_path):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
     clean = 'test -z "$(git status --porcelain)"'
 
     _, state = verified(
@@ -237,7 +245,7 @@ def test_probe_left_by_a_failing_check_does_not_reach_the_next_one(tmp_path):
 
 def test_candidate_never_carries_the_copied_dependencies(tmp_path):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
 
     runtime, state = verified(tmp_path, repo, {"suffix": SUFFIX_PROBE}, author=repair, handed=handed)
 
@@ -245,7 +253,7 @@ def test_candidate_never_carries_the_copied_dependencies(tmp_path):
     assert "node_modules" not in tree and ".checks" not in tree
     assert not list((tmp_path / "worktrees").rglob("node_modules"))
     # The captured input is still sealed and complete for the next checkout.
-    assert (handed / "roots/node_modules/.bin" / TOOL).is_symlink()
+    assert (handed.input_dir / "roots/node_modules/.bin" / TOOL).is_symlink()
 
 
 @pytest.mark.parametrize(
@@ -255,7 +263,7 @@ def test_candidate_never_carries_the_copied_dependencies(tmp_path):
 )
 def test_candidate_with_a_changed_lock_gets_no_copy_and_fails_as_environment(tmp_path, runner):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
 
     def author(workdir: Path) -> None:
         repair(workdir)
@@ -320,7 +328,7 @@ def test_a_check_that_provides_the_tool_itself_is_judged_by_what_it_provided(tmp
 
 def test_a_missing_executable_the_project_itself_must_provide_stays_a_candidate_failure(tmp_path):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
     cli = "./bin/wordtools.js 'one two three' 1"
 
     _, state = verified(tmp_path, repo, {"cli": cli, "suffix": SUFFIX_PROBE}, author=repair, handed=handed)
@@ -402,7 +410,7 @@ def test_tool_started_by_its_program_path_without_an_install_fails_as_environmen
 
 def test_tool_started_by_its_program_path_reaches_the_drafts_assertion(tmp_path):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
     check = probe("suffix", SUFFIX_BODY, runner=f"node {PROGRAM}")
 
     _, state = verified(tmp_path, repo, {"suffix": check}, handed=handed)
@@ -415,7 +423,7 @@ def test_tool_started_by_its_program_path_reaches_the_drafts_assertion(tmp_path)
 
 def test_module_the_candidate_never_delivered_stays_a_candidate_failure(tmp_path):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
     check = probe("suffix", SUFFIX_BODY, runner=f"node {PROGRAM}")
 
     def author(workdir: Path) -> None:
@@ -531,7 +539,7 @@ def test_tool_started_through_a_directory_the_shell_supplies_fails_as_environmen
 @pytest.mark.parametrize("spelling", ["pwd-variable", "command-substitution"])
 def test_tool_reached_through_a_directory_the_shell_supplies_reaches_the_drafts_assertion(tmp_path, spelling):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
     check = probe("suffix", SUFFIX_BODY, runner=CHECKOUT_SPELLINGS[spelling].format(program=PROGRAM))
 
     _, state = verified(tmp_path, repo, {"suffix": check}, handed=handed)
@@ -544,7 +552,7 @@ def test_tool_reached_through_a_directory_the_shell_supplies_reaches_the_drafts_
 
 def test_module_the_candidate_never_delivered_stays_its_failure_through_a_directory_the_shell_supplies(tmp_path):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
     check = probe("suffix", SUFFIX_BODY, runner=CHECKOUT_SPELLINGS["pwd-variable"].format(program=PROGRAM))
 
     def author(workdir: Path) -> None:
@@ -575,7 +583,7 @@ def test_launch_whose_record_names_no_copy_of_the_program_stays_undecided(tmp_pa
 
 def test_silenced_launch_of_an_installed_tool_stays_the_drafts_failure(tmp_path):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
     check = probe("suffix", SUFFIX_BODY, runner=SILENCED.format(program=PROGRAM))
 
     _, state = verified(tmp_path, repo, {"suffix": check}, handed=handed)
@@ -672,7 +680,7 @@ def test_file_the_candidate_could_owe_stays_its_failure_through_a_directory_the_
 
 def test_package_the_original_workspace_installed_counts_after_the_candidate_dropped_its_declaration(tmp_path):
     repo = build_project(tmp_path / "repo")
-    handed = Path(capture(repo, tmp_path)["input_dir"])
+    handed = dependency_binding(capture(repo, tmp_path))
 
     def author(workdir: Path) -> None:
         repair(workdir)

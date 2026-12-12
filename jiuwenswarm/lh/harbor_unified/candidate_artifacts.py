@@ -22,7 +22,7 @@ from jiuwenswarm.pact_core.runtime.store import CampaignReader
 from jiuwenswarm.pact_core.runtime.types import WorkSnapshot
 
 from ..acceptance_timing import AcceptanceTimings
-from ..check_prerequisites import observed_command
+from ..check_prerequisites import DependencyBinding, observed_command
 from ..checkpoint_guard import (
     SAVE_ADMISSION_SCHEMA,
     CandidateTooLarge,
@@ -272,10 +272,12 @@ class EvidenceWorkRuntime(WorkRuntime):
         # has to ask whose marker it is about to reset.
         self._waited_save: str | None = None
         self._last_wait_reason: tuple[object, object] | None = None
-        # The controller-private dependency input captured for this Work. Every
-        # verification checkout of a candidate that still has the captured
-        # manifests and lock files receives its own copy before its checks run.
-        self.verification_dependency_input: Path | None = None
+        # The controller-private dependency input captured for this Work, bound
+        # to the manifest digest its capture recorded. Every verification
+        # checkout of a candidate that still has the captured manifests and lock
+        # files receives its own copy before its checks run; the wrapper
+        # authenticates the manifest against this digest.
+        self.verification_dependency_input: DependencyBinding | None = None
 
     def accept_candidate(self, work_id, *, expected_revision, reviewer, timeout_seconds=3600.0, deadline=None):
         if self.acceptance_timings is not None:

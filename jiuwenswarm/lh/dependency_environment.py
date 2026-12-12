@@ -40,6 +40,8 @@ import yaml
 
 from jiuwenswarm.pact_core.artifacts import atomic_write_text
 
+from .check_prerequisites import DependencyBinding
+
 CAPTURE_SCHEMA = "long-horizon/dependency-input/v1"
 MANIFEST_SCHEMA = "long-horizon/dependency-manifest/v1"
 DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
@@ -83,6 +85,8 @@ _PRIVATE_NAMES = frozenset(
     }
 )
 _PRIVATE_PREFIXES = (".env.",)
+# How many chmod failures of one seal are named in the capture record.
+_SEAL_FAILURES_LISTED = 20
 
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -689,22 +693,31 @@ def _sha256_file(path: Path | str, *, deadline: float | None, clock: Callable[[]
     return digest.hexdigest()
 
 
-def _seal_input(input_root: Path, entries: tuple[dict[str, object], ...]) -> None:
-    """Make the controller-private input immutable to ordinary role writes."""
+def _seal_input(input_root: Path, entries: tuple[dict[str, object], ...]) -> list[str]:
+    """Make the controller-private input read-only to ordinary role writes.
+
+    The manifest is sealed like every captured file. Permission bits are not a
+    hard boundary against a candidate that runs arbitrary project code as the
+    same user; the digest the capture record carries is what authenticates the
+    manifest. Each chmod that fails is returned (input-relative) so the capture
+    record can say the seal is incomplete instead of silently ignoring it.
+    """
+    failures: list[str] = []
     for entry in sorted(entries, key=lambda item: str(item["path"]), reverse=True):
-        path = input_root / "roots" / str(entry["path"])
+        relative = "roots/" + str(entry["path"])
         try:
             if entry["kind"] == "dir":
-                os.chmod(path, 0o500)
+                os.chmod(input_root / relative, 0o500)
             elif entry["kind"] == "file":
-                os.chmod(path, 0o400)
+                os.chmod(input_root / relative, 0o400)
         except OSError:
-            continue
-    try:
-        os.chmod(input_root / "roots", 0o500)
-        os.chmod(input_root, 0o500)
-    except OSError:
-        pass
+            failures.append(relative)
+    for relative, mode in (("manifest.json", 0o400), ("roots", 0o500), (".", 0o500)):
+        try:
+            os.chmod(input_root / relative, mode)
+        except OSError:
+            failures.append(relative)
+    return failures
 
 
 def unsupported_dependency_layout(
@@ -909,10 +922,14 @@ def capture_dependency_input(
             # The writer and every reader agree on the bytes actually written:
             # compact JSON, checked against the one read bound before sealing.
             encoded = json.dumps(manifest, separators=(",", ":"), ensure_ascii=True) + "\n"
-            if len(encoded.encode("ascii")) > DEFAULT_MAX_MANIFEST_BYTES:
+            written = encoded.encode("ascii")
+            if len(written) > DEFAULT_MAX_MANIFEST_BYTES:
                 raise _Skip("dependency manifest exceeds its read bound")
             atomic_write_text(input_root / "manifest.json", encoded)
-            _seal_input(input_root, entries)
+            # The one source of the manifest digest: the exact bytes just
+            # written. Every consumer authenticates against this value.
+            manifest_digest = hashlib.sha256(written).hexdigest()
+            seal_failures = _seal_input(input_root, entries)
         except BaseException as exc:
             try:
                 _restore_roots(workspace, input_root, moved)
@@ -920,7 +937,19 @@ def capture_dependency_input(
                 raise restore_exc from exc
             _discard_input(input_root)
             raise
-        result.update(status="ready", input_dir=str(input_root), roots=list(roots), layout=layout)
+        result.update(
+            status="ready",
+            input_dir=str(input_root),
+            roots=list(roots),
+            layout=layout,
+            basis="tracked-lock",
+            manifest_sha256=manifest_digest,
+            seal={
+                "complete": not seal_failures,
+                "failures": seal_failures[:_SEAL_FAILURES_LISTED],
+                "failure_count": len(seal_failures),
+            },
+        )
         return result
     except _Reject as exc:
         result.update(status="rejected", reason=str(exc))
@@ -1171,7 +1200,7 @@ class DependencySession:
         )
         if observed != self._identity:
             raise _Skip("candidate manifest/workspace/lock identity changed since capture")
-        manifest = self._read_manifest(input_dir)
+        manifest = self._read_manifest(input_dir, capture.get("manifest_sha256"))
         if tuple(manifest.get("roots", ())) != tuple(roots):
             raise _Reject("dependency manifest root set disagrees with its capture")
         entries = manifest.get("entries")
@@ -1201,7 +1230,10 @@ class DependencySession:
         self._status = "materialized"
         self._reason = ""
 
-    def _read_manifest(self, input_dir: Path) -> dict[str, object]:
+    def _read_manifest(self, input_dir: Path, digest: object) -> dict[str, object]:
+        """Read the manifest once and authenticate it against the capture's digest."""
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise _Reject("dependency capture recorded no manifest digest")
         path = input_dir / "manifest.json"
         try:
             info = _lstat(path)
@@ -1212,8 +1244,18 @@ class DependencySession:
         if info.st_size > DEFAULT_MAX_MANIFEST_BYTES:
             raise _Reject("dependency manifest exceeds its read bound")
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            descriptor = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+            with os.fdopen(descriptor, "rb") as stream:
+                raw = stream.read(DEFAULT_MAX_MANIFEST_BYTES + 1)
+        except OSError as exc:
+            raise _Reject(f"dependency manifest is unavailable: {exc}") from exc
+        if len(raw) > DEFAULT_MAX_MANIFEST_BYTES:
+            raise _Reject("dependency manifest exceeds its read bound")
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise _Reject("dependency manifest differs from the one its capture recorded")
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
             raise _Reject(f"dependency manifest is invalid: {exc}") from exc
         if not isinstance(payload, dict) or payload.get("schema") != MANIFEST_SCHEMA:
             raise _Reject("dependency manifest schema is unsupported")
@@ -1541,25 +1583,40 @@ def dependency_scope_for(
     )
 
 
-def verification_dependency_input(args: Any) -> Path | None:
-    """The captured input that public verification checkouts copy, when this run uses one.
+def dependency_binding(capture: object) -> DependencyBinding | None:
+    """The input directory of a ready capture and the manifest digest it recorded.
 
-    The same opt-in as the writer scope: a hosted suite run whose capture is
-    ready and whose dependency materialization was not switched off.
+    The digest is taken from the capture record the controller holds, never
+    recomputed from disk. A ready record without a digest yields an empty one,
+    which every consumer refuses as an unauthenticated capture.
     """
-    capture = getattr(args, "dependency_capture", None)
     if not (
-        getattr(args, "dependency_materialization", True)
-        and getattr(args, "hosted_run_json", False)
-        and getattr(args, "workflow", "") == "suite"
-        and isinstance(capture, dict)
+        isinstance(capture, dict)
         and capture.get("schema") == CAPTURE_SCHEMA
         and capture.get("status") == "ready"
         and isinstance(capture.get("input_dir"), str)
         and capture.get("input_dir")
     ):
         return None
-    return Path(str(capture["input_dir"]))
+    digest = capture.get("manifest_sha256")
+    return DependencyBinding(Path(str(capture["input_dir"])), digest if isinstance(digest, str) else "")
+
+
+def verification_dependency_input(args: Any) -> DependencyBinding | None:
+    """The captured input that public verification checkouts copy, when this run uses one.
+
+    The same opt-in as the writer scope: a hosted suite run whose capture is
+    ready and whose dependency materialization was not switched off. The
+    binding carries the capture's manifest digest, which the verification
+    wrapper and the baseline observation authenticate against.
+    """
+    if not (
+        getattr(args, "dependency_materialization", True)
+        and getattr(args, "hosted_run_json", False)
+        and getattr(args, "workflow", "") == "suite"
+    ):
+        return None
+    return dependency_binding(getattr(args, "dependency_capture", None))
 
 
 # Backwards-compatible name for callers that used the prototype's class.
@@ -1570,12 +1627,14 @@ __all__ = [
     "DEFAULT_MAX_ENTRIES",
     "DEFAULT_MAX_LOCK_BYTES",
     "DEFAULT_MAX_TOTAL_BYTES",
+    "DependencyBinding",
     "DependencyIntegrityError",
     "DependencyReport",
     "DependencyScope",
     "DependencySession",
     "MANIFEST_SCHEMA",
     "capture_dependency_input",
+    "dependency_binding",
     "dependency_scope_for",
     "descriptor_cleanup_available",
     "unsupported_dependency_layout",
