@@ -562,3 +562,35 @@ def test_a_handed_workspace_command_rewritten_behind_git_stops_the_next_check(tm
 
     assert rows["hide"]["dependency_handoff"]["state"] == "materialized_watched", rows["hide"]
     assert rows["after"]["dependency_prerequisite"]["kind"] == "dependency_integrity", rows["after"]
+
+
+def test_a_handed_workspace_command_moved_to_a_twin_file_stops_the_next_check(tmp_path):
+    """Review round 14: the same bytes elsewhere resolve other dependencies; the real location is fixed too."""
+    from dependency_layout_support import pnpm_shim, write as write_file
+
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    core = json.loads((repo / "packages/core/package.json").read_text())
+    core["bin"] = {"core-cli": "dist/cli.js"}
+    write_file(repo / "packages/core/package.json", json.dumps(core, indent=2) + "\n")
+    for twin in ("first", "second"):
+        write_file(repo / f"packages/core/{twin}/cli.js", "require('tiny');\n", 0o755)
+    link(repo / "packages/core/dist/cli.js", "../first/cli.js")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "core ships a command through a link")
+    write_file(repo / "packages/cli/node_modules/.bin/core-cli", pnpm_shim("../@demo/core/dist/cli.js"), 0o755)
+    record = captured(repo, tmp_path)
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+    move = (
+        "ln -sfn ../second/cli.js packages/core/dist/cli.js && "
+        "git update-index --assume-unchanged packages/core/dist/cli.js"
+    )
+
+    rows = by_name(run_wrapper(
+        tmp_path, checkout, candidate,
+        [derived("move", move), derived("after", "readlink packages/core/dist/cli.js")],
+        handed(record),
+    ))
+
+    assert rows["move"]["dependency_handoff"]["state"] == "materialized_watched", rows["move"]
+    assert rows["after"]["dependency_prerequisite"]["kind"] == "dependency_integrity", rows["after"]

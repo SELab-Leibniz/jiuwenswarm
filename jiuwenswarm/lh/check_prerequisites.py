@@ -741,19 +741,23 @@ def _expected_problem(root: str, item: dict, roots: list[str]) -> str | None:
     return "expected dependency entry is malformed: " + path
 
 
-def workspace_commands(root: str, manifest: dict | None) -> dict[str, str | None]:
-    """The content identity of every handed command whose file lives in the candidate's own tree.
+def workspace_commands(root: str, manifest: dict | None) -> dict[str, tuple[str, str, str | None] | None]:
+    """The identity of every handed command whose file lives in the candidate's own tree.
 
     A ``.bin`` entry may start a workspace package's file: tracked source, not
-    part of the copy, so the guard does not watch it. Taken once after the
-    hand-over (the sealed candidate's bytes, its own changes included) and
-    compared at every boundary, it keeps a tool rewritten behind Git's back from
-    serving the next check.
+    part of the copy, so the guard does not watch it. Its identity is the
+    provider, the file's strict real path relative to the checkout and its
+    content digest: the same bytes at another place (a link in the package
+    pointed at a twin file) resolve their own dependencies from another
+    importer. Taken once after the hand-over (the sealed candidate, its own
+    changes included) and compared at every boundary, it keeps a tool moved or
+    rewritten behind Git's back from serving the next check.
     """
     if not _manifest_is_v2(manifest):
         return {}
+    real_root = os.path.realpath(root)
     real_roots = [_strict_path(os.path.join(root, str(item))) for item in manifest.get("roots", ())]
-    found: dict[str, str | None] = {}
+    found: dict[str, tuple[str, str, str | None] | None] = {}
     for item in manifest.get("expected", ()):
         if item.get("bin") not in ("link", "shim"):
             continue
@@ -763,7 +767,11 @@ def workspace_commands(root: str, manifest: dict | None) -> dict[str, str | None
             continue
         if any(base is not None and os.path.commonpath([resolved, base]) == base for base in real_roots):
             continue
-        found[str(item.get("file"))] = _file_digest(resolved)
+        found[str(item.get("file"))] = (
+            str(item.get("package")),
+            os.path.relpath(resolved, real_root).replace(os.sep, "/"),
+            _file_digest(resolved),
+        )
     return found
 
 
