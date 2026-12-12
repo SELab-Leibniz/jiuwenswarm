@@ -531,18 +531,6 @@ def _entry_targets(manifest: dict, base: str = "") -> list[str]:
     return found
 
 
-# Node's built-in modules: a bare ``require`` of one never reaches a node_modules, so a
-# fixture package of that name (resolve's ``test/shadowed_core/node_modules/util``)
-# displaces nothing.
-_NODE_BUILTINS = frozenset(
-    {
-        "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto",
-        "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https",
-        "inspector", "module", "net", "os", "path", "perf_hooks", "process", "punycode", "querystring",
-        "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls", "trace_events", "tty",
-        "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
-    }
-)
 # The directory names a package publishes its tests and fixtures under.
 _TEST_DIRECTORIES = frozenset({"test", "tests", "__tests__", "spec", "specs", "fixtures", "__fixtures__"})
 # Only the files Node loads as code are scanned. package.json counts through its entry
@@ -700,9 +688,10 @@ def _fixture_root(
     if any(location == subtree or location.startswith(subtree + "/") for location in locations):
         return False
     children = _fixture_children(workspace, nested)
-    if children is None or any(name in names and name not in _NODE_BUILTINS for name in children):
+    if children is None or any(name in names for name in children):
         # A locked package name inside a fixture would displace the locked version for
-        # whatever reaches the fixture's directory, however that code was reached.
+        # whatever reaches the fixture's directory, however that code was reached. A
+        # built-in name is no exception: ``require('buffer/')`` skips the built-in module.
         return False
     path = os.path.join(workspace, package, "package.json")
     data = read_bounded(path, _MANIFEST_BOUND)

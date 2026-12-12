@@ -1806,6 +1806,15 @@ def _fixture_behind_a_linked_subdirectory_manifest(repo: Path) -> None:
     install_package(repo, "node_modules/helper/test/node_modules/fixture-only", {"version": "9.9.9"})
 
 
+def _fixture_holding_a_locked_built_in_name(repo: Path) -> None:
+    # require('buffer/') skips the built-in module: a locked buffer is displaced by the fixture's.
+    entry = {"version": "6.0.3"}
+    relock(repo, lambda packages: packages.update({"node_modules/buffer": entry}))
+    rerecord(repo, lambda packages: packages.update({"node_modules/buffer": entry}))
+    install_package(repo, "node_modules/buffer", entry)
+    install_package(repo, "node_modules/helper/test/node_modules/buffer", {"version": "9.9.9"})
+
+
 def _local_tool(repo: Path, bin_field: object, lock_bins: dict[str, str] | None) -> None:
     """tool@2.0.0 below packages/a declares `bin` empty and `directories.bin`: npm drops the empty map."""
     location = "packages/a/node_modules/tool"
@@ -1842,6 +1851,17 @@ def test_round_15_counterexamples_are_refused_without_routing(tmp_path, tree):
 
     assert (record["status"], record["reason_code"]) == ("rejected", code), record
     assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", code, False), decision
+
+
+def test_a_locked_package_named_like_a_built_in_is_no_fixture_exemption(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    _fixture_holding_a_locked_built_in_name(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "shadow_entry"), record
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", "shadow_entry", False), decision
 
 
 @pytest.mark.parametrize("bin_field", [{}, None], ids=["empty-object", "null"])
