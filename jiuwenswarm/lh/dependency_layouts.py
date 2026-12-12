@@ -313,6 +313,36 @@ def _provider_file(workspace: str, entry: str, provider: str, file: str) -> bool
     return "node_modules" not in os.path.relpath(resolved, owner).split(os.sep)
 
 
+def _declared_bins(workspace: str, package: str, manifest: dict, name: str) -> dict[str, str] | None:
+    """A package's own bin map as npm normalises it; ``None`` when it is malformed.
+
+    ``bin`` as a string is ``{last segment of the name: path}``; without ``bin``,
+    ``directories.bin`` names a directory of the package whose every regular
+    file is one command ``{file name: <dir>/<file name>}`` (the directory must be
+    a real directory inside the package; nothing is followed through a link).
+    Paths lose a leading ``./`` and are compared after a POSIX normpath.
+    """
+    if "bin" in manifest:
+        return _bins(manifest.get("bin"), name)
+    directories = manifest.get("directories")
+    folder = directories.get("bin") if isinstance(directories, dict) else None
+    if folder is None:
+        return {}
+    if not isinstance(folder, str):
+        return None
+    normal = posixpath.normpath(folder)
+    if posixpath.isabs(normal) or normal == ".." or normal.startswith("../") or normal == ".":
+        return None
+    location = f"{package}/{normal}"
+    if not _real_chain(workspace, location):
+        return {}
+    found: dict[str, str] = {}
+    for entry in _listing(workspace, location):
+        if _kind(workspace, f"{location}/{entry}") == "file" and not entry.startswith("."):
+            found[entry] = f"{normal}/{entry}"
+    return found
+
+
 def _executable(workspace: str, relative: str) -> bool:
     """Whether the path as written reaches a file inside the workspace this user can execute."""
     path = os.path.join(workspace, relative)
@@ -425,8 +455,12 @@ def _entry_targets(manifest: dict) -> list[str]:
 
     for field_name in ("main", "module", "browser", "exports", "imports"):
         add(manifest.get(field_name))
-    bins = _bins(manifest.get("bin"), str(manifest.get("name") or ""))
+    bins = _bins(manifest.get("bin"), str(manifest.get("name") or "")) if "bin" in manifest else None
     add(list((bins or {}).values()))
+    directories = manifest.get("directories")
+    if "bin" not in manifest and isinstance(directories, dict) and isinstance(directories.get("bin"), str):
+        # Every file of directories.bin is a command: the whole directory is an entry.
+        add(posixpath.normpath(directories["bin"]))
     return found
 
 
@@ -802,7 +836,7 @@ def npm_plan(
             if "version" in entry and entry["version"] != declared.get("version"):
                 plan.drift("lock_declaration_mismatch", f"workspace version differs between the lock and package.json: {key}")
             name = str(declared.get("name") or "")
-            if _bins(entry.get("bin"), name) != _bins(declared.get("bin"), name):
+            if _bins(entry.get("bin"), name) != _declared_bins(base, key, declared, name):
                 # Both are tracked: a declaration error, never one that follows from the install.
                 plan.drift("bin_declaration_mismatch", f"the lock and the tracked package.json declare different bins: {key}")
             if strict:
@@ -987,7 +1021,11 @@ def npm_plan(
             # The bin map the package itself declares (its installed or tracked package.json)
             # must be the one the lock records: either alone could hide a command.
             declared = manifests.get(str(entry.get("resolved"))) if linked else installed_manifests.get(location)
-            own = _bins((declared or {}).get("bin"), real_name(location)) if declared is not None else bins
+            own = (
+                _declared_bins(base, str(entry.get("resolved")) if linked else location, declared, real_name(location))
+                if declared is not None
+                else bins
+            )
             if bins is None or own is None:
                 plan.drift("bin_link_mismatch", f"malformed bin map: {location}")
                 continue
@@ -1218,7 +1256,7 @@ def pnpm_no_root_plan(
 
     def bin_map(directory: str) -> dict[str, str]:
         package = _installed_manifest(base, directory, plan, enforce=plan.fail) or {}
-        bins = _bins(package.get("bin"), str(package.get("name") or ""))
+        bins = _declared_bins(base, directory, package, str(package.get("name") or ""))
         if bins is None:
             plan.fail("bin_link_mismatch", f"malformed bin map: {directory}")
             return {}

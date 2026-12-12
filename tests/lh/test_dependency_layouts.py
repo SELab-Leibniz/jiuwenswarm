@@ -1554,3 +1554,69 @@ def test_every_fixture_shape_of_the_real_happy_dom_tree_is_accepted(tmp_path, sh
     assert decision.status == "supported", decision
     assert record["status"] == "ready", record
     assert "nested_fixture_node_modules" in record["resolution_warnings"]["codes"]
+
+
+# -- real image on f21a1498: npm's bin normalisation (editorconfig's directories.bin) -----------------
+
+
+def _add_installed(repo: Path, location: str, entry: dict, manifest: dict, files: dict[str, int]) -> None:
+    relock(repo, lambda packages: packages.update({location: entry}))
+    rerecord(repo, lambda packages: packages.update({location: entry}))
+    write(repo / location / "package.json", jtext(manifest))
+    for path, mode in files.items():
+        write(repo / location / path, "#!/usr/bin/env node\n", mode)
+
+
+def _editorconfig_shaped(repo: Path, *, lock_bins: dict[str, str]) -> None:
+    """editorconfig 1.0.4: no `bin`, `directories.bin: ./bin`; the lock records the expanded map."""
+    _add_installed(
+        repo,
+        "node_modules/editorconfig",
+        {"version": "1.0.4", "bin": lock_bins},
+        {"name": "editorconfig", "version": "1.0.4", "directories": {"bin": "./bin", "lib": "./lib"}},
+        {"bin/editorconfig": 0o755, "bin/editorconfig-extra": 0o755},
+    )
+    for command in lock_bins:
+        link(repo / f"node_modules/.bin/{command}", f"../editorconfig/bin/{command}")
+
+
+def _scoped_string_bin(repo: Path) -> None:
+    """`bin` as a string names one command after the last segment of a scoped name."""
+    _add_installed(
+        repo,
+        "node_modules/@scope/tool-cli",
+        {"version": "2.0.0", "bin": {"tool-cli": "cli.js"}},
+        {"name": "@scope/tool-cli", "version": "2.0.0", "bin": "./cli.js"},
+        {"cli.js": 0o755},
+    )
+    link(repo / "node_modules/.bin/tool-cli", "../@scope/tool-cli/cli.js")
+
+
+NORMALISED_BINS = {
+    "directories-bin": lambda repo: _editorconfig_shaped(
+        repo, lock_bins={"editorconfig": "bin/editorconfig", "editorconfig-extra": "bin/editorconfig-extra"}
+    ),
+    "string-bin-of-a-scoped-package": _scoped_string_bin,
+}
+
+
+@pytest.mark.parametrize("shape", sorted(NORMALISED_BINS))
+def test_a_bin_map_npm_normalises_matches_the_lock(tmp_path, shape):
+    repo = build_npm_workspace(tmp_path / "repo")
+    NORMALISED_BINS[shape](repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert record["status"] == "ready", record
+
+
+def test_a_bin_map_that_still_differs_after_normalising_is_refused(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    # directories.bin holds two commands; the lock records only one.
+    _editorconfig_shaped(repo, lock_bins={"editorconfig": "bin/editorconfig"})
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "bin_link_mismatch"), record
