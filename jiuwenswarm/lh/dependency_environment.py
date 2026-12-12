@@ -1130,15 +1130,23 @@ def _root_links_contained(
                     _note(findings, _Reject(f"dependency link leaves the workspace: {shown}", code="link_escapes"))
 
 
-def _independent_npm_roots(found: list[tuple[str, os.stat_result]], tracked_set: set[str]) -> bool:
+def _independent_npm_roots(
+    found: list[tuple[str, os.stat_result]], tracked_set: set[str], root_lock: dict[str, dict] | None
+) -> bool:
     """Separate npm projects in subdirectories, none of them claimed by a root lock.
 
     Every root is ``P/node_modules`` whose ``P`` tracks its own ``package.json``
-    and exactly one npm lock, and no pnpm or yarn lock; the repository root
-    tracks no lock that could make them a workspace.
+    and exactly one npm lock, and no pnpm, yarn or bun lock. The repository
+    root may track an npm lock of its own (delegation does), but only one that
+    names no location, source entry or workspace link inside any ``P``: such a
+    lock makes nothing a workspace of the root. ``root_lock`` is that lock's
+    ``packages`` map, or ``None`` when the root tracks no npm lock.
     """
-    if any(lock in tracked_set for lock in ("pnpm-lock.yaml", *_NPM_LOCKFILES)):
+    if "pnpm-lock.yaml" in tracked_set:
         return False
+    if any(lock in tracked_set for lock in _NPM_LOCKFILES) and root_lock is None:
+        return False
+    parents: list[str] = []
     for relative, _info in found:
         if "/" not in relative:
             return False
@@ -1148,6 +1156,13 @@ def _independent_npm_roots(found: list[tuple[str, os.stat_result]], tracked_set:
             return False
         if any(f"{parent}/{lock}" in tracked_set for lock in ("pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")):
             return False
+        parents.append(parent)
+    for key, entry in (root_lock or {}).items():
+        resolved = entry.get("resolved") if entry.get("link") is True else None
+        for parent in parents:
+            for named in (key, resolved):
+                if isinstance(named, str) and (named == parent or named.startswith(parent + "/")):
+                    return False
     return True
 
 
@@ -1321,8 +1336,42 @@ def _assert_materialized_ignored(
 
 
 def _note_all(findings: list[Exception] | None, problems: list[Exception]) -> None:
-    for problem in problems:
-        _note(findings, problem)
+    """Record every problem (the preflight), or raise the one the decision table ranks first (the capture).
+
+    The capture and the preflight thus give one set of problems the same
+    reason: a safety finding is never hidden behind a layout limit that
+    happened to be found first.
+    """
+    if findings is None:
+        if problems:
+            raise min(problems, key=lambda problem: _rank(str(getattr(problem, "code", "read_failed"))))
+        return
+    findings.extend(problems)
+
+
+# Findings of an npm workspace's own install that follow from it differing from the lock:
+# once a location is installed at another version, its .bin links, its neighbours and the
+# links to it differ too. With such a difference present they are judged as part of it.
+_DRIFT_CONSEQUENCES = frozenset(
+    {"bin_link_mismatch", "bin_missing", "bin_not_executable", "shadow_entry", "workspace_link_mismatch"}
+)
+
+
+def _drift_judged(problems: list[Exception], drifted: bool) -> list[Exception]:
+    """In a drifted npm workspace, judge the drift's consequences as ``install_drift``.
+
+    Only the install-derived findings above are folded; every safety finding
+    outside the plan (links leaving the workspace, tracked files below a root,
+    ignore-rule sources, markers, bounds and read failures) keeps its own rank.
+    """
+    if not drifted and not any(getattr(problem, "code", "") == "install_drift" for problem in problems):
+        return problems
+    return [
+        _Reject(f"{problem} (follows from the install differing from the lock)", code="install_drift")
+        if getattr(problem, "code", "") in _DRIFT_CONSEQUENCES
+        else problem
+        for problem in problems
+    ]
 
 
 def _plan_problems(plan: Plan, *, strict: bool) -> list[Exception]:
@@ -1454,7 +1503,12 @@ def _qualify_npm_layout(
     except OSError as exc:
         _note(findings, _Skip(f"cannot inspect the installed npm tree: {exc}", code="read_failed"))
         return tuple(sorted(paths)), None, strict
-    _note_all(findings, _plan_problems(plan, strict=strict))
+    problems = _plan_problems(plan, strict=strict)
+    if strict:
+        # The root and nested install records already compared: their drift counts too.
+        drifted = any(getattr(finding, "code", "") == "install_drift" for finding in findings or ())
+        problems = _drift_judged(problems, drifted)
+    _note_all(findings, problems)
     return tuple(sorted(paths)), plan, strict
 
 
@@ -1658,7 +1712,16 @@ def _assess_layout(
                 _pnpm_link_contract(workspace, lock_bytes, identity, max_lock_bytes=max_lock_bytes, **common)
             _passes(findings, _assert_materialized_ignored, workspace, roots, tracked, **ignored)
         return "pnpm"
-    if not root_install and _independent_npm_roots(found, tracked_set):
+    root_lock: dict[str, dict] | None = None
+    if not root_install and len(npm_locks) == 1:
+        # A root lock beside separate projects: read only to see that it claims none of them.
+        read_root, raw_root = _value(
+            [], _tracked_blob, workspace, npm_locks[0], max_bytes=max_lock_bytes, deadline=deadline, clock=clock
+        )
+        if read_root:
+            parsed_root, packages = _value([], _npm_packages, raw_root, npm_locks[0])
+            root_lock = packages if parsed_root else None
+    if not root_install and _independent_npm_roots(found, tracked_set, root_lock):
         _common_root_checks(workspace, found, tracked, **common)
         for relative, _info in found:
             for marker in _PNPM_MARKERS:

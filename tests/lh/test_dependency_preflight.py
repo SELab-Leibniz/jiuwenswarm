@@ -659,3 +659,33 @@ def test_line_ending_attributes_alone_are_harmless_and_other_conversions_are_not
     assert decision.routes is routes
     if not routes:
         assert diverges(decision)
+
+
+def delegation_with_a_root_lock(tmp_path: Path, *, claims: bool) -> Path:
+    """The real delegation image: the root tracks package.json and a lock that installs nothing below it."""
+    repo = delegation(tmp_path)
+    root_lock = {"name": "root", "lockfileVersion": 3, "packages": {"": {"name": "root", "devDependencies": {"concurrently": "^9.0.0"}}}}
+    if claims:
+        root_lock["packages"]["backend"] = {"name": "backend"}
+    write(repo / "package.json", jtext({"name": "root", "devDependencies": {"concurrently": "^9.0.0"}}))
+    write(repo / "package-lock.json", jtext(root_lock))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "root project")
+    for project in ("backend", "frontend"):
+        write(repo / project / "bun.lock", "{}\n")
+    write(repo / ".git/info/exclude", "backend/bun.lock\nfrontend/bun.lock\n")
+    return repo
+
+
+def test_the_real_delegation_shape_is_an_independent_multi_root_layout(tmp_path):
+    decision = decide(delegation_with_a_root_lock(tmp_path, claims=False))
+
+    assert (decision.status, decision.reason_code, decision.routes) == (
+        "unsupported_layout", "npm_multi_root_independent", True,
+    ), decision
+
+
+def test_a_root_lock_that_claims_a_subproject_is_not_independent(tmp_path):
+    decision = decide(delegation_with_a_root_lock(tmp_path, claims=True))
+
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", "npm_unrecognised_roots", False)

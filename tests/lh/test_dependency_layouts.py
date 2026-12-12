@@ -302,7 +302,8 @@ B_CODES = {
     "dot-file-next-to-the-packages": "shadow_entry",
     "whole-subroot-missing": "install_drift",
     "workspace-link-missing": "install_drift",
-    "workspace-link-replaced-by-a-directory": "workspace_link_mismatch",
+    # Disk and lock disagree about the link: the missing link is judged as part of that drift.
+    "workspace-link-replaced-by-a-directory": "install_drift",
     "workspace-link-target-wrong": "workspace_link_mismatch",
 }
 
@@ -906,3 +907,99 @@ def test_a_declared_link_whose_real_target_differs_from_its_lexical_one_is_refus
     )
 
     assert [problem.code for problem in plan.problems] == ["workspace_link_mismatch"]
+
+
+# -- real images on f657bb39: eicrud and optique ---------------------------------------------------
+
+
+def _eicrud_like(repo: Path) -> None:
+    """A drifted subroot whose .bin follows the other version (eicrud: 80 install differences)."""
+    shutil.rmtree(repo / "packages/a/node_modules/tool")
+    install_package(repo, "packages/a/node_modules/tool", {"version": "2.5.0", "bin": {"tool": "bin/tool.js"}})
+    _relink(repo, "packages/a/node_modules/.bin/tool", "../tool/bin/tool.js")
+
+
+def test_a_drifted_workspace_routes_as_install_drift_even_when_its_bin_follows_the_drift(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    _eicrud_like(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", "install_drift", True), decision
+    assert (record["status"], record["reason_code"]) == ("rejected", "install_drift")
+
+
+def test_a_link_leaving_the_workspace_still_outranks_the_drift_it_comes_with(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    _eicrud_like(repo)
+    (repo / "node_modules/x/evil").symlink_to("/")
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", "absolute_link", False)
+
+
+def _second_tsx_provider(repo: Path) -> None:
+    """Two direct dependencies of the importer offer `tsx`; pnpm links one of them."""
+    lock = PNPM_LOCK.replace(
+        "      tsx:\n        specifier: ^4.0.0\n        version: 4.1.0\n",
+        "      tsx:\n        specifier: ^4.0.0\n        version: 4.1.0\n"
+        "      tsx-alt:\n        specifier: ^1.0.0\n        version: 1.0.0\n",
+    ).replace(
+        "  tsx@4.1.0:\n    resolution: {integrity: sha512-dHN4}\n    hasBin: true\n",
+        "  tsx@4.1.0:\n    resolution: {integrity: sha512-dHN4}\n    hasBin: true\n\n"
+        "  tsx-alt@1.0.0:\n    resolution: {integrity: sha512-YWx0}\n    hasBin: true\n",
+    ) + "\n  tsx-alt@1.0.0: {}\n"
+    write(repo / "pnpm-lock.yaml", lock)
+    write(repo / STORE / "lock.yaml", lock)
+    cli = json.loads((repo / "packages/cli/package.json").read_text())
+    cli["devDependencies"]["tsx-alt"] = "^1.0.0"
+    write(repo / "packages/cli/package.json", jtext(cli))
+    git(repo, "commit", "-q", "-am", "a second provider of tsx")
+    from dependency_layout_support import store_package
+
+    store_package(repo, "tsx-alt", "1.0.0", bins={"tsx": "alt.mjs"})
+    link(repo / "packages/cli/node_modules/tsx-alt", "../../../node_modules/.pnpm/tsx-alt@1.0.0/node_modules/tsx-alt")
+    # pnpm linked the second provider, not the first one it lists.
+    write(repo / "packages/cli/node_modules/.bin/tsx", pnpm_shim("../tsx-alt/alt.mjs"), 0o755)
+
+
+def test_one_of_several_pnpm_providers_may_own_a_shim(tmp_path):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    _second_tsx_provider(repo)
+
+    assert unsupported_dependency_layout(repo, deadline=time.time() + 60).status == "supported"
+    assert capture(repo, tmp_path)["status"] == "ready"
+
+
+def test_optique_shaped_shims_route_the_same_way_in_the_preflight_and_the_capture(tmp_path):
+    """Real optique: every shim exports the install's absolute NODE_PATH, one command has two providers."""
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    _second_tsx_provider(repo)
+    write(
+        repo / "packages/cli/node_modules/.bin/tsx",
+        pnpm_shim("../tsx-alt/alt.mjs", ["/app/node_modules/.pnpm/node_modules"]), 0o755,
+    )
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (decision.status, decision.reason_code, decision.routes) == (
+        "unsupported_layout", "pnpm_shim_absolute_node_path", True,
+    )
+    assert (record["status"], record["reason_code"]) == ("rejected", "pnpm_shim_absolute_node_path")
+
+
+def test_the_capture_reports_the_finding_the_decision_table_ranks_first():
+    from jiuwenswarm.lh import dependency_environment
+
+    problems = [
+        dependency_environment._Reject("layout limit", code="pnpm_shim_absolute_node_path"),
+        dependency_environment._Reject("safety finding", code="bin_link_mismatch"),
+    ]
+
+    with pytest.raises(dependency_environment._Reject) as raised:
+        dependency_environment._note_all(None, problems)
+
+    assert raised.value.code == "bin_link_mismatch"

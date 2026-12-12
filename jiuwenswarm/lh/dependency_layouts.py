@@ -1012,10 +1012,9 @@ def pnpm_no_root_plan(
         for name in names:
             path = f"{bin_directory}/{name}"
             candidates = offered.get(name, [])
-            if len(candidates) != 1:
-                plan.fail("bin_link_mismatch", f".bin entry has {len(candidates)} providers: {path}")
+            if not candidates:
+                plan.fail("bin_link_mismatch", f".bin entry has no provider: {path}")
                 continue
-            location, real, bin_path, _workspace = candidates[0]
             data = read_bounded(os.path.join(base, path), 1024 * 1024) if _kind(base, path) == "file" else None
             shim = parse_pnpm_shim(data.decode("utf-8", "replace")) if data is not None else None
             if shim is None:
@@ -1024,6 +1023,14 @@ def pnpm_no_root_plan(
             # Every problem of one shim is recorded, so a safety finding is never hidden
             # behind the layout limit an absolute NODE_PATH is.
             file = lexical_target(bin_directory, shim["exec"])
+            # Several direct dependencies may offer one command (pnpm links one of them):
+            # the shim must run exactly one of their files.
+            chosen = [
+                candidate
+                for candidate in candidates
+                if file in (f"{candidate[0]}/{candidate[2]}", f"{candidate[1]}/{candidate[2]}")
+            ]
+            location, real, bin_path, _workspace = (chosen or candidates)[0]
             usable = True
             if shim["prog"] != "node":
                 plan.fail("bin_link_mismatch", f".bin shim runs its file with another interpreter: {path}")
