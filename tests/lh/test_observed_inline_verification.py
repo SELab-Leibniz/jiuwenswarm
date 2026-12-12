@@ -691,3 +691,456 @@ def test_the_commands_own_program_is_recognized_only_where_it_is_the_command(com
 def test_only_a_frameworks_own_report_names_it_in_the_output(label, output, expected):
     assert diagnosis.reported_runner(output, "") == expected, label
     assert diagnosis.reported_runner("", output) == expected, label
+
+
+# -- a Go test run, as ``go test`` reports it --------------------------------
+
+
+def go_row(command: str, exit_code: int, output: str) -> dict[str, Any]:
+    """A recorded ``go test`` row; Go itself is not needed to read its report."""
+    return {
+        "name": "suite-check1",
+        "source": "supplied",
+        "command": command,
+        "status": "passed" if exit_code == 0 else "failed",
+        "exit_code": exit_code,
+        "stdout_tail": output,
+        "stderr_tail": "",
+    }
+
+
+@pytest.mark.parametrize(
+    ("label", "exit_code", "output", "expected"),
+    [
+        # Verbose: one verdict line per top-level test; subtests are indented.
+        (
+            "verbose_pass",
+            0,
+            "=== RUN   TestSum\n=== RUN   TestSum/pair\n    --- PASS: TestSum/pair (0.00s)\n"
+            "--- PASS: TestSum (0.00s)\nPASS\nok  \texample.com/sum\t0.004s\n",
+            "passed",
+        ),
+        (
+            "verbose_fail",
+            1,
+            "=== RUN   TestSum\n    sum_test.go:9: got 4, want 3\n--- FAIL: TestSum (0.00s)\nFAIL\n"
+            "FAIL\texample.com/sum\t0.004s\nFAIL\n",
+            "failed",
+        ),
+        # Not verbose: the package line is the runner's whole report.
+        ("package_ok", 0, "ok  \texample.com/sum\t0.004s\n", "passed"),
+        ("package_cached", 0, "ok  \texample.com/sum\t(cached)\n", "passed"),
+        # Nothing matched ``-run``, or the package has no test file.
+        ("nothing_matched", 0, "ok  \texample.com/sum\t0.004s [no tests to run]\n", "unknown"),
+        ("no_test_files", 0, "?   \texample.com/sum\t[no test files]\n", "unknown"),
+        # Every test skipped.
+        ("all_skipped", 0, "--- SKIP: TestSum (0.00s)\nPASS\nok  \texample.com/sum\t0.004s\n", "unknown"),
+    ],
+)
+def test_a_go_test_run_is_answered_by_its_own_report(label, exit_code, output, expected):
+    command = "go test -count=1 -run '^TestSum$' ./sum/"
+    row = go_row(command, exit_code, output)
+
+    assert diagnosis.evidence(row, command)["runner"] == "go-test"
+    assert diagnosis.result_for(row, command) == expected, label
+
+
+def test_a_probe_line_that_says_ok_is_not_a_go_package_report():
+    command = "go test ./sum/ -run TestSum"
+    row = go_row(command, 0, "ok control: strict decoding rejects an unknown field\n")
+
+    assert diagnosis.result_for(row, command) == "unknown"
+
+
+# -- a shell script that checks what it ran ---------------------------------
+
+
+SHELL_PROBE = (
+    "python3 report.py > out.txt\n"
+    "if ! grep -q 'total 3' out.txt; then\n"
+    "  echo 'FAIL: the report does not show the total'\n"
+    "  exit 1\n"
+    "fi\n"
+    "[ \"$(wc -l < out.txt)\" -eq 1 ] || { echo 'FAIL: one line expected'; exit 1; }\n"
+    "echo 'PASS: report total'\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "command"),
+    [
+        ("if_and_or", SHELL_PROBE),
+        # The suite's form for a script that needs Bash.
+        ("bash_c", "exec /bin/bash -c " + __import__("shlex").quote("set -euo pipefail\n" + SHELL_PROBE)),
+        # Bash reading the whole script from a here-document.
+        ("bash_heredoc", "bash <<'SH'\n" + SHELL_PROBE + "SH"),
+        # The failing exit is a function of the script.
+        (
+            "function",
+            "fail() { echo \"FAIL: $*\"; exit 1; }\n"
+            "python3 report.py > out.txt\n"
+            "grep -q 'total 3' out.txt || fail 'the report does not show the total'\n"
+            "echo PASS",
+        ),
+        # A ``case`` whose fallback arm fails.
+        (
+            "case",
+            "out=$(python3 report.py)\n"
+            "case \"$out\" in\n"
+            "  *'total 3'*) ;;\n"
+            "  *) echo 'FAIL: wrong total'; exit 1 ;;\n"
+            "esac\n"
+            "echo PASS",
+        ),
+    ],
+)
+def test_a_shell_script_that_exits_non_zero_on_its_own_check_asserted_it(checkout, label, command):
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert row["exit_code"] == 0, row
+    assert diagnosis.shell_exits_on_a_check(command), label
+    assert (evidence["stage"], evidence["assertion_executed"]) == ("assertions", True)
+    assert result == "passed", label
+
+
+def test_the_same_shell_check_that_does_not_hold_is_not_a_pass(checkout):
+    command = SHELL_PROBE.replace("total 3", "total 4")
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert row["exit_code"] == 1
+    assert result != "passed"
+
+
+@pytest.mark.parametrize(
+    ("label", "command"),
+    [
+        # Constants the script wrote itself: nothing of the tree was run.
+        ("constants", "[ 1 -eq 1 ] || exit 1\necho PASS"),
+        ("assigned", "x=3\nif [ \"$x\" -ne 3 ]; then echo FAIL; exit 1; fi\necho PASS"),
+        ("function", "fail() { echo \"$*\"; exit 1; }\n[ a = a ] || fail no\n# python3 report.py\necho PASS"),
+        # A failing exit that guards no check: only a directory change.
+        ("unguarded", "cd . || exit 1\npython3 report.py"),
+        # The words are only text the script prints.
+        ("printed", "echo 'grep -q total out || exit 1'\npython3 report.py"),
+    ],
+)
+def test_a_shell_script_that_checked_nothing_it_ran_is_not_a_pass(checkout, label, command):
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert row["exit_code"] == 0
+    assert not diagnosis.shell_exits_on_a_check(command), label
+    assert result == "unknown", label
+
+
+@pytest.mark.parametrize(
+    ("command", "script"),
+    [
+        ("exec /bin/bash -c 'test -f x'", "test -f x"),
+        ("exec /bin/bash -e -c 'test -f x'", "test -f x"),
+        ("bash <<'SH'\ntest -f x\nSH", "test -f x\n"),
+        ("test -f x", "test -f x"),
+        ("bash run.sh", "bash run.sh"),
+    ],
+)
+def test_the_script_is_read_without_the_shell_chosen_to_run_it(command, script):
+    assert diagnosis.script_of(command) == script
+
+
+# -- a program in another language that ends itself on its comparison --------
+
+
+def test_a_go_program_that_exits_non_zero_on_its_comparison_asserted_it():
+    # The program is written into the checkout and run; it ends with status one
+    # when what it got is not what it wants.
+    command = (
+        "cat > probe/main.go <<'GO'\n"
+        "package main\n\n"
+        "import (\n\t\"fmt\"\n\t\"os\"\n\n\t\"example.com/sum\"\n)\n\n"
+        "func main() {\n"
+        "\tif got := sum.Total(1, 2); got != 3 {\n"
+        "\t\tfmt.Fprintf(os.Stderr, \"FAIL: got %d, want 3\\n\", got)\n"
+        "\t\tos.Exit(1)\n"
+        "\t}\n"
+        "\tfmt.Println(\"PASS\")\n"
+        "}\n"
+        "GO\n"
+        "go run ./probe"
+    )
+    row = go_row(command, 0, "PASS\n")
+
+    assert diagnosis.result_for(row, command) == "passed"
+    printing = command.replace("\t\tos.Exit(1)\n", "")
+    assert diagnosis.result_for(go_row(printing, 0, "PASS\n"), printing) == "unknown"
+
+
+# -- a Python program read past statements that cannot end it with success ---
+
+
+@pytest.mark.parametrize(
+    ("label", "body", "expected"),
+    [
+        # A loop, a definition and a guard that can only fail come first.
+        (
+            "loop_def_guard",
+            "import sys\n"
+            "for name in ('summing',):\n"
+            "    if not name:\n"
+            "        break\n"
+            "def values():\n"
+            "    return [1, 2]\n"
+            "if not values():\n"
+            "    raise SystemExit('FATAL: no values %r' % (values(),))\n"
+            + IMPORTED
+            + "assert total(values()) == 3\n",
+            "passed",
+        ),
+        # The loop could end the run with status zero before the assertion.
+        (
+            "loop_may_succeed",
+            "import sys\nfor item in [1]:\n    sys.exit(0)\n" + IMPORTED + "assert total([1, 2]) == 3\n",
+            "unknown",
+        ),
+        # A branch that is not a comparison could end it with status zero.
+        (
+            "branch_may_succeed",
+            "import sys\nquick = False\nif quick:\n    sys.exit(0)\n" + IMPORTED + "assert total([1, 2]) == 3\n",
+            "unknown",
+        ),
+        (
+            "bare_system_exit",
+            "for item in [1]:\n    raise SystemExit\n" + IMPORTED + "assert total([1, 2]) == 3\n",
+            "unknown",
+        ),
+    ],
+)
+def test_an_assertion_after_statements_that_could_only_fail_is_reached(checkout, label, body, expected):
+    command = heredoc(body)
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert row["exit_code"] == 0
+    assert result == expected, label
+
+
+# -- forms that only look like a passed check -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "command", "output"),
+    [
+        # Another package's test binary never built; the pipe hides its status.
+        ("go_build_failed", "go test ./... | cat", "ok  \ta\t0.01s\nFAIL\tb [build failed]\nFAIL\n"),
+        # A probe's own line, not ``go test``'s package report.
+        ("go_ok_word", "go test ./p", "ok control: 1st case\n"),
+        # A check in a function the script never calls.
+        ("uncalled_function", "check() { grep -q x /dev/null || exit 1; }\ngo version\necho ok", "ok\n"),
+        # A parameter expansion is not a program.
+        ("expansion", "x=1; [ ${x} -eq 1 ] || exit 1", ""),
+        # The script ends with status zero before its check.
+        ("early_exit", "bash -c 'exit 0; test -f missing'", ""),
+        ("early_exit_plain", "exit 0; test -f missing", ""),
+        ("skip_branch", "if [ -n \"$SKIP\" ]; then exit 0; fi\n./bin/tool > out\ngrep -q x out || exit 1", ""),
+        # ``bash -n`` reads the script and runs none of it.
+        ("syntax_only", "bash -n -c 'test -f missing'", ""),
+        # A function of the program that ends it with success before its assertion.
+        ("python_skip_call", "python3 -c 'def skip(): raise SystemExit(0)\nskip()\nassert False'", ""),
+        # Go source text that is only printed.
+        ("printed_go_exit", "echo 'if x != y { os.Exit(1) }'", ""),
+    ],
+)
+def test_a_run_that_only_looks_like_a_passed_check_is_not_a_pass(label, command, output):
+    assert diagnosis.result_for(go_row(command, 0, output), command) == "unknown", label
+
+
+def test_a_function_the_script_calls_carries_its_check():
+    command = "check() { grep -q x out || exit 1; }\n./bin/tool > out\ncheck\necho ok"
+
+    assert diagnosis.result_for(go_row(command, 0, "ok\n"), command) == "passed"
+
+
+def test_a_bare_exit_after_a_failed_step_does_not_hide_the_last_step():
+    # ``|| exit`` ends with the failing status of the step before it.
+    assert diagnosis.checked_operation("cd build || exit\ntest -f out") == "constraint"
+
+
+def test_a_failing_status_from_a_shell_check_is_read_as_before(checkout):
+    # The script's own check did not hold and it printed nothing that names a
+    # comparison: the run is no pass, and it is not called an executed assertion.
+    command = "python3 report.py > out.txt\ngrep -q 'total 4' out.txt || exit 1"
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert row["exit_code"] == 1
+    assert evidence["stage"] != "assertions"
+    assert result == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("label", "command", "output"),
+    [
+        # Only Go's final verdict line survived the truncation of the output.
+        ("go_final_fail", "go test ./... | tail -n 2", "ok  \tb\t0.01s\nFAIL\n"),
+        # ``-list`` names the tests and runs none of them.
+        ("go_list", "go test -list . ./p", "TestSum\nok  \tp\t0.003s\n"),
+        # The failing exit ends a subshell whose status a pipe discards.
+        ("subshell_exit", "(grep -q x /dev/null || exit 1) | cat\n./bin/tool", ""),
+        ("substitution_exit", "out=$(grep -q x /dev/null || exit 1)\n./bin/tool", ""),
+        # ``bash -n`` on a here-document reads the script and runs none of it.
+        ("syntax_only_heredoc", "bash -n <<'SH'\ntest -f missing\nSH", ""),
+        # The last step runs only if the one before it failed.
+        ("short_circuit", "bash -c 'true || test -f missing'", ""),
+        # A function defined after a separator and never called.
+        ("uncalled_after_separator", "set -e; check() { grep -q x /dev/null || exit 1; }\n./bin/tool", ""),
+        # Go source that is only printed, never built or run.
+        ("printed_go_heredoc", "cat <<'GO'\nif 1 != 2 { os.Exit(1) }\nGO", ""),
+        # A function that calls a later one that ends the program with success.
+        (
+            "python_forward_skip",
+            "python3 -c 'def main(): skip()\ndef skip(): raise SystemExit(0)\nmain()\nassert False'",
+            "",
+        ),
+    ],
+)
+def test_a_run_whose_check_did_not_decide_its_status_is_not_a_pass(label, command, output):
+    assert diagnosis.result_for(go_row(command, 0, output), command) == "unknown", label
+
+
+def test_a_success_exit_in_an_uncalled_function_does_not_hide_a_failed_constraint():
+    command = "skip() { exit 0; }\ntest -f missing"
+    row = go_row(command, 1, "")
+
+    assert diagnosis.checked_operation(command) == "constraint"
+    assert diagnosis.result_for(row, command) == "failed"
+
+
+def test_a_baseline_whose_tests_failed_did_not_pass():
+    command = "go test ./... | cat"
+    baseline = go_row(command, 0, "--- FAIL: TestX (0.00s)\nFAIL\tp\t0.001s\nFAIL\n")
+    candidate = go_row(command, 0, "FAIL\tp [build failed]\nFAIL\n")
+    record = diagnosis.compare(
+        candidate_row=candidate,
+        candidate_evidence=diagnosis.evidence(candidate, command),
+        baseline_row=baseline,
+        baseline_evidence=diagnosis.evidence(baseline, command),
+        command=command,
+        command_equal=True,
+        cwd_equal=True,
+        environment_equal=True,
+        runner_equal=True,
+    )
+
+    assert diagnosis.result_for(baseline, command) == "failed"
+    assert record["baseline_passed"] is False
+
+
+# -- review round three ------------------------------------------------------
+
+
+def test_a_probe_that_reports_its_own_failure_and_exits_zero_is_not_a_pass():
+    # From a real run: the Go program returned early past its ``os.Exit(1)``,
+    # printed its failure, and the shell around it went on to print PASS.
+    command = (
+        "cat > probe/main.go <<'GO'\n"
+        "package main\n\n"
+        "func main() {\n"
+        "\tif err != nil {\n\t\tfail(\"decode\", err)\n\t\treturn\n\t}\n"
+        "\tif bad != 0 {\n\t\tos.Exit(1)\n\t}\n"
+        "}\n"
+        "GO\n"
+        "go run ./probe || { echo 'FAIL: probe'; exit 1; }\n"
+        "echo PASS"
+    )
+    row = go_row(command, 0, "FAIL: decode: json: unknown field \"consistentHash\"\nPASS\n")
+
+    assert diagnosis.result_for(row, command) == "unknown"
+
+
+def test_a_check_in_a_function_run_inside_a_substitution_ends_only_that_subshell(checkout):
+    command = (
+        "check() { grep -q 'total 4' out.txt || { echo no; exit 1; }; }\n"
+        "python3 report.py > out.txt\n"
+        "out=$(check)\n"
+        "echo \"$out\""
+    )
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert row["exit_code"] == 0
+    assert result == "unknown"
+
+
+def test_a_check_in_a_branch_the_run_may_not_have_taken_is_not_a_pass(checkout):
+    command = (
+        "if command -v absent_tool_xyz >/dev/null; then\n"
+        "  absent_tool_xyz --json | grep -q total || exit 1\n"
+        "else\n"
+        "  echo skipped\n"
+        "fi"
+    )
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert (row["exit_code"], row["stdout_tail"]) == (0, "skipped\n")
+    assert result == "unknown"
+
+
+def test_a_python_branch_that_only_skips_is_not_a_check(checkout):
+    command = heredoc(
+        "import shutil, subprocess, sys\n"
+        "def report():\n"
+        "    return subprocess.check_output(['absent_tool_xyz', 'report'])\n"
+        "if shutil.which('absent_tool_xyz') is None:\n"
+        "    sys.exit(0)\n"
+        "assert b'total' in report()\n"
+    )
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert row["exit_code"] == 0
+    assert result == "unknown"
+
+
+def test_a_python_branch_that_succeeds_and_then_fails_otherwise_is_a_check(checkout):
+    command = heredoc("import sys\n" + IMPORTED + "if total([1, 2]) == 3:\n    sys.exit(0)\nsys.exit(1)\n")
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert row["exit_code"] == 0
+    assert result == "passed"
+
+
+@pytest.mark.parametrize(
+    ("label", "command", "expected"),
+    [
+        ("or_neither", "test -f bin/report || test -f build/report", "failed"),
+        ("or_first", f"test -f {MODULE} || test -f setup.py", "passed"),
+        ("substitution_success_exit", "match=$(grep -m1 '^name=project' summing.py || exit 0); test -n \"$match\"", "failed"),
+    ],
+)
+def test_a_shell_or_of_two_checks_is_still_a_check(checkout, label, command, expected):
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert result == expected, label
+
+
+def test_a_strict_script_that_stopped_before_its_last_step_did_not_fail_its_comparison(checkout):
+    command = "exec /bin/bash -c " + __import__("shlex").quote(
+        "set -euo pipefail; command -v absent_tool_xyz >/dev/null; test -f " + MODULE
+    )
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert row["exit_code"] == 1
+    assert evidence["assertion_executed"] is not True
+    assert result != "failed"
+
+
+def test_a_go_test_run_after_a_listing_keeps_its_failure():
+    command = "go test -list . ./p && go test -v ./p"
+    output = "TestSum\nok  \tp\t0.003s\n=== RUN   TestSum\n--- FAIL: TestSum (0.00s)\nFAIL\nFAIL\tp\t0.004s\n"
+    row = go_row(command, 1, output)
+
+    assert diagnosis.result_for(row, command) == "failed"
+
+
+def test_a_wrapped_python_check_that_calls_its_own_check_function_passes(checkout):
+    command = "bash -c " + __import__("shlex").quote(
+        "python3 -c \"" + IMPORTED + "def check(): assert total([1, 2]) == 3\ncheck()\""
+    )
+    row, evidence, result = diagnosed(checkout, command)
+
+    assert row["exit_code"] == 0
+    assert result == "passed"

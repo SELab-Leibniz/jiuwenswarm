@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 from typing import Any
 
 SCHEMA = "long-horizon/check-evidence/v1"
@@ -112,6 +113,17 @@ _JEST_NO_TESTS = re.compile(r"No tests found|Your test suite must contain at lea
 _GO_OK = re.compile(r"^ok\s+\S+", re.MULTILINE)
 _GO_FAIL = re.compile(r"^--- FAIL:\s", re.MULTILINE)
 _GO_NO_TESTS = re.compile(r"\[no test files\]|\bno test files\b")
+# ``go test``'s own report lines. A package line ``ok  <pkg>  0.01s`` is printed
+# only after the package's tests ran and none failed; ``[no tests to run]`` on it
+# says nothing matched. A top-level ``--- PASS/FAIL/SKIP`` line is one test's
+# verdict (subtests are indented under their parent and are not counted again).
+_GO_PACKAGE_OK = re.compile(r"^ok\s+\S+\s+(?:\(cached\)|[\d.]+s)(?=\s|$)(?P<rest>[^\n]*)$", re.MULTILINE)
+# A package that failed: its tests failed, or its test binary never built.
+_GO_PACKAGE_FAIL = re.compile(r"^FAIL(?:\s+\S+\s+(?:[\d.]+s(?=\s|$)|\[[^\]\n]*failed\]))?[ \t]*$", re.MULTILINE)
+# ``go test -list`` names tests without running any of them.
+_GO_TEST_INVOCATION = re.compile(r"\bgo\s+test\b[^\n;&|]*")
+_GO_LIST_ONLY = re.compile(r"\bgo\s+test\b[^\n;&|]*\s-(?:test\.)?list(?:[=\s]|$)")
+_GO_EVENT = re.compile(r"^--- (PASS|FAIL|SKIP):\s", re.MULTILINE)
 _CARGO_RESULT = re.compile(
     r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored", re.IGNORECASE
 )
@@ -333,6 +345,10 @@ _INLINE_PROGRAM = re.compile(
 # An inline program that ends itself when a comparison does not hold is an
 # assertion program, whatever it is written with.
 _INLINE_EXIT = re.compile(r"sys\.exit|SystemExit|process\.exit|os\._exit|\bexit\s*\(\s*[1-9]")
+# A compiled program's own failing exit (Go ``os.Exit(1)``/``log.Fatalf``, Rust
+# ``std::process::exit(1)``). Read only from a program body the command writes
+# as a here-document, never from text it merely prints.
+_PROGRAM_EXIT = re.compile(r"\bos\.Exit\(\s*[1-9]|\blog\.Fatal(?:f|ln)?\(|\bprocess::exit\(\s*[1-9]")
 _INLINE_COMPARISON = re.compile(r"!=|==|!==|===|\bis not\b|\bnot in\b")
 
 
@@ -450,6 +466,89 @@ def _leaves_the_program(body: list[ast.stmt]) -> bool:
     return False
 
 
+def _failing_status(arguments: list[ast.expr]) -> bool:
+    """Whether an exit given these arguments can only end the program non-zero.
+
+    ``exit("message")`` ends with status one and ``exit(2)`` with two; no
+    argument, ``None``, zero or anything computed may be zero.
+    """
+    if not arguments:
+        return False
+    argument = arguments[0]
+    if isinstance(argument, ast.JoinedStr) or (
+        isinstance(argument, ast.BinOp)
+        and isinstance(argument.op, (ast.Mod, ast.Add))
+        and isinstance(argument.left, (ast.Constant, ast.JoinedStr))
+        and isinstance(getattr(argument.left, "value", ""), str)
+    ):
+        # A message built from text: ``exit(f"...")``, ``exit("..." % value)``.
+        return True
+    if not isinstance(argument, ast.Constant):
+        return False
+    value = argument.value
+    if isinstance(value, str):
+        return True
+    return isinstance(value, int) and not isinstance(value, bool) and value != 0
+
+
+def _may_end_with_success(node: ast.AST, succeeding: frozenset[str] = frozenset()) -> bool:
+    """Whether anything inside this statement could end the program with status zero.
+
+    A statement this module does not read step by step -- a loop, a ``with``,
+    a ``try``, a branch, a definition -- either ends the run from inside it or
+    is passed by it. When every way it has of ending the run ends it non-zero (an
+    exception, ``exit(1)``, ``raise SystemExit("message")``), a run that ended
+    with status zero went on past it to the statements that follow.
+    """
+    for inner in ast.walk(node):
+        if isinstance(inner, ast.Call) and getattr(inner.func, "id", None) in succeeding:
+            # A function of this program that can itself end it with status zero.
+            return True
+        if isinstance(inner, ast.Call) and _ends_the_program(inner):
+            name = inner.func.attr if isinstance(inner.func, ast.Attribute) else getattr(inner.func, "id", "")
+            if name != "abort" and not _failing_status(inner.args):
+                return True
+        elif isinstance(inner, ast.Raise) and inner.exc is not None:
+            exc = inner.exc
+            named = getattr(exc, "id", "") or getattr(exc, "attr", "")
+            if named == _RAISED_EXIT:
+                # ``raise SystemExit`` with no status ends the run with zero.
+                return True
+            if _raises_an_exit(exc) and not _failing_status(exc.args):
+                return True
+    return False
+
+
+def _exit_statuses(body: list[ast.stmt]) -> list[list[ast.expr]]:
+    """The arguments of each statement of this branch that ends the program there."""
+    statuses = []
+    for statement in body:
+        if isinstance(statement, ast.Raise) and _raises_an_exit(statement.exc):
+            statuses.append(list(statement.exc.args))
+        elif _ends_the_program(getattr(statement, "value", None)):
+            statuses.append(list(statement.value.args))
+    return statuses
+
+
+def _zero_status(arguments: list[ast.expr]) -> bool:
+    """Whether an exit given these arguments ends the program with status zero as written."""
+    if not arguments:
+        return True
+    first = arguments[0]
+    return isinstance(first, ast.Constant) and first.value in (0, None, False)
+
+
+def _ends_with_failure(statement: ast.stmt | None) -> bool:
+    """Whether this statement ends the program with a failing status."""
+    if isinstance(statement, ast.Raise):
+        return statement.exc is not None and not (
+            getattr(statement.exc, "id", "") == _RAISED_EXIT
+            or (_raises_an_exit(statement.exc) and not _failing_status(statement.exc.args))
+        )
+    value = getattr(statement, "value", None)
+    return _ends_the_program(value) and _failing_status(value.args)
+
+
 def _checks_at_top_level(program: str) -> bool:
     """Whether running this program through has to execute a check of its own.
 
@@ -461,6 +560,12 @@ def _checks_at_top_level(program: str) -> bool:
     the other way round -- the condition is evaluated whatever it decides, and
     the exit status is its answer.
 
+    A definition, and a loop, ``with``, ``try`` or branch that can end the run
+    only with a failing status, do not decide whether what follows them is
+    reached by a run that ended with status zero: such a run went past them. A
+    call of a function of the program is read as the statements of that
+    function.
+
     The word in a comment, in a string the program prints, in a function nobody
     called or under a condition that only guards an assertion is not a check
     that executed, and a program this module cannot read is not one either.
@@ -469,7 +574,34 @@ def _checks_at_top_level(program: str) -> bool:
         module = ast.parse(program)
     except (SyntaxError, ValueError, RecursionError):
         return False
-    for statement in module.body:
+    functions = {
+        statement.name: statement
+        for statement in module.body
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    # Functions of this program whose body can end it with status zero, directly
+    # or through another of them: a call of one is an exit of its own.
+    succeeding: frozenset[str] = frozenset()
+    while True:
+        more = frozenset(
+            name
+            for name, definition in functions.items()
+            if name not in succeeding and _may_end_with_success(definition, succeeding)
+        )
+        if not more:
+            break
+        succeeding = succeeding | more
+    return _checks_in(module.body, functions, succeeding, frozenset())
+
+
+def _checks_in(
+    body: list[ast.stmt],
+    functions: dict[str, ast.stmt],
+    succeeding: frozenset[str],
+    seen: frozenset[str],
+) -> bool:
+    """Whether running these statements through has to execute a check (see ``_checks_at_top_level``)."""
+    for index, statement in enumerate(body):
         if isinstance(statement, ast.Assert):
             return True
         if isinstance(statement, ast.Raise):
@@ -478,19 +610,44 @@ def _checks_at_top_level(program: str) -> bool:
         if isinstance(statement, ast.If):
             # A condition is evaluated whatever it decides. When it compares
             # something and the branch it guards ends the program, the run's own
-            # exit status is that comparison's answer, which is the check. A
-            # branch that only holds an assertion is not: nothing in this run
-            # says it was taken, so reading the program stops here.
-            return _compares(statement.test) and (
-                _leaves_the_program(statement.body) or _leaves_the_program(statement.orelse)
-            )
+            # exit status is that comparison's answer, which is the check.
+            statuses = _exit_statuses(statement.body) + _exit_statuses(statement.orelse)
+            if statuses and _compares(statement.test):
+                if not all(_zero_status(arguments) for arguments in statuses):
+                    return True
+                # A branch that only ends the run with success is a check only
+                # when the run ends failing right after it; otherwise it is a
+                # way out of the program before anything is checked.
+                return _ends_with_failure(body[index + 1] if index + 1 < len(body) else None)
+            # A branch that only holds an assertion is not: nothing in this run
+            # says it was taken. What follows it is still reached, unless the
+            # branch could have ended the run with status zero.
+            if _may_end_with_success(statement, succeeding):
+                return False
+            continue
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # A definition runs nothing of its body; a call of it does.
+            continue
         if not isinstance(statement, _SEQUENTIAL_STATEMENTS):
+            if _may_end_with_success(statement, succeeding):
+                return False
+            continue
+        if succeeding and _may_end_with_success(statement, succeeding):
             return False
         value = getattr(statement, "value", None)
         if _ends_the_program(value):
             # The program ends here: either with the status of its own
             # comparison, or with nothing this module can read as a check.
             return _status_from_a_comparison(value)
+        called = value.func.id if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) else None
+        if (
+            isinstance(statement, ast.Expr)
+            and called in functions
+            and called not in seen
+            and _checks_in(functions[called].body, functions, succeeding, seen | {called})
+        ):
+            # The function this statement calls runs a check of its own.
+            return True
     return False
 
 
@@ -499,7 +656,18 @@ def _exits_on_a_comparison(command: str) -> bool:
     return _INLINE_EXIT.search(command) is not None and _INLINE_COMPARISON.search(command) is not None
 
 
-def _has_inline_assertion(command: str) -> bool:
+def _program_exits_on_a_comparison(command: str) -> bool:
+    """Whether a program body this command writes ends itself non-zero on a comparison."""
+    if _COMPILED_RUN.search(_shell_text(command)) is None:
+        # The program text was only written or printed; nothing built or ran it.
+        return False
+    return any(
+        _PROGRAM_EXIT.search(found.group(0)) is not None and _INLINE_COMPARISON.search(found.group(0)) is not None
+        for found in _HEREDOC_BODY.finditer(script_of(command))
+    )
+
+
+def _has_inline_assertion(command: str, *, extended: bool = True) -> bool:
     text = command.casefold()
     if any(
         marker in text
@@ -508,7 +676,12 @@ def _has_inline_assertion(command: str) -> bool:
         return True
     # A program that exits non-zero when its own comparison fails asserts that
     # comparison, even though it never writes the word.
-    return _exits_on_a_comparison(command)
+    if _exits_on_a_comparison(command):
+        return True
+    # A compiled program, or the shell script itself, that ends non-zero when its
+    # own check does not hold. These are read for a run that ended with status
+    # zero; a failing status from one is left to the run's own output.
+    return extended and (_program_exits_on_a_comparison(command) or shell_exits_on_a_check(command))
 
 
 # Calls that write what the program was given them. A program whose only act is
@@ -677,6 +850,43 @@ def _last_step(command: str) -> str:
     return text[separators[-1].end() :].strip() if separators else text.strip()
 
 
+def _previous_step(command: str) -> str:
+    """The step in front of the one whose status the shell returns, or ``""``."""
+    text = _HEREDOC_BODY.sub(lambda found: "<" * (found.end() - found.start()), command.strip())
+    masked = "".join(
+        character if context == "" else "x" for character, context in zip(text, _quoting(text))
+    )
+    separators = list(_COMMAND_STEP.finditer(masked))
+    if not separators:
+        return ""
+    begin = separators[-2].end() if len(separators) > 1 else 0
+    return text[begin : separators[-1].start()].strip()
+
+
+def _last_joiner(command: str) -> str | None:
+    """The separator in front of the step whose status the shell returns, if any."""
+    text = _HEREDOC_BODY.sub(lambda found: "<" * (found.end() - found.start()), command.strip())
+    masked = "".join(
+        character if context == "" else "x" for character, context in zip(text, _quoting(text))
+    )
+    separators = list(_COMMAND_STEP.finditer(masked))
+    return separators[-1].group(0) if separators else None
+
+
+_SHELL_OPTIONS_OF = re.compile(r"\s*(?:exec\s+)?(?:\S*/)?(?:bash|sh)((?:\s+-[eEufx]+)*)\s")
+_ERREXIT = re.compile(r"\bset\s+(?:-[A-Za-z]*e[A-Za-z]*\b|-o\s+errexit\b)")
+# A run's own words for a check that did not hold.
+_REPORTED_FAILURE = re.compile(r"\b(?:FAIL|FAILED|FATAL)\b")
+
+
+def _stops_on_error(registered: str, script: str) -> bool:
+    """Whether the shell ends this multi-step script at the first failing step (``set -e``)."""
+    if _last_joiner(script) is None:
+        return False
+    options = _SHELL_OPTIONS_OF.match(registered)
+    return _ERREXIT.search(_shell_text(script)) is not None or (options is not None and "e" in options.group(1))
+
+
 def _step_words(step: str) -> list[str]:
     """The words of one step that the shell reads as the command, quoted text left out."""
     words: list[str] = []
@@ -702,7 +912,19 @@ def checked_operation(command: str) -> str | None:
     cannot read, or that only writes text -- its status then says the program
     ended, and nothing more.
     """
-    words = _step_words(_last_step(command))
+    if _exits_with_success(_executed_text(_shell_text(command))[0]):
+        # The script can end with status zero before the step read here.
+        return None
+    if _last_joiner(command) == "||" and _operation_of(_previous_step(command)) is None:
+        # The step after ``||`` runs only when the one before it failed; a zero
+        # status may then be that earlier step's own, and it checked nothing.
+        return None
+    return _operation_of(_last_step(command))
+
+
+def _operation_of(step: str) -> str | None:
+    """What one step's exit status is a verdict about, read from the words it runs."""
+    words = _step_words(step)
     while words and (_ASSIGNMENT.match(words[0]) or words[0].rsplit("/", 1)[-1] in _WRAPPERS):
         words = words[1:]
     if not words:
@@ -734,7 +956,258 @@ def checked_operation(command: str) -> str | None:
     return None
 
 
-def _has_executable_assertion(command: str) -> bool:
+# The form the suite gives a reviewed shell string that needs Bash: the string
+# itself, as the one argument of ``bash -c`` (``suite._suite_shell_command``).
+_BASH_PROGRAMS = frozenset({"bash", "sh"})
+_SUITE_SHELL_OPTIONS = re.compile(r"-[eEufx]+")
+# A shell that reads its whole script from a here-document of its own command.
+_SHELL_ON_STDIN = re.compile(
+    r"(?:exec\s+)?(?:\S*/)?(?:bash|sh)(?:\s+-[eEufx]+)*\s+<<-?\s*(['\"]?)(?P<tag>\w+)\1[ \t]*\n"
+    r"(?P<body>(?:.*\n)?)(?P=tag)[ \t]*",
+    re.DOTALL,
+)
+
+
+def script_of(command: str) -> str:
+    """The shell script a command runs, without the shell that was chosen to run it.
+
+    Either ``[exec] bash [-opts] -c '<script>'`` or ``bash <<'TAG'`` with the
+    script as that here-document. The wrapper only chooses the shell;
+    everything the check does is the script it hands that shell, and that is
+    what is read.
+    """
+    stripped = command.strip()
+    on_stdin = _SHELL_ON_STDIN.fullmatch(stripped)
+    if on_stdin is not None:
+        return on_stdin.group("body")
+    if "-c" not in stripped:
+        return command
+    try:
+        words = shlex.split(stripped)
+    except ValueError:
+        return command
+    if words and words[0] == "exec":
+        words = words[1:]
+    if len(words) < 3 or words[0].rsplit("/", 1)[-1] not in _BASH_PROGRAMS:
+        return command
+    rest = words[1:]
+    # Only the options the suite itself passes (``-e``, ``-u``, ``-x`` ...): one
+    # such as ``-n`` reads the script without running it.
+    while rest and _SUITE_SHELL_OPTIONS.fullmatch(rest[0]):
+        rest = rest[1:]
+    if len(rest) != 2 or rest[0] != "-c":
+        return command
+    return rest[1]
+
+
+# A failing ``exit`` the shell itself runs: ``exit 1`` .. ``exit 255``.
+_SHELL_EXIT = re.compile(r"(?<![\w.$-])exit\s+[1-9]\d{0,2}(?![\w.])")
+# An ``exit`` that ends the script with status zero, wherever it stands: a run
+# that ended with zero may have left there, before anything after it.
+_SUCCESS_EXIT = re.compile(r"(?<![\w.$-])exit(?:\s+0)?(?=[ \t]*(?:[;&|)}]|$))", re.MULTILINE)
+# What a shell script tests: a predicate or comparison (``[``, ``[[``, ``test``,
+# an arithmetic operator), a quiet search, a file comparison, or a ``case`` on a
+# value it captured.
+_SHELL_CONDITION = re.compile(
+    r"(?:^|[\s;&|!(])(?:\[\[?|test)\s|\bgrep\s+(?:-[\w-]+\s+)*-[A-Za-z]*q|"
+    r"(?:^|[\s;&|!(])(?:diff|cmp)\s|\s-(?:eq|ne|lt|gt|le|ge)\s|\bcase\s"
+)
+_BLOCK_OPEN = re.compile(r"(?:^|[;&|]|\bthen\b|\belse\b|\bdo\b)[ \t]*(?:if|case)\s")
+_BLOCK_CLOSE = re.compile(r"(?:^|[;&|\s])(?:fi|esac)\b")
+_SHELL_FUNCTION = re.compile(r"(?:^|[;&|])[ \t]*(?:function\s+)?([A-Za-z_]\w*)\s*\(\)\s*\{", re.MULTILINE)
+# A compiler or build tool that runs a program the script wrote.
+_COMPILED_RUN = re.compile(r"\b(?:go\s+(?:run|build|test)|cargo\s+(?:run|build|test)|rustc)\b")
+_SHELL_COMMAND_WORD = re.compile(
+    r"(?:^|[;|(!\n]|(?<!\$)\{|(?<![<>])&|\$\(|\b(?:then|do|else|elif|if|while|until|time)\b)[ \t]*"
+    r"(?:[A-Za-z_]\w*=\S*[ \t]+)*([^\s;&|()<>]+)"
+)
+# A word that can name a program: a name, a path, or a variable holding one.
+_PROGRAM_WORD = re.compile(r"[A-Za-z_./$~][\w./${}~+-]*")
+_SHELL_COMMENT = re.compile(r"(?:^|(?<=[ \t]))#[^\n]*", re.MULTILINE)
+# Programs whose run asks nothing of the tree under test: the shell's own
+# builtins and keywords, writing text, and handling temporary files.
+_INERT_PROGRAMS = frozenset(
+    {
+        "echo", "printf", "true", "false", "test", "[", "[[", "]", "]]", "exit", "set", "export", "cd",
+        "mkdir", "rm", "cat", "trap", "sleep", "pwd", "shift", "local", "readonly", "unset", "return",
+        "mktemp", "command", "type", "read", "wait", "exec", "env", "if", "then", "else", "elif", "fi",
+        "for", "do", "done", "while", "until", "case", "esac", "in", "function", "{", "}", "!", "time",
+        "touch", "tee", "head", "tail", "wc", "sort", "uniq", "tr", "cut", "basename", "dirname", "date",
+        "seq", "eval", "source", ".", ":", "break", "continue",
+    }
+)
+
+
+def _shell_text(command: str) -> str:
+    """The script a shell reads as words: here-document bodies and quoted text masked out.
+
+    A command substitution stays readable, since what it runs is part of the
+    script; text inside quotes and here-documents is data the script carries.
+    """
+    script = script_of(command)
+    text = _HEREDOC_BODY.sub(lambda found: "\n" * found.group(0).count("\n"), script)
+    masked = "".join(
+        character if (context in ("", "(") and character not in _QUOTES) or character == "\n" else " "
+        for character, context in zip(text, _quoting(text))
+    )
+    return _SHELL_COMMENT.sub("", masked)
+
+
+def _exits_with_success(text: str) -> bool:
+    """Whether this script text has an ``exit`` that can end it with status zero.
+
+    A bare ``exit`` after ``||`` ends with the failing status of the command
+    before it, so it is not one.
+    """
+    text = _top_level(text)
+    for found in _SUCCESS_EXIT.finditer(text):
+        before = text[: found.start()].rstrip().rstrip("{").rstrip()
+        if found.group(0).strip() == "exit" and before.endswith("||"):
+            continue
+        return True
+    return False
+
+
+def _functions(text: str) -> tuple[str, dict[str, str]]:
+    """The script with its function definitions taken out, and each function's body."""
+    bodies: dict[str, str] = {}
+    outside: list[str] = []
+    position = 0
+    for found in _SHELL_FUNCTION.finditer(text):
+        if found.start() < position:
+            continue
+        depth, index = 1, found.end()
+        while index < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[index], 0)
+            index += 1
+        bodies[found.group(1)] = text[found.end() : index - 1]
+        outside.append(text[position : found.start()])
+        outside.append("\n" * text[found.start() : index].count("\n"))
+        position = index
+    outside.append(text[position:])
+    return "".join(outside), bodies
+
+
+def _runs(text: str, name: str) -> bool:
+    """Whether this script text runs the command ``name``."""
+    return any(found.group(1) == name for found in _SHELL_COMMAND_WORD.finditer(text))
+
+
+def _executed_text(text: str) -> tuple[str, set[str]]:
+    """What of this script runs -- its own steps and the functions they call -- and its failing functions.
+
+    A function that is defined and never called runs nothing of its body.
+    """
+    outside, bodies = _functions(text)
+    called: set[str] = set()
+    reached = outside
+    while True:
+        # A function called only inside ``$( )`` or ``( )`` runs in that
+        # subshell: its ``exit`` ends the subshell, not the script.
+        more = {name for name in bodies if name not in called and _runs(_top_level(reached), name)}
+        if not more:
+            break
+        called |= more
+        reached = "\n".join([outside, *(bodies[name] for name in sorted(called))])
+    failing = {name for name in called if _SHELL_EXIT.search(bodies[name])}
+    return reached, failing
+
+
+def _top_level(text: str) -> str:
+    """This script text with what runs in a subshell -- ``( )``, ``$( )`` -- blanked out.
+
+    An ``exit`` there ends that subshell, not the script.
+    """
+    depth = 0
+    kept = []
+    for character in text:
+        if character == "(":
+            depth += 1
+        kept.append(character if depth == 0 or character == "\n" else " ")
+        if character == ")":
+            depth = max(0, depth - 1)
+    return "".join(kept)
+
+
+def _ends_failing(text: str, failing: set[str]) -> bool:
+    """Whether this script text runs a failing ``exit`` or calls a function that does."""
+    text = _top_level(text)
+    if _SHELL_EXIT.search(text):
+        return True
+    return any(re.search(r"(?:^|[\s;&|{(])" + re.escape(name) + r"(?:\s|$|;)", text) for name in failing)
+
+
+def shell_exits_on_a_check(command: str) -> bool:
+    """Whether this shell script ends itself non-zero when one of its own checks does not hold.
+
+    The forms a public review writes for a shell: ``<check> || exit 1``,
+    ``<check> || { echo ...; exit 1; }``, ``<check> && exit 1``,
+    ``if ! <check>; then ...; exit 1; fi`` and a ``case`` whose fallback arm
+    exits non-zero, where ``<check>`` is a predicate, a comparison or a quiet
+    search, and the exit may be a function of the script that runs it. A run
+    of such a script that ends with status zero went through every one of those
+    checks.
+
+    The script must also run something of the tree under test -- a program that
+    is not a builtin, a text writer or a temporary-file helper. A script that
+    only compares constants it wrote itself measured nothing.
+    """
+    text, failing = _executed_text(_shell_text(command))
+    if _exits_with_success(text):
+        # The script can end with status zero before its checks.
+        return False
+    guarded = False
+    # An exit inside a subshell ends only that subshell.
+    lines = _top_level(text).split("\n")
+    # How deep the line is inside ``if``/``case`` blocks: a check in a branch
+    # the run may not have taken is not one it went through.
+    depth = 0
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        nested = depth > 0
+        depth = max(0, depth + len(_BLOCK_OPEN.findall(stripped)) - len(_BLOCK_CLOSE.findall(stripped)))
+        if nested:
+            continue
+        for joiner in ("||", "&&"):
+            if re.search(r"\b(?:then|else|do)\b", stripped):
+                # The step after ``then``/``else`` runs only in that branch.
+                break
+            head, found, tail = stripped.partition(joiner)
+            if found and _SHELL_CONDITION.search(head) and _ends_failing(tail, failing):
+                guarded = True
+        if re.match(r"(?:if|elif)\s", stripped) and _SHELL_CONDITION.search(stripped):
+            # The branch runs from its ``then`` up to its ``else``/``elif``/``fi``.
+            branch = [stripped.split("then", 1)[1] if "then" in stripped else ""]
+            for following in lines[index + 1 :]:
+                body = following.strip()
+                if re.match(r"(?:else|elif|fi)\b", body):
+                    break
+                branch.append(body)
+            if _ends_failing("\n".join(branch), failing):
+                guarded = True
+        if re.match(r"case\s", stripped):
+            for following in lines[index + 1 :]:
+                body = following.strip()
+                if body.startswith("esac"):
+                    break
+                if body.startswith("*)") and _ends_failing(body, failing):
+                    guarded = True
+                    break
+        if guarded:
+            break
+    if not guarded:
+        return False
+    defined = set(_functions(_shell_text(command))[1])
+    for found in _SHELL_COMMAND_WORD.finditer(text):
+        word = found.group(1)
+        if not _PROGRAM_WORD.fullmatch(word) or _ASSIGNMENT.match(word) or word in defined:
+            continue
+        if word.rsplit("/", 1)[-1] not in _INERT_PROGRAMS:
+            return True
+    return False
+
+
+def _has_executable_assertion(command: str, *, extended: bool = True) -> bool:
     """Whether this command carries a check that its own run has to execute.
 
     A Python program given to its interpreter here is read as the program it is,
@@ -745,7 +1218,7 @@ def _has_executable_assertion(command: str) -> bool:
     keeps the account its own text gives, which is all this module has for it.
     """
     if not inline_program(command):
-        return _has_inline_assertion(command)
+        return _has_inline_assertion(command, extended=extended)
     program = inline_python(command)
     if program is not None:
         return _checks_at_top_level(program)
@@ -969,7 +1442,30 @@ def _runner_evidence(name: str, stdout: str, stderr: str) -> dict[str, Any]:
             evidence["test_failed"] = bool(failed)
     elif name == "go-test":
         evidence["framework_started"] = _GO_OK.search(combined) is not None or _GO_FAIL.search(combined) is not None
-        if _GO_NO_TESTS.search(combined):
+        verdicts = [found.group(1) for found in _GO_EVENT.finditer(combined)]
+        # Packages that reported their tests ran and held, when the run was not
+        # verbose and so printed no per-test line.
+        held = [found for found in _GO_PACKAGE_OK.finditer(combined) if "[no tests to run]" not in found["rest"]]
+        # A package whose tests failed or never built leaves the run without a
+        # clean report, whatever the other packages printed.
+        failed_package = _GO_PACKAGE_FAIL.search(combined) is not None
+        if verdicts and (not failed_package or "FAIL" in verdicts):
+            evidence["collection"] = "completed"
+            _set_counts(
+                evidence,
+                len(verdicts),
+                verdicts.count("PASS"),
+                verdicts.count("FAIL"),
+                verdicts.count("SKIP"),
+            )
+            evidence["test_failed"] = "FAIL" in verdicts
+        elif held and not failed_package:
+            # Each such package ran at least one test and none of them failed;
+            # without ``-v`` that line is the whole of the runner's own report.
+            evidence["collection"] = "completed"
+            _set_counts(evidence, len(held), len(held), 0, 0)
+            evidence["test_failed"] = False
+        elif _GO_NO_TESTS.search(combined) or "[no tests to run]" in combined:
             evidence.update(collection="completed", tests_executed=0, empty=True)
         elif evidence["framework_started"]:
             evidence["collection"] = "completed"
@@ -1038,6 +1534,9 @@ def evidence(
 
 def _read_evidence(row: dict[str, Any] | None, command: str) -> dict[str, Any]:
     """The observed facts of one check row, before the measurement question."""
+    # What the check runs is the script, whichever shell the suite chose for it.
+    registered = command
+    command = script_of(command)
     if row is None:
         return {
             "schema": SCHEMA,
@@ -1127,6 +1626,10 @@ def _read_evidence(row: dict[str, Any] | None, command: str) -> dict[str, Any]:
             or counts.get("tests_failed")
         )
         result["empty"] = bool(counts.get("empty"))
+        invocations = _GO_TEST_INVOCATION.findall(command)
+        if runner == "go-test" and invocations and all(_GO_LIST_ONLY.search(found) for found in invocations):
+            # Every ``go test`` here only listed the tests; none of them ran.
+            result.update(empty=True, tests_executed=0, tests_passed=0)
         if (
             named is None
             and not counts.get("test_failed")
@@ -1165,7 +1668,24 @@ def _read_evidence(row: dict[str, Any] | None, command: str) -> dict[str, Any]:
         return result
     startup = _STARTUP_EVIDENCE.search(stderr + "\n" + stdout)
     assertion = _ASSERTION_EVIDENCE.search(stderr + "\n" + stdout)
-    if startup is None and result["checked_operation"] in ("constraint", "comparison") and code in (0, 1):
+    # A shell script's own checks and a compiled program's failing exit say what
+    # a run that ended with status zero went through. A failing status from one
+    # names no comparison by itself, and is read as it always was.
+    # A run that names its own failure (``FAIL: ...``) and still ended with zero
+    # did not end because its checks held -- a ``return`` or a pipe took the
+    # status -- so its zero is not read through the script's own checks.
+    asserting = _has_executable_assertion(
+        command, extended=code == 0 and _REPORTED_FAILURE.search(stdout + "\n" + stderr) is None
+    )
+    # Under ``set -e`` a failing status may come from any step, not only the
+    # comparison the last step makes.
+    stops_early = code != 0 and _stops_on_error(registered, command)
+    if (
+        startup is None
+        and result["checked_operation"] in ("constraint", "comparison")
+        and code in (0, 1)
+        and not stops_early
+    ):
         # The shell ran a comparison of its own and returned its verdict: zero
         # is the condition holding, one is the condition not holding. Any other
         # status is that program failing to make the comparison at all, which is
@@ -1184,7 +1704,7 @@ def _read_evidence(row: dict[str, Any] | None, command: str) -> dict[str, Any]:
             for field in ("first_cause", "observed_difference", "assertion_detail"):
                 result[field] = result[field] or stated
         return result
-    if startup is None and assertion is None and _inline_program(command) and not _has_executable_assertion(command):
+    if startup is None and assertion is None and _inline_program(command) and not asserting:
         program = inline_python(command)
         if program is not None and _calls_the_subject(program):
             # No assertion, and not nothing either: the program asks the tree
@@ -1211,7 +1731,7 @@ def _read_evidence(row: dict[str, Any] | None, command: str) -> dict[str, Any]:
         # Output of the program itself is the only evidence here that it started.
         result["process_started"] = True if (stdout.strip() or stderr.strip()) else None
         return result
-    if startup is None and _has_executable_assertion(command):
+    if startup is None and asserting:
         # The command is an assertion program and this run shows nothing that
         # stopped it before its assertion. What the run itself printed decides:
         # a program that never imported what it needs asserted nothing, however
@@ -1451,6 +1971,7 @@ def compare(
             and baseline_evidence.get("exit_code") == 0
             and not baseline_evidence.get("empty")
             and baseline_evidence.get("test_evidence")
+            and not baseline_evidence.get("tests_failed")
         ),
         "attribution": "unknown",
         "reason": "",
