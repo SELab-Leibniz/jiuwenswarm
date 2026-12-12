@@ -734,6 +734,12 @@ def _member_link_gone_everywhere(repo: Path) -> None:
 
 
 def _extra_node_modules_inside_a_package(repo: Path) -> None:
+    # helper runs lib/index.js: a require("runner") from there finds lib/node_modules/runner first.
+    path = repo / "node_modules/helper/package.json"
+    manifest = json.loads(path.read_text())
+    manifest["main"] = "lib/index.js"
+    path.write_text(jtext(manifest))
+    write(repo / "node_modules/helper/lib/index.js", "module.exports = require('runner');\n")
     install_package(repo, "node_modules/helper/lib/node_modules/runner", {"version": "9.9.9"})
 
 
@@ -857,8 +863,6 @@ ROUND_11_D = {
     "workspace-target-named-otherwise": (_workspace_target_named_otherwise, "workspace_link_mismatch"),
     "relative-shim-node-path": (_relative_shim_node_path, "bin_link_mismatch"),
     "shim-with-another-interpreter": (_shim_with_another_interpreter, "bin_link_mismatch"),
-    # The safety finding outranks the layout limit: it neither routes nor hides behind it.
-    "absolute-node-path-and-a-wrong-target": (_absolute_node_path_and_a_wrong_target, "bin_link_mismatch"),
 }
 
 
@@ -931,13 +935,40 @@ def test_a_drifted_workspace_routes_as_install_drift_even_when_its_bin_follows_t
 
 
 def test_a_link_leaving_the_workspace_still_outranks_the_drift_it_comes_with(tmp_path):
+    """Real eicrud: `cli/node_modules/@eicrud/shared -> /app/shared` beside 80 install differences."""
     repo = build_npm_workspace(tmp_path / "repo")
     _eicrud_like(repo)
     (repo / "node_modules/x/evil").symlink_to("/")
 
     decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
 
     assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", "absolute_link", False)
+    # The capture gives the same reason, by the same priority, over every check it made.
+    assert (record["status"], record["reason_code"]) == ("rejected", "absolute_link")
+
+
+def test_a_wrong_shim_beside_an_absolute_node_path_routes_with_the_layout_limit(tmp_path):
+    """What follows from the install is judged with the layout's own routing finding (rev 11, item 19)."""
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    _absolute_node_path_and_a_wrong_target(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (decision.status, decision.reason_code, decision.routes) == (
+        "unsupported_layout", "pnpm_shim_absolute_node_path", True,
+    )
+    assert (record["status"], record["reason_code"]) == ("rejected", "pnpm_shim_absolute_node_path")
+
+
+def test_a_wrong_shim_without_a_routing_finding_still_does_not_route(tmp_path):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    write(repo / "packages/cli/node_modules/.bin/tsx", pnpm_shim("../tsx/index.js"), 0o755)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", "bin_link_mismatch", False)
 
 
 def _second_tsx_provider(repo: Path) -> None:
@@ -1003,3 +1034,88 @@ def test_the_capture_reports_the_finding_the_decision_table_ranks_first():
         dependency_environment._note_all(None, problems)
 
     assert raised.value.code == "bin_link_mismatch"
+
+
+# -- real images on ccd07b77: published test fixtures and pnpm's own-bin links ---------------------
+
+
+def _fixture_below_a_test_directory(repo: Path) -> None:
+    # happy-dom: node_modules/app-module-path/test/node_modules; quill: resolve/test/shadowed_core/node_modules.
+    install_package(repo, "node_modules/helper/test/fixtures/node_modules/runner", {"version": "0.0.1"})
+
+
+def test_a_published_fixture_node_modules_is_a_recorded_warning(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    _fixture_below_a_test_directory(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert record["status"] == "ready", record
+    assert "nested_fixture_node_modules" in record["resolution_warnings"]["codes"]
+
+
+def _nested_below_a_bin_target(repo: Path) -> None:
+    # runner's bin is bin/run.js: a node_modules beside it answers what the tool requires.
+    install_package(repo, "node_modules/runner/bin/node_modules/evil", {"version": "6.6.6"})
+
+
+def _nested_below_the_main_entry(repo: Path) -> None:
+    path = repo / "node_modules/x/package.json"
+    manifest = json.loads(path.read_text())
+    manifest["main"] = "lib/index.js"
+    path.write_text(jtext(manifest))
+    write(repo / "node_modules/x/lib/index.js", "module.exports = require('evil');\n")
+    install_package(repo, "node_modules/x/lib/node_modules/evil", {"version": "6.6.6"})
+
+
+def _nested_below_an_exports_target(repo: Path) -> None:
+    path = repo / "node_modules/x/package.json"
+    manifest = json.loads(path.read_text())
+    manifest["exports"] = {".": {"require": "./dist/cjs/index.js"}}
+    path.write_text(jtext(manifest))
+    install_package(repo, "node_modules/x/dist/node_modules/evil", {"version": "6.6.6"})
+
+
+NOT_FIXTURES = {
+    "below-a-bin-target": _nested_below_a_bin_target,
+    "below-the-main-entry": _nested_below_the_main_entry,
+    "below-an-exports-target": _nested_below_an_exports_target,
+}
+
+
+@pytest.mark.parametrize("shape", sorted(NOT_FIXTURES))
+def test_a_nested_node_modules_beside_what_the_package_runs_is_a_shadow(tmp_path, shape):
+    repo = build_npm_workspace(tmp_path / "repo")
+    NOT_FIXTURES[shape](repo)
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "shadow_entry"), record
+
+
+def _own_bin_shim(repo: Path, target: str) -> None:
+    # optique's esbuild: pnpm links a package's own bin into its own node_modules/.bin.
+    write(
+        repo / STORE / "tsx@4.1.0/node_modules/tsx/node_modules/.bin/tsx",
+        pnpm_shim(target),
+        0o755,
+    )
+
+
+def test_a_store_packages_own_bin_shim_is_accepted(tmp_path):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    _own_bin_shim(repo, "../../dist/cli.mjs")
+
+    assert unsupported_dependency_layout(repo, deadline=time.time() + 60).status == "supported"
+    assert capture(repo, tmp_path)["status"] == "ready"
+
+
+def test_a_store_packages_own_bin_shim_must_run_its_own_bin_file(tmp_path):
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    _own_bin_shim(repo, "../../index.js")
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "bin_link_mismatch")

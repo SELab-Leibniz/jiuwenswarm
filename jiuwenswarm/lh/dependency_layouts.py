@@ -364,6 +364,54 @@ def _nested_roots(workspace: str, package: str) -> list[str]:
     return found
 
 
+def _entry_targets(manifest: dict) -> list[str]:
+    """Package-relative files a package's own entries name: main, module, browser, bin and exports."""
+    found: list[str] = []
+
+    def add(value: object) -> None:
+        if isinstance(value, str):
+            normal = posixpath.normpath(value)
+            if not posixpath.isabs(normal) and normal != ".." and not normal.startswith("../"):
+                found.append(normal)
+        elif isinstance(value, dict):
+            for item in value.values():
+                add(item)
+        elif isinstance(value, list):
+            for item in value:
+                add(item)
+
+    for field_name in ("main", "module", "browser", "exports"):
+        add(manifest.get(field_name))
+    bins = _bins(manifest.get("bin"), str(manifest.get("name") or ""))
+    add(list((bins or {}).values()))
+    return found
+
+
+def _fixture_root(workspace: str, package: str, nested: str, locations: list[str] | tuple[str, ...]) -> bool:
+    """Whether a ``node_modules`` inside a package below one of its subdirectories is only a fixture.
+
+    Node searches from a file's own directory upwards, so ``D/node_modules``
+    (``D`` a subdirectory of the package, not the package itself) answers only
+    lookups from files in ``D``'s subtree. It is a fixture when that subtree
+    holds no lock install location and no file the package's own entries name
+    (main, module, browser, exports targets, bin targets -- every ``.bin`` entry
+    starts one of the latter). An unreadable manifest is never a fixture.
+    """
+    subtree = nested[: -len("/node_modules")]
+    if any(location == subtree or location.startswith(subtree + "/") for location in locations):
+        return False
+    path = os.path.join(workspace, package, "package.json")
+    data = read_bounded(path, _MANIFEST_BOUND)
+    try:
+        manifest = json.loads(data) if data is not None else None
+    except ValueError:
+        manifest = None
+    if not isinstance(manifest, dict):
+        return False
+    inner = subtree[len(package) + 1 :]
+    return not any(target == inner or target.startswith(inner + "/") for target in _entry_targets(manifest))
+
+
 def _ancestor_commands(workspace: str, holder: str, command: str) -> bool:
     """Whether a ``.bin`` above ``holder`` on npm's script PATH offers ``command``."""
     directory = holder[: -len("/node_modules")] if holder.endswith("/node_modules") else ""
@@ -481,6 +529,7 @@ def _walk_npm_root(
     is_private: Callable[[str], bool],
     locations: dict[str, str],
     bin_directories: list[str],
+    locked: tuple[str, ...] = (),
 ) -> None:
     """P3, disk to table: every entry below one npm root, by its install location."""
 
@@ -525,6 +574,10 @@ def _walk_npm_root(
         if kind != "dir":
             return
         for nested in _nested_roots(workspace, location):
+            if _fixture_root(workspace, location, nested, locked):
+                # A published test fixture: nothing the package or the lock runs is below it.
+                plan.warn("nested_fixture_node_modules", f"a fixture node_modules inside a package: {nested}")
+                continue
             # Any other node_modules in the package answers a lookup from the files beside it.
             plan.drift("shadow_entry", f"a node_modules no lock location names: {nested}")
         own = location + "/node_modules"
@@ -570,7 +623,7 @@ def npm_plan(
                 plan.drift("npm_unrecognised_roots", f"dependency root is not below a workspace package: {root}")
                 continue
         if _kind(base, root) == "dir":
-            _walk_npm_root(base, root, plan, is_private, present, bin_directories)
+            _walk_npm_root(base, root, plan, is_private, present, bin_directories, tuple(locked))
 
     def real_name(location: str) -> str:
         """The package a location holds: a link's target manifest, an alias entry's ``name``, or the location's."""
@@ -986,26 +1039,37 @@ def pnpm_no_root_plan(
             return {}
         return bins
 
-    def shims(bin_directory: str, providers: dict[str, tuple[str, str, bool]]) -> None:
+    def shims(
+        bin_directory: str,
+        providers: dict[str, tuple[str, str, bool]],
+        owner: tuple[str, str] | None = None,
+    ) -> None:
         """Check one ``.bin`` against what ``providers`` offer, whether or not the directory is there.
 
         ``providers``: dependency name -> (its link location, its real
-        directory, whether it is a workspace package).
+        directory, whether it is a workspace package). ``owner`` is the package
+        that owns this ``node_modules`` (location, real directory): pnpm links
+        its own bins here too (esbuild's ``bin/esbuild``), so its commands are
+        accepted when present and never required.
         """
-        offered: dict[str, list[tuple[str, str, str, bool]]] = {}
+        offered: dict[str, list[tuple[str, str, str, bool, bool]]] = {}
         for name, (location, real, workspace) in sorted(providers.items()):
             for command, path in bin_map(real).items():
-                offered.setdefault(command, []).append((location, real, path, workspace))
+                offered.setdefault(command, []).append((location, real, path, workspace, True))
+        if owner is not None:
+            for command, path in bin_map(owner[1]).items():
+                offered.setdefault(command, []).append((owner[0], owner[1], path, False, False))
         names = [name for name in _listing(base, bin_directory) if not is_private(name)] if _kind(
             base, bin_directory
         ) == "dir" else []
         holder = posixpath.dirname(bin_directory)
         for command, candidates in sorted(offered.items()):
-            if command in names:
+            if command in names or not any(required for *_rest, required in candidates):
                 continue
             unbuilt = all(
                 workspace and not os.path.exists(os.path.join(base, real, path))
-                for _location, real, path, workspace in candidates
+                for _location, real, path, workspace, required in candidates
+                if required
             )
             if not unbuilt or _ancestor_commands(base, holder, command):
                 plan.fail("bin_missing", f"a provider's command has no .bin entry: {bin_directory}/{command}")
@@ -1030,7 +1094,7 @@ def pnpm_no_root_plan(
                 for candidate in candidates
                 if file in (f"{candidate[0]}/{candidate[2]}", f"{candidate[1]}/{candidate[2]}")
             ]
-            location, real, bin_path, _workspace = (chosen or candidates)[0]
+            location, real, bin_path, _workspace, _required = (chosen or candidates)[0]
             usable = True
             if shim["prog"] != "node":
                 plan.fail("bin_link_mismatch", f".bin shim runs its file with another interpreter: {path}")
@@ -1112,6 +1176,9 @@ def pnpm_no_root_plan(
             continue
         plan.expected.append({"path": location, "package": found["name"], "version": found["version"]})
         for nested in _nested_roots(base, location):
+            if _fixture_root(base, location, nested, ()):
+                plan.warn("nested_fixture_node_modules", f"a fixture node_modules inside a package: {nested}")
+                continue
             plan.fail("shadow_entry", f"a node_modules no lock entry names: {nested}")
         holder = f"{store}/{directories[dep_path]}/node_modules"
         snapshot = snapshots.get(dep_path) or {}
@@ -1152,7 +1219,7 @@ def pnpm_no_root_plan(
         ):
             plan.fail("shadow_entry", f"a store package's node_modules holds more than .bin: {inner}")
         else:
-            shims(f"{inner}/.bin", providers)
+            shims(f"{inner}/.bin", providers, owner=(location, location))
 
     # The hoisted layer .modules.yaml records, private only: the root stays a pure store.
     hoist_holder = f"{store}/node_modules"

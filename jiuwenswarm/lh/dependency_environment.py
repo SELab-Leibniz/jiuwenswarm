@@ -1349,26 +1349,45 @@ def _note_all(findings: list[Exception] | None, problems: list[Exception]) -> No
     findings.extend(problems)
 
 
-# Findings of an npm workspace's own install that follow from it differing from the lock:
-# once a location is installed at another version, its .bin links, its neighbours and the
-# links to it differ too. With such a difference present they are judged as part of it.
-_DRIFT_CONSEQUENCES = frozenset(
-    {"bin_link_mismatch", "bin_missing", "bin_not_executable", "shadow_entry", "workspace_link_mismatch"}
+# Findings derived from the install state itself: its .bin entries, its neighbours and the
+# links between its packages. Where a routing finding about the same layout is present
+# (the install differs from the lock, or the layout is outside the supported range),
+# they are judged as part of it: routing runs the image's install in place, with no copy,
+# no hand-over and no guard, so none of what they protect a copy against can happen.
+_CONSEQUENCES = frozenset(
+    {
+        "bin_link_mismatch",
+        "bin_missing",
+        "bin_not_executable",
+        "shadow_entry",
+        "workspace_link_mismatch",
+        "pnpm_store_mismatch",
+    }
 )
 
 
-def _drift_judged(problems: list[Exception], drifted: bool) -> list[Exception]:
-    """In a drifted npm workspace, judge the drift's consequences as ``install_drift``.
+def _routing_code(code: str) -> bool:
+    return code in ROUTABLE_UNSAFE_CODES or _status_of(code) == "unsupported_layout"
 
-    Only the install-derived findings above are folded; every safety finding
-    outside the plan (links leaving the workspace, tracked files below a root,
-    ignore-rule sources, markers, bounds and read failures) keeps its own rank.
+
+def _consequences_judged(problems: list[Exception], prior: list[Exception] | None) -> list[Exception]:
+    """Judge a plan's install-derived findings as the layout's own routing finding, when there is one.
+
+    The routing finding the decision table ranks first among the plan's and
+    the earlier checks' findings is the one they are folded into. Every
+    safety finding outside the plan (links leaving the workspace, tracked
+    files below a root, ignore-rule sources, markers), every bound and read
+    failure, and every disagreement between the lock and the declarations
+    keeps its own rank.
     """
-    if not drifted and not any(getattr(problem, "code", "") == "install_drift" for problem in problems):
+    codes = [str(getattr(problem, "code", "")) for problem in [*problems, *(prior or [])]]
+    routing = [code for code in codes if _routing_code(code)]
+    if not routing:
         return problems
+    target = min(routing, key=_rank)
     return [
-        _Reject(f"{problem} (follows from the install differing from the lock)", code="install_drift")
-        if getattr(problem, "code", "") in _DRIFT_CONSEQUENCES
+        _Reject(f"{problem} (follows from {target})", code=target)
+        if getattr(problem, "code", "") in _CONSEQUENCES
         else problem
         for problem in problems
     ]
@@ -1503,12 +1522,8 @@ def _qualify_npm_layout(
     except OSError as exc:
         _note(findings, _Skip(f"cannot inspect the installed npm tree: {exc}", code="read_failed"))
         return tuple(sorted(paths)), None, strict
-    problems = _plan_problems(plan, strict=strict)
-    if strict:
-        # The root and nested install records already compared: their drift counts too.
-        drifted = any(getattr(finding, "code", "") == "install_drift" for finding in findings or ())
-        problems = _drift_judged(problems, drifted)
-    _note_all(findings, problems)
+    # The root and nested install records were compared already: their drift counts too.
+    _note_all(findings, _consequences_judged(_plan_problems(plan, strict=strict), findings))
     return tuple(sorted(paths)), plan, strict
 
 
@@ -1657,7 +1672,7 @@ def _qualify_pnpm_no_root(
     except OSError as exc:
         _note(findings, _Skip(f"cannot inspect the installed pnpm tree: {exc}", code="read_failed"))
         return tuple(sorted(paths)), None
-    _note_all(findings, _plan_problems(plan, strict=True))
+    _note_all(findings, _consequences_judged(_plan_problems(plan, strict=True), findings))
     return tuple(sorted(paths)), plan
 
 
@@ -2324,6 +2339,9 @@ def capture_dependency_input(
         npm_locks = [lock for lock in _NPM_LOCKFILES if lock in tracked]
         plan: Plan | None = None
         strict = False
+        # Every qualification finding is collected, then the one the decision table ranks
+        # first is the capture's reason: the same reason the preflight gives (section 4.2).
+        findings: list[Exception] = []
         if "pnpm-lock.yaml" in tracked and "package.json" not in tracked:
             # Rule D: the workspace file and the pnpm lock stand in for the root manifest.
             layout, label = "pnpm-no-root-manifest", "pnpm-no-root-manifest"
@@ -2332,7 +2350,8 @@ def capture_dependency_input(
             )
             result["identity"] = dict(sorted(identity.items()))
             roots, plan = _qualify_pnpm_no_root(
-                workspace, found, tracked, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock
+                workspace, found, tracked, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock,
+                findings=findings,
             )
             strict = True
         else:
@@ -2367,9 +2386,11 @@ def capture_dependency_input(
                     max_lock_bytes=max_lock_bytes,
                     deadline=deadline,
                     clock=clock,
+                    findings=findings,
                 )
                 plan = _pnpm_link_contract(
-                    workspace, lock_bytes, identity, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock
+                    workspace, lock_bytes, identity, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock,
+                    findings=findings,
                 )
             else:
                 roots, plan, strict = _qualify_npm_layout(
@@ -2382,6 +2403,7 @@ def capture_dependency_input(
                     max_entries=max_entries,
                     deadline=deadline,
                     clock=clock,
+                    findings=findings,
                 )
                 layout = label = "npm-workspace" if strict else "npm"
                 if label == "npm":
@@ -2396,16 +2418,18 @@ def capture_dependency_input(
                 # Each names the source, the declared range and the location it resolved to.
                 "samples": [str(problem)[:300] for problem in recorded[:_SEAL_FAILURES_LISTED]],
             }
-        _root_links_contained(
-            workspace, [item for item in found if item[0] in roots], max_entries=max_entries, deadline=deadline,
-            clock=clock,
+        _passes(
+            findings, _root_links_contained, workspace, [item for item in found if item[0] in roots],
+            max_entries=max_entries, deadline=deadline, clock=clock,
         )
         # P6 on the real directories, before anything moves.
-        queried = set(
-            _assert_materialized_ignored(
-                workspace, roots, tracked, max_entries=max_entries, deadline=deadline, clock=clock
-            )
+        ok, paths = _value(
+            findings, _assert_materialized_ignored, workspace, roots, tracked,
+            max_entries=max_entries, deadline=deadline, clock=clock,
         )
+        if findings:
+            raise min(findings, key=lambda problem: _rank(str(getattr(problem, "code", "read_failed"))))
+        queried = set(paths)
         input_root.mkdir(parents=True, exist_ok=False)
         moved = _move_roots(workspace, input_root, roots)
         try:
