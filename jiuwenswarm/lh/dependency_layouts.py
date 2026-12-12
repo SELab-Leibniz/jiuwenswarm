@@ -423,7 +423,7 @@ def _entry_targets(manifest: dict) -> list[str]:
             for item in value:
                 add(item)
 
-    for field_name in ("main", "module", "browser", "exports"):
+    for field_name in ("main", "module", "browser", "exports", "imports"):
         add(manifest.get(field_name))
     bins = _bins(manifest.get("bin"), str(manifest.get("name") or ""))
     add(list((bins or {}).values()))
@@ -444,7 +444,10 @@ _NODE_BUILTINS = frozenset(
 )
 # The directory names a package publishes its tests and fixtures under.
 _TEST_DIRECTORIES = frozenset({"test", "tests", "__tests__", "spec", "specs", "fixtures", "__fixtures__"})
-_SOURCE_SUFFIXES = (".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx", ".json", ".node")
+# Only the files Node loads as code are scanned. package.json counts through its entry
+# fields alone (``_entry_targets``): its scripts, a changelog or other documents name
+# test paths for the package's own development, which a consumer's install never runs.
+_SOURCE_SUFFIXES = (".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx")
 _SCAN_FILES = 4000
 _SCAN_BYTES = 32 * 1024 * 1024
 

@@ -1478,3 +1478,42 @@ def test_a_linked_old_pnpm_importer_root_is_never_read_through(tmp_path, monkeyp
     record = capture(repo, tmp_path)
 
     assert not decision.routes and record["status"] == "rejected"
+
+
+# -- real image on 7a1dd316: happy-dom's madge ships test/cjs/node_modules ----------------------------
+
+
+def _madge_shaped(repo: Path, *, code_reaches_test: bool) -> None:
+    """madge: main ./lib/api, scripts and a changelog that name test/ for its own development."""
+    _set_manifest(
+        repo,
+        "node_modules/helper",
+        main="./lib/api",
+        scripts={"test": "mocha test/*.js", "pretest": "./test/output.sh"},
+    )
+    body = "module.exports = require('../test/x');\n" if code_reaches_test else "module.exports = {};\n"
+    write(repo / "node_modules/helper/lib/api.js", body)
+    write(repo / "node_modules/helper/CHANGELOG.md", "Moved fixtures to ./test/cjs/ (see `require('./test/x')`).\n")
+    write(repo / "node_modules/helper/test/x.js", "module.exports = require('fixture-only');\n")
+    install_package(repo, "node_modules/helper/test/cjs/node_modules/fixture-only", {"version": "1.0.0"})
+
+
+def test_a_fixture_named_only_by_scripts_and_documents_is_a_fixture(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    _madge_shaped(repo, code_reaches_test=False)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert record["status"] == "ready", record
+    assert "nested_fixture_node_modules" in record["resolution_warnings"]["codes"]
+
+
+def test_a_fixture_the_packages_code_requires_is_a_shadow(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    _madge_shaped(repo, code_reaches_test=True)
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", "shadow_entry"), record
