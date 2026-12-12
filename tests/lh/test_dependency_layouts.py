@@ -1911,6 +1911,59 @@ def test_pnpm_keeps_an_empty_bin_map_and_reads_no_directory(tmp_path):
 # -- review round 16 -------------------------------------------------------------------------------
 
 
+def _fixture_with_a_deeper_root(repo: Path) -> Path:
+    """helper/test/node_modules holds only the unlocked fixture-only; fixture-only has its own node_modules."""
+    install_package(repo, "node_modules/helper/test/node_modules/fixture-only", {"version": "1.0.0"})
+    write(repo / "node_modules/helper/test/node_modules/fixture-only/index.js", "module.exports = require('runner');\n")
+    return repo / "node_modules/helper/test/node_modules/fixture-only/node_modules"
+
+
+def _deeper_fixture_root_linked_away(repo: Path) -> None:
+    # Whatever later appears at vendor/ answers fixture-only's require('runner').
+    link(_fixture_with_a_deeper_root(repo), "../../../../../vendor")
+
+
+def _deeper_fixture_root_holding_a_locked_file(repo: Path) -> None:
+    write(_fixture_with_a_deeper_root(repo) / "runner.js", "module.exports = 'not the locked runner';\n")
+
+
+def _deeper_fixture_scope_linked_away(repo: Path) -> None:
+    link(_fixture_with_a_deeper_root(repo) / "@demo", "../../../../../../node_modules/@demo")
+
+
+ROUND_16 = {
+    "deeper-fixture-root-linked-away": (_deeper_fixture_root_linked_away, "shadow_entry"),
+    "deeper-fixture-root-holding-a-locked-file": (_deeper_fixture_root_holding_a_locked_file, "shadow_entry"),
+    "deeper-fixture-scope-linked-away": (_deeper_fixture_scope_linked_away, "shadow_entry"),
+}
+
+
+@pytest.mark.parametrize("tree", sorted(ROUND_16))
+def test_round_16_counterexamples_are_refused_without_routing(tmp_path, tree):
+    change, code = ROUND_16[tree]
+    repo = build_npm_workspace(tmp_path / "repo")
+    change(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", code), record
+    assert (decision.status, decision.reason_code, decision.routes) == ("unsafe", code, False), decision
+
+
+def test_a_deeper_fixture_root_of_unlocked_names_is_still_a_fixture(tmp_path):
+    repo = build_npm_workspace(tmp_path / "repo")
+    install_package(repo, "node_modules/helper/test/node_modules/fixture-only/node_modules/inner-only", {"version": "1.0.0"})
+    install_package(repo, "node_modules/helper/test/node_modules/fixture-only", {"version": "1.0.0"})
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert record["status"] == "ready", record
+    assert "nested_fixture_node_modules" in record["resolution_warnings"]["codes"]
+
+
 @pytest.mark.parametrize("field_name", ["dependencies", "devDependencies", "optionalDependencies"])
 def test_an_importer_field_that_is_no_map_is_a_finding_not_an_exception(tmp_path, field_name):
     repo = build_pnpm_no_root(tmp_path / "repo")

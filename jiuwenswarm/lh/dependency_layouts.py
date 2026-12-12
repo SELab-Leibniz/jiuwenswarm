@@ -628,28 +628,57 @@ def _bare_names(name: str) -> list[str]:
     return [name, *(name[: -len(suffix)] for suffix in _FILE_FORMS if name.endswith(suffix) and len(name) > len(suffix))]
 
 
-def _fixture_children(workspace: str, nested: str) -> list[str] | None:
-    """The bare names a fixture ``node_modules`` answers (``name`` or ``@scope/name``, file forms included).
+def _roots_below(workspace: str, directory: str) -> list[str]:
+    """Every ``node_modules`` below ``directory`` (its own included), links and dangling links too.
 
-    ``None`` when what it answers cannot be told from its own entries: the
-    fixture directory or a scope in it is not a real directory below real
-    directories (a link there answers with whatever it leads to).
+    The walk follows no link and does not enter a ``node_modules`` it reports.
+    """
+    found: list[str] = []
+    for walked, names, files in os.walk(os.path.join(workspace, directory), followlinks=False):
+        relative = os.path.relpath(walked, workspace).replace(os.sep, "/")
+        for name in list(names):
+            if name == "node_modules":
+                found.append(f"{relative}/{name}")
+                names.remove(name)
+        if "node_modules" in files:
+            found.append(f"{relative}/node_modules")
+    return found
+
+
+def _fixture_children(workspace: str, nested: str) -> list[str] | None:
+    """The bare names a fixture ``node_modules`` answers, at every depth (``name`` or ``@scope/name``).
+
+    File forms count (``runner.js`` answers ``runner``), and so does every
+    deeper ``node_modules`` inside the fixture (a fixture package's own
+    dependencies answer from there). ``None`` when what it answers cannot be
+    told from its own entries: the fixture directory, a deeper one or a scope
+    in either is not a real directory below real directories (a link there
+    answers with whatever it leads to).
     """
     if not _real_chain(workspace, nested):
         return None
     found: list[str] = []
-    for name in _listing(workspace, nested):
-        if name.startswith("."):
-            continue
-        if name.startswith("@"):
-            kind = _kind(workspace, f"{nested}/{name}")
-            if kind == "dir":
-                for member in _listing(workspace, f"{nested}/{name}"):
-                    found.extend(f"{name}/{form}" for form in _bare_names(member))
+    pending = [nested]
+    while pending:
+        current = pending.pop()
+        for name in _listing(workspace, current):
+            if name.startswith("."):
                 continue
-            if kind == "link":
+            if name.startswith("@"):
+                kind = _kind(workspace, f"{current}/{name}")
+                if kind == "dir":
+                    for member in _listing(workspace, f"{current}/{name}"):
+                        found.extend(f"{name}/{form}" for form in _bare_names(member))
+                    continue
+                if kind == "link":
+                    return None
+            found.extend(_bare_names(name))
+        for deeper in _roots_below(workspace, current):
+            if deeper == current:
+                continue
+            if _kind(workspace, deeper) != "dir":
                 return None
-        found.extend(_bare_names(name))
+            pending.append(deeper)
     return found
 
 
