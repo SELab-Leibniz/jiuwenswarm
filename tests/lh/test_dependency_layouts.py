@@ -256,7 +256,7 @@ B_REJECTIONS = {
         (repo / "node_modules/@demo/a").unlink(), shutil.copytree(repo / "packages/a", repo / "node_modules/@demo/a"),
     ),
     "shadow-file-next-to-a-package": lambda repo: write(repo / "node_modules/x.js", "module.exports = 'shadow';\n"),
-    "unexpected-directory": lambda repo: write(repo / "node_modules/.cache/state.json", "{}\n"),
+    "dot-file-next-to-the-packages": lambda repo: write(repo / "node_modules/.hidden.js", "module.exports = 1;\n"),
     "installed-optional-not-recorded": lambda repo: rerecord(
         repo, lambda packages: packages.pop("node_modules/@esbuild/linux-x64")
     ),
@@ -299,7 +299,7 @@ B_CODES = {
     "subroot-is-a-symlink": "root_not_directory",
     "subroot-version-differs": "install_drift",
     "transitive-dependency-missing": "install_drift",
-    "unexpected-directory": "shadow_entry",
+    "dot-file-next-to-the-packages": "shadow_entry",
     "whole-subroot-missing": "install_drift",
     "workspace-link-missing": "install_drift",
     "workspace-link-replaced-by-a-directory": "workspace_link_mismatch",
@@ -431,10 +431,22 @@ D_CODES = {
     "root-that-is-not-an-importer": "root_not_importer",
     "shim-outside-the-template": "bin_link_mismatch",
     "shim-runs-a-file-outside-the-bin-map": "bin_link_mismatch",
-    "shim-with-an-absolute-node-path": "pnpm_no_root_manifest",
+    "shim-with-an-absolute-node-path": "pnpm_shim_absolute_node_path",
     "store-dependency-link-missing": "pnpm_store_mismatch",
     "store-name-that-pnpm-hashes": "pnpm_no_root_manifest",
 }
+
+
+def test_an_absolute_shim_node_path_is_a_layout_outside_the_range_and_routes(tmp_path):
+    """Rev 11, feedback 8: optique's real shims still route, now with their own reason."""
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    D_REJECTIONS["shim-with-an-absolute-node-path"](repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+
+    assert (decision.status, decision.reason_code, decision.routes) == (
+        "unsupported_layout", "pnpm_shim_absolute_node_path", True,
+    )
 
 
 @pytest.mark.parametrize("mutation", sorted(D_REJECTIONS))
@@ -533,3 +545,115 @@ def test_capture_and_wrapper_share_the_ignore_verdict_parser():
         {"a": (".git/info/exclude", "a")}, {".gitignore"}
     ) == [("a", "rule_source")]
     assert subprocess.run(["git", "--version"], capture_output=True).returncode == 0
+
+
+# -- rev 11: what real npm trees hold that the first rule B refused ---------------------------------
+
+
+def _alias(repo: Path, spec: str = "npm:string-width@^4.2.0", *, installed: str = "4.2.3") -> None:
+    relock(repo, lambda packages: packages["node_modules/helper"]["dependencies"].update({"string-width-cjs": spec})
+           or packages.update({"node_modules/string-width-cjs": {"name": "string-width", "version": installed}}))
+    write(repo / "node_modules/string-width-cjs/package.json", jtext({"name": "string-width", "version": installed}))
+    rerecord(repo, lambda packages: packages.update(
+        {"node_modules/string-width-cjs": {"name": "string-width", "version": installed}}))
+
+
+def _unmet_peer(repo: Path) -> None:
+    # @angular/* wants rxjs ^6.5.3; the tree npm installed has rxjs 7.
+    redeclare(repo, "packages/b", lambda entry: entry.update({"peerDependencies": {"rxjs": "^6.5.3"}}))
+    relock(repo, lambda packages: packages.update({"node_modules/rxjs": {"version": "7.8.0"}}))
+    install_package(repo, "node_modules/rxjs", {"version": "7.8.0"})
+    rerecord(repo, lambda packages: packages.update({"node_modules/rxjs": {"version": "7.8.0"}}))
+
+
+def _missing_peer(repo: Path) -> None:
+    # @webref/css's peer css-tree is not in the tree at all.
+    redeclare(repo, "packages/b", lambda entry: entry.update({"peerDependencies": {"css-tree": "^2.0.0"}}))
+
+
+def _workspace_bin_not_built(repo: Path) -> None:
+    # happy-dom-sr: the workspace package names a bin its build has not produced; npm links nothing.
+    redeclare(repo, "packages/b", lambda entry: entry.update({"bin": {"b-cli": "dist/cli.js"}}))
+
+
+def _second_provider(repo: Path) -> None:
+    # Two direct children offer `runner` (jest, playwright): npm links one of them.
+    relock(repo, lambda packages: packages.update({"node_modules/runner-alt": {"version": "1.0.0", "bin": {"runner": "alt.js"}}}))
+    install_package(repo, "node_modules/runner-alt", {"version": "1.0.0", "bin": {"runner": "alt.js"}})
+    rerecord(repo, lambda packages: packages.update({"node_modules/runner-alt": {"version": "1.0.0", "bin": {"runner": "alt.js"}}}))
+
+
+REAL_TREES = {
+    "npm-alias": (_alias, set()),
+    "peer-outside-its-range": (_unmet_peer, {"lock_declaration_mismatch"}),
+    "peer-missing": (_missing_peer, {"lock_incomplete"}),
+    "workspace-bin-not-built": (_workspace_bin_not_built, set()),
+    "two-providers-of-one-command": (_second_provider, set()),
+    "runner-cache-directory": (lambda repo: write(repo / "node_modules/.cache/jest/state.json", "{}\n"), set()),
+}
+
+
+@pytest.mark.parametrize("tree", sorted(REAL_TREES))
+def test_what_npm_itself_installs_in_real_workspaces_is_captured(tmp_path, tree):
+    repo = build_npm_workspace(tmp_path / "repo")
+    change, warnings = REAL_TREES[tree]
+    change(repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert (record["status"], record["layout"]) == ("ready", "npm-workspace"), record
+    assert set(record.get("resolution_warnings", {}).get("codes", [])) == warnings
+
+
+def _alias_of_another_package(repo: Path) -> None:
+    _alias(repo, "npm:other-width@^4.2.0")
+
+
+def _alias_out_of_range(repo: Path) -> None:
+    _alias(repo, "npm:string-width@^5.0.0")
+
+
+def _alias_installed_as_another_package(repo: Path) -> None:
+    _alias(repo)
+    write(repo / "node_modules/string-width-cjs/package.json", jtext({"name": "string-width-cjs", "version": "4.2.3"}))
+
+
+def _peer_installed_at_another_version(repo: Path) -> None:
+    _unmet_peer(repo)
+    shutil.rmtree(repo / "node_modules/rxjs")
+    install_package(repo, "node_modules/rxjs", {"version": "7.9.0"})
+
+
+def _workspace_bin_wrong(repo: Path) -> None:
+    _workspace_bin_not_built(repo)
+    link(repo / "node_modules/.bin/b-cli", "../@demo/a/dist/cli.js")
+
+
+def _second_provider_bin_deeper(repo: Path) -> None:
+    _second_provider(repo)
+    _relink(repo, "node_modules/.bin/runner", "../helper/node_modules/runner/bin/run.js")
+
+
+STILL_REFUSED = {
+    "alias-names-another-package": (_alias_of_another_package, "lock_declaration_mismatch"),
+    "alias-range-not-met": (_alias_out_of_range, "lock_declaration_mismatch"),
+    "alias-installed-as-another-package": (_alias_installed_as_another_package, "install_drift"),
+    # A peer that does resolve is still held to the lock's version.
+    "peer-installed-at-another-version": (_peer_installed_at_another_version, "install_drift"),
+    "workspace-bin-entry-names-another-file": (_workspace_bin_wrong, "bin_link_mismatch"),
+    # Review round 5: several providers at one level never admit a deeper package's file.
+    "two-providers-but-a-deeper-file": (_second_provider_bin_deeper, "bin_link_mismatch"),
+}
+
+
+@pytest.mark.parametrize("tree", sorted(STILL_REFUSED))
+def test_the_relaxed_rules_still_refuse_what_the_lock_does_not_say(tmp_path, tree):
+    repo = build_npm_workspace(tmp_path / "repo")
+    change, code = STILL_REFUSED[tree]
+    change(repo)
+
+    record = capture(repo, tmp_path)
+
+    assert (record["status"], record["reason_code"]) == ("rejected", code), record

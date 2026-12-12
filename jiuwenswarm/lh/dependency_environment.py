@@ -951,6 +951,8 @@ _UNSUPPORTED_CODES = frozenset(
         # the supported pnpm 10 range): a layout limit, not a finding about safety.
         "range_unsupported",
         "npm_alias_unsupported",
+        # pnpm 10 shims export the install's absolute NODE_PATH: the caller's tree.
+        "pnpm_shim_absolute_node_path",
         "npm_untracked_lock",
         "foreign_lock",
         "npm_multi_root_independent",
@@ -2178,11 +2180,13 @@ def capture_dependency_input(
                 layout = label = "npm-workspace" if strict else "npm"
                 if label == "npm":
                     label = "npm-root"
-        if plan is not None and not strict and plan.resolution:
-            # The layout supported before: P1/P3 are recorded, not enforced (section 3.4).
+        recorded = [] if plan is None else [*plan.warnings, *([] if strict else plan.resolution)]
+        if recorded:
+            # Recorded, not enforced: peer edges npm itself tolerates in every layout, and
+            # P1/P3 in the layout supported before (section 3.4).
             result["resolution_warnings"] = {
-                "count": len(plan.resolution),
-                "codes": sorted({problem.code for problem in plan.resolution}),
+                "count": len(recorded),
+                "codes": sorted({problem.code for problem in recorded}),
             }
         # P6 on the real directories, before anything moves.
         queried = set(
