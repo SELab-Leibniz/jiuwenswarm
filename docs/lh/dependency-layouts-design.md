@@ -284,6 +284,10 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     相对路径仍使其不算夹具（用例 `test_a_fixture_the_packages_code_requires_is_a_shadow`），scripts 与文档指向它仍算夹具（用例
     `test_a_fixture_named_only_by_scripts_and_documents_is_a_fixture`）。变异 `fixture-scan-code-only`。第 29 条②（夹具中不得有 lock 包名）
     不变：若 madge 的 `test/cjs/node_modules` 中有 lock 包名，happy-dom 仍会被拒，原因文本会带路径。
+    happy-dom 真实树中包子目录下的四处 `node_modules` 都按这些规则放行，各有正例（`test_every_fixture_shape_of_the_real_happy_dom_tree_is_accepted`）：
+    `madge/test/cjs/node_modules`、`app-module-path/test/node_modules`、`resolve/test/shadowed_core/node_modules`（`util` 为内建名）、
+    `resolve/test/resolver/symlinked/_/node_modules`。最后一处的直接父目录是 `_`，判定看的是相对包目录的第一级（`test`）；第 29 条①只统计
+    测试目录之外的链接，测试目录内部互指的链接不改变包外代码的解析。
 
 非阻塞项：恢复前核对与 `package.json` 解析对过深嵌套的 JSON（`RecursionError`）按读取失败处理；最后一条命令的测试增加了恢复后原始字节的断言。
 

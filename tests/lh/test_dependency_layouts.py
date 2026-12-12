@@ -1517,3 +1517,40 @@ def test_a_fixture_the_packages_code_requires_is_a_shadow(tmp_path):
     record = capture(repo, tmp_path)
 
     assert (record["status"], record["reason_code"]) == ("rejected", "shadow_entry"), record
+
+
+def _app_module_path_shaped(repo: Path) -> None:
+    install_package(repo, "node_modules/helper/test/node_modules/installed-module", {"version": "1.0.0"})
+
+
+def _resolve_shadowed_core_shaped(repo: Path) -> None:
+    install_package(repo, "node_modules/helper/test/shadowed_core/node_modules/util", {"version": "0.0.1"})
+
+
+def _resolve_symlinked_shaped(repo: Path) -> None:
+    # The fixture's parent is `_`; the test directory is further up. Links inside test/ point within it.
+    write(repo / "node_modules/helper/test/resolver/symlinked/_/node_modules/foo.js", "module.exports = 1;\n")
+    write(repo / "node_modules/helper/test/resolver/symlinked/_/symlink_target/index.js", "module.exports = 2;\n")
+    link(repo / "node_modules/helper/test/resolver/symlinked/package", "_/symlink_target")
+    link(repo / "node_modules/helper/test/resolver/symlinked/_/node_modules/package", "../symlink_target")
+
+
+HAPPY_DOM_FIXTURES = {
+    "madge-test-cjs": lambda repo: _madge_shaped(repo, code_reaches_test=False),
+    "app-module-path-test": _app_module_path_shaped,
+    "resolve-shadowed-core": _resolve_shadowed_core_shaped,
+    "resolve-symlinked-underscore": _resolve_symlinked_shaped,
+}
+
+
+@pytest.mark.parametrize("shape", sorted(HAPPY_DOM_FIXTURES))
+def test_every_fixture_shape_of_the_real_happy_dom_tree_is_accepted(tmp_path, shape):
+    repo = build_npm_workspace(tmp_path / "repo")
+    HAPPY_DOM_FIXTURES[shape](repo)
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert record["status"] == "ready", record
+    assert "nested_fixture_node_modules" in record["resolution_warnings"]["codes"]
