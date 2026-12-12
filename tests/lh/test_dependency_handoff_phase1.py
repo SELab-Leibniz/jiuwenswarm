@@ -530,3 +530,35 @@ def test_the_last_check_gets_its_final_put_back_and_confirmation(tmp_path):
 
     assert row["status"] == "passed"
     assert (row["acceptance_eligible"], row["acceptance_reason"]) == (False, "dependencies_changed")
+    # The final put-back really ran: the workspace manifest has its committed bytes again.
+    assert (checkout / "packages/a/package.json").read_bytes() == (repo / "packages/a/package.json").read_bytes()
+
+
+def test_a_handed_workspace_command_rewritten_behind_git_stops_the_next_check(tmp_path):
+    """Review round 13: a workspace tool a shim starts is checked by content at every boundary."""
+    from dependency_layout_support import pnpm_shim, write as write_file
+
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    core = json.loads((repo / "packages/core/package.json").read_text())
+    core["bin"] = {"core-cli": "dist/cli.js"}
+    write_file(repo / "packages/core/package.json", json.dumps(core, indent=2) + "\n")
+    write_file(repo / "packages/core/dist/cli.js", "console.log('original');\n", 0o755)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "core ships a command")
+    write_file(repo / "packages/cli/node_modules/.bin/core-cli", pnpm_shim("../@demo/core/dist/cli.js"), 0o755)
+    record = captured(repo, tmp_path)
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+    hide = (
+        "printf \"console.log('REWRITE');\\n\" > packages/core/dist/cli.js && "
+        "git update-index --assume-unchanged packages/core/dist/cli.js"
+    )
+
+    rows = by_name(run_wrapper(
+        tmp_path, checkout, candidate,
+        [derived("hide", hide), derived("after", "grep -q original packages/core/dist/cli.js && " + SUMMARY)],
+        handed(record),
+    ))
+
+    assert rows["hide"]["dependency_handoff"]["state"] == "materialized_watched", rows["hide"]
+    assert rows["after"]["dependency_prerequisite"]["kind"] == "dependency_integrity", rows["after"]

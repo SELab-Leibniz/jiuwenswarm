@@ -539,7 +539,7 @@ def read_package_json(root: str, location: str) -> dict | None:
     data = read_bounded(os.path.join(root, location, "package.json"), _PACKAGE_JSON_BYTES)
     try:
         value = json.loads(data) if data is not None else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -739,6 +739,32 @@ def _expected_problem(root: str, item: dict, roots: list[str]) -> str | None:
             return ".bin shim is not executable or runs no file: " + path
         return None
     return "expected dependency entry is malformed: " + path
+
+
+def workspace_commands(root: str, manifest: dict | None) -> dict[str, str | None]:
+    """The content identity of every handed command whose file lives in the candidate's own tree.
+
+    A ``.bin`` entry may start a workspace package's file: tracked source, not
+    part of the copy, so the guard does not watch it. Taken once after the
+    hand-over (the sealed candidate's bytes, its own changes included) and
+    compared at every boundary, it keeps a tool rewritten behind Git's back from
+    serving the next check.
+    """
+    if not _manifest_is_v2(manifest):
+        return {}
+    real_roots = [_strict_path(os.path.join(root, str(item))) for item in manifest.get("roots", ())]
+    found: dict[str, str | None] = {}
+    for item in manifest.get("expected", ()):
+        if item.get("bin") not in ("link", "shim"):
+            continue
+        resolved = _strict_path(os.path.join(root, str(item.get("file"))))
+        if resolved is None:
+            found[str(item.get("file"))] = None
+            continue
+        if any(base is not None and os.path.commonpath([resolved, base]) == base for base in real_roots):
+            continue
+        found[str(item.get("file"))] = _file_digest(resolved)
+    return found
 
 
 def verify_expected_layout(root: str, manifest: dict | None) -> str | None:
@@ -2202,6 +2228,8 @@ def run_observed(
         outer.skip = set((handoff or {}).get("roots") or [])
     else:
         outer = None
+    # The handed workspace commands' bytes, as the sealed candidate has them now.
+    commands = workspace_commands(root, dependencies) if guard is not None else {}
     try:
         declared = _declared_tools(root, dependencies) if derived else frozenset()
         packages = _declared_packages(root, dependencies) if derived else frozenset()
@@ -2368,6 +2396,8 @@ def run_observed(
                             fail_integrity(guard.reason)
                 if guard is not None and not guard.trusted:
                     fail_integrity(guard.reason or "the copied dependencies are no longer the captured ones")
+                if commands and integrity_refusal is None and workspace_commands(root, dependencies) != commands:
+                    fail_integrity("a handed workspace command is no longer the one this verification began with")
                 if integrity_refusal is not None:
                     refused[index] = integrity_reason
                     args, descriptors = integrity_refusal, ()
@@ -2548,6 +2578,8 @@ def run_observed(
                 # Before anything is put back: is the copy, as the expected entries see it
                 # (links to tracked workspace packages included), still what was captured?
                 touched = verify_expected_layout(root, dependencies)
+                if touched is None and commands and workspace_commands(root, dependencies) != commands:
+                    touched = "a handed workspace command changed"
                 if touched is not None and row.get("source") == "derived":
                     installed_changed[index] = [*installed_changed.get(index, []), touched]
             if checkout is not None and (boundary or (last and (watched or (outer is not None and outer_pending)))):
@@ -2593,6 +2625,8 @@ def run_observed(
                         fail_integrity("the checkout could not be put back to the candidate")
                     else:
                         confirmed = verify_expected_layout(root, dependencies)
+                        if confirmed is None and workspace_commands(root, dependencies) != commands:
+                            confirmed = "a handed workspace command was not put back to its bytes"
                         if confirmed is not None:
                             fail_integrity(confirmed)
             if row.get("source") == "derived" and handoff is not None:
