@@ -284,8 +284,11 @@ nothing on disk the lock does not name, no stray file next to a package, and
 each `.bin` entry linking exactly to the bin file of the one direct child
 package that provides it, executable (a package's own bins are normalised as
 npm does before they are compared with the lock: a string `bin` is named after
-the package name without its scope, and without `bin` every regular file of
-`directories.bin` is a command). Rule D, a pnpm 10 isolated workspace
+the package name without its scope, and without `bin` every regular file
+below `directories.bin`, walked recursively as npm does, is a command; a link on
+that directory's path or two files claiming one command is refused, a missing
+directory has no command, and a side that cannot be normalised never agrees).
+Rule D, a pnpm 10 isolated workspace
 without a tracked root `package.json` (lockfile v9, `pnpm-workspace.yaml`
 tracked), keeps a root `node_modules` that is a pure virtual store
 (`.modules.yaml`, `.pnpm`, `.pnpm-workspace-state-v1.json` only) and every
@@ -526,12 +529,14 @@ difference, or a layout limit such as `pnpm_shim_absolute_node_path`), the
 while safety checks outside the plan, bounds and read failures keep their own
 rank. A fixture `node_modules` inside a package's published test directory (`test`,
 `tests`, `__tests__`, `spec`, `fixtures`, ...), with no lock location below it,
-no package name the lock knows (Node built-ins aside) inside it, no entry
-(wildcard exports and links included) reaching that directory and no relative
-path to it in the package's other sources, is only a warning (handed workspace
-command files are checked by content at every boundary and before every
-derived start),
-`nested_fixture_node_modules`; a workspace declaration error the lock and the
+itself and its scopes real directories, no package name the lock knows inside
+it (file forms such as `runner.js` and pnpm snapshot aliases included, Node
+built-ins aside), no entry (wildcard exports, links and a subdirectory's own
+`package.json` included) reaching that directory and no relative path to it in
+the package's other sources, is only a warning,
+`nested_fixture_node_modules`; handed workspace command files are checked by
+provider, real location and content at every boundary and before every derived
+start; a workspace declaration error the lock and the
 tracked manifests decide alone is `workspace_declaration_mismatch`, never
 folded; a pnpm package's own bins may sit in
 its own `node_modules/.bin`. Independent npm subprojects (beside, at most, a root npm

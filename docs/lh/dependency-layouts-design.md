@@ -249,8 +249,8 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
 
 **H. 第 13 轮复审的修订（待复审）。** 6 个阻塞项逐项回应，每项先有复现反例的测试（在 `7a1dd316` 上失败），并有独立变异。另更正第 22 条与
 第 27 条的变异描述：「严格解析」与「原路径按写法可达」两道检查拦同一棵树，任一单独都能拦住，没有可被单点变异杀死的形式，变异脚本中以注释说明；
-`final-boundary` 变异只去掉放回前的核对，最终放回与恢复后核对由 `test_the_last_check_gets_its_final_put_back_and_confirmation` 新增的
-「工作区 manifest 恢复为提交时的字节」断言保护。
+`final-boundary` 变异只去掉放回前的核对；该用例新增的「工作区 manifest 恢复为提交时的字节」断言只证明最终放回发生，不证明恢复后的核对
+（第 14 轮非阻塞 3）。恢复后核对由第 41 条的独立用例保护。
 
 28. **规则 D 可选 importer 边的祖先替代（阻塞 1）。** 任何缺失的可选 importer 依赖（普通名称、显式 `npm:` alias、`link:` 都算）沿该 importer 的
     完整查找路径（`lookup_directories`）检查：除预期位置外有任何同名条目即拒绝（`pnpm_store_mismatch`）。用例
@@ -299,6 +299,42 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     `test_a_bin_map_npm_normalises_matches_the_lock`（editorconfig 形态、scope 包的字符串 bin）与
     `test_a_bin_map_that_still_differs_after_normalising_is_refused`（目录有两个命令而 lock 只记一个），变异 `bins-directories`、
     `bins-string-scope`。lead 对 happy-dom（70 条）与 quill（79 条）bin 项的扫描在这些规则下没有差异。
+
+**I. 第 14 轮复审的修订（待复审）。** 4 个阻塞项逐项回应，每项先有复现反例的测试（在 `a75825bf` 上失败），并有独立变异。不扩大支持的布局，
+不改路由优先级。
+
+36. **发布夹具的入口补齐（阻塞 1）。** 第 34 条只看外层 `package.json` 与代码文件，漏了三条 Node 的正常解析路径，现均补上：
+    ①包内子目录自己的 `package.json`（Node 加载该目录时读它的 `main`）：其入口字段按所在目录解析，落进测试目录即不算夹具；读不了（超出上限）
+    按不算夹具，JSON 畸形的 manifest Node 本身拒绝加载，不计；开发脚本与文档仍不扫描。②夹具里的文件形式：裸名 `X` 也由
+    `node_modules/X.js`、`X.json`、`X.node` 回答，因此 `runner.js` 与锁定名 `runner` 同名，按第 29 条②拒绝；scope 内成员同理。
+    ③夹具目录本身或其中的 scope 是链接（或其上任一级不是真实目录）时，它回答什么取决于链接指向哪里，不算夹具。规则 D 用于第 29 条②的锁定
+    名集合加上 snapshot 依赖中出现的名字（只在 snapshot 里出现的 alias）。用例 `test_round_14_counterexamples_are_refused_without_routing`
+    的 `fixture-behind-a-subdirectory-manifest`、`fixture-file-named-after-a-locked-package`、`fixture-root-linked-to-the-root-install`、
+    `fixture-root-linked-to-unlocked-names`（经链接列出只有未锁定名，仍拒绝：不经链接读取）、`fixture-scope-linked-elsewhere`，以及 `test_a_fixture_holding_a_name_only_a_snapshot_uses_is_refused`（对照
+    `test_a_snapshot_alias_is_captured`）；变异 `fixture-subdir-manifest`、`fixture-file-forms`、`fixture-linked-root`、`fixture-linked-scope`、
+    `pnpm-snapshot-names`。happy-dom 的四处夹具目录本身都是真实目录（`symlinked/_/node_modules` 里的链接是其中的成员，不是目录本身），
+    成员名（`a.js`、`foo.js` 等文件形式按 `a`、`foo` 计，`installed-module`，内建名 `util`）按 lead 的列举不在 lock 中，正例
+    `test_every_fixture_shape_of_the_real_happy_dom_tree_is_accepted` 不变。
+37. **workspace bin 声明的规范化失败（阻塞 2）。** workspace 源码条目比较时，lock 与入库 manifest 任一侧无法规范化（例如以点开头的命令名）
+    都记 `bin_declaration_mismatch`，两侧同时失败不再视为一致；该码不折叠。用例 `workspace-bins-both-unnormalisable-beside-drift`，变异
+    `bin-declaration-unnormalisable`。
+38. **交接的 workspace 命令固定真实位置（阻塞 3）。** 第 32 条的身份由「内容摘要」扩为「提供者、相对检出的严格真实路径、内容摘要」三元组，
+    在同样三个位置比较。相同字节的另一份文件（包内链接改指孪生文件）会从另一个 importer 解析依赖，现在进入完整性失败状态。基线仍取自封存
+    候选，候选提交自身的修改照旧保留。用例 `test_a_handed_workspace_command_moved_to_a_twin_file_stops_the_next_check`，变异
+    `workspace-command-location`。
+39. **`directories.bin` 按 npm 递归展开（阻塞 4，修正第 35 条）。** 与 npm 10 的 read-package-json-fast 一致：递归走入子目录，每个普通文件是一条
+    命令（命令名为文件名，路径为相对包的完整路径），以点开头的名字、链接与其它文件类型跳过。目录不存在按没有命令处理（与 npm 相同）；目录
+    存在但路径上有链接或非目录、越出包、为包根本身、两个文件同名争一条命令（npm 取决于遍历顺序）、超出遍历上限（10000 项、32 层），都不推导
+    而拒绝（`bin_link_mismatch`，workspace 源码处为 `bin_declaration_mismatch`）。用例 `test_directories_bin_is_walked_as_npm_walks_it`（子目录
+    命令、目录不存在）与 `directories-bin-missing-a-nested-command`、`directories-bin-through-a-link`、`directories-bin-with-one-command-twice`；
+    变异 `bins-directories-recursive`、`bins-directories-link`、`bins-directories-twins`。editorconfig 的 `bin/` 只有一层普通文件，正例不变。
+40. **变异脚本（非阻塞 1）。** `bin-declaration` 的失效锚点已更新；`mutate()` 替换失败时在日志中写 `ANCHOR_MISSING` 并以非零状态中止整个脚本，
+    不再对未变异的副本跑测试。
+41. **测试精度（非阻塞 2、3）。** 夹具相关用例改用不在 lock 中的 `fixture-only`，`fixture-test-directory` 与 `fixture-wildcard` 因而各自可被杀死；
+    更正链接入口用例的注释；madge 形态的反例改为 `lib/api.js` 加载 `test/cjs/x.js`，它确实在夹具子树内。新增
+    `test_a_put_back_that_reports_success_is_still_confirmed`：放回报告成功但实际未放回时，恢复后核对必须拦下后续检查（变异
+    `confirmation-after-put-back`；用例同时断言第一条检查确实在受监视的副本上运行，避免交接失败使其空过）。`directories-bin-with-one-command-twice`
+    让 lock 恰好记下某种遍历顺序会保留的那个文件，因而只有同名检查能拦下（变异 `bins-directories-twins`）。
 
 非阻塞项：恢复前核对与 `package.json` 解析对过深嵌套的 JSON（`RecursionError`）按读取失败处理；最后一条命令的测试增加了恢复后原始字节的断言。
 

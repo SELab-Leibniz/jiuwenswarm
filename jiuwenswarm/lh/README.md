@@ -217,7 +217,8 @@ arena 中所有外层 `node_modules`。pnpm 工程只有每个 root 都具备被
 与磁盘一致：必需边的落点已安装且版本满足声明的范围；根与各 workspace 的声明与锁文件源码条目相同；磁盘、安装记录与
 锁文件按位置三方一致；磁盘上没有锁文件未列出的包，包旁边没有多余文件；每个 `.bin` 项逐字链接到所在 `node_modules`
 中唯一提供该命令的直接子包的 bin 文件，且可执行（包自己的 bin 按 npm 的规则规范化后与锁文件比较：字符串 `bin` 以去掉 scope 的包名为命令名，
-没有 `bin` 时展开 `directories.bin` 目录中的普通文件）。规则 D：pnpm 10、`nodeLinker: isolated`、lockfile v9、根目录没有
+没有 `bin` 时像 npm 一样递归展开 `directories.bin` 目录中的普通文件；该目录路径上有链接、两个文件争同一命令名时拒绝，目录不存在即没有命令；
+任一侧无法规范化时不视为一致）。规则 D：pnpm 10、`nodeLinker: isolated`、lockfile v9、根目录没有
 入库 `package.json`（入库 `pnpm-workspace.yaml`）的工作区，根 `node_modules` 必须是纯虚拟 store（只有
 `.modules.yaml`、`.pnpm`、`.pnpm-workspace-state-v1.json`），其余每个根都是 importer；importer 链接、store 包及其依赖
 链接、`.modules.yaml` 记录的私有提升链接和每个 `.bin` shim 都由锁文件与 pnpm 10 的 store 命名推出并与磁盘核对。
@@ -346,8 +347,9 @@ mtime）。每条派生检查结束时及下一条派生检查开始前逐项比
 `unsupported_layout` > `supported`。`install_drift`、`nested_install_record` 只在 npm workspace 域里判定；
 同一布局有可路由的码（安装偏离或超出支持范围的布局限制，如 `pnpm_shim_absolute_node_path`）时，由安装状态推出的
 `.bin`、遮蔽与链接发现按该码判定，计划外的安全检查、上限与读取失败不受影响。包内发布的测试目录（`test`、`tests`、`__tests__`、`spec`、`fixtures` 等）下的夹具 `node_modules`，在子树里没有 lock
-安装位置、其中没有 lock 出现过的包名（Node 内建模块名除外）、入口（含 `exports` 通配与链接）不指向该目录、包的其他源码也没有
-相对路径指向它时，只记警告 `nested_fixture_node_modules`；交接的 workspace 命令文件在每个恢复边界与每条派生检查启动前按内容核对；
+安装位置、本身与其中的 scope 都是真实目录、其中没有 lock 出现过的包名（含 `runner.js` 这类文件形式与 pnpm snapshot 中的 alias，Node 内建
+模块名除外）、入口（含 `exports` 通配、链接与包内子目录自己的 `package.json`）不指向该目录、包的其他源码也没有相对路径指向它时，只记警告
+`nested_fixture_node_modules`；交接的 workspace 命令文件在每个恢复边界与每条派生检查启动前按提供者、真实位置与内容核对；
 可由 lock 与入库 manifest 判定的 workspace 声明错误使用独立的 `workspace_declaration_mismatch`，从不折叠；pnpm 包自己的 bin 可以出现在
 它自己的 `node_modules/.bin`。多个独立 npm 子项目（根目录可以有一个不涉及任何子项目的 npm lock）只做通用安全检查。正式捕获在同一组发现上
 按同一优先级给出原因。
