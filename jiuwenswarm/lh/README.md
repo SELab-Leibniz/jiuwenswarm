@@ -349,9 +349,10 @@ mtime）。每条派生检查结束时及下一条派生检查开始前逐项比
 `.bin`、遮蔽与链接发现按该码判定，计划外的安全检查、上限与读取失败不受影响。包内发布的测试目录（`test`、`tests`、`__tests__`、`spec`、`fixtures` 等）下的夹具 `node_modules`，在子树里没有 lock
 安装位置、本身与其中的 scope 都是真实目录、其中没有 lock 出现过的包名（含 `runner.js` 这类文件形式、pnpm snapshot 中的 alias
 与锁定的内建同名包）、入口（含 `exports` 通配、链接与包内子目录自己的 `package.json`）不指向该目录、包的其他源码也没有相对路径指向它时，只记警告
-`nested_fixture_node_modules`（包内名为 `node_modules` 的链接即使悬空也参与判定，链接形式的子目录 manifest 使其不算夹具）；
+`nested_fixture_node_modules`（包内名为 `node_modules` 的链接即使悬空也参与判定，链接形式的子目录 manifest 使其不算夹具，
+夹具内更深层的每个 `node_modules` 同样须满足以上条件）；
 交接的 workspace 命令文件在每个恢复边界与每条派生检查启动前按提供者、真实位置与内容核对，命令所在目录到其包之间的 `node_modules`
-也计入交接前的候选根检查；
+也计入交接前的候选根检查（交接前按副本放置后的文件系统解析命令路径：副本内的分量读清单，其余读候选检出）；
 可由 lock 与入库 manifest 判定的 workspace 声明错误使用独立的 `workspace_declaration_mismatch`，从不折叠；pnpm 包自己的 bin 可以出现在
 它自己的 `node_modules/.bin`。多个独立 npm 子项目（根目录可以有一个不涉及任何子项目的 npm lock）只做通用安全检查。正式捕获在同一组发现上
 按同一优先级给出原因。

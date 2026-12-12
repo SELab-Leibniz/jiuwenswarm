@@ -535,11 +535,14 @@ named like a Node built-in included), no entry (wildcard exports, links and a su
 `package.json` included) reaching that directory and no relative path to it in
 the package's other sources, is only a warning,
 `nested_fixture_node_modules` (a `node_modules` link inside a package counts
-even when it leads nowhere yet, and a linked subdirectory manifest makes it no
-fixture); handed workspace command files are checked by provider, real location
+even when it leads nowhere yet, a linked subdirectory manifest makes it no
+fixture, and every deeper `node_modules` inside a fixture meets the same
+conditions); handed workspace command files are checked by provider, real location
 and content at every boundary and before every derived start, and the
 `node_modules` between a command and its package count among the candidate roots
-checked before the hand-over; a workspace declaration error the lock and the
+checked before the hand-over (command paths resolved as they will be once the
+copy is placed: the copy's components from the manifest, the rest from the
+candidate's checkout); a workspace declaration error the lock and the
 tracked manifests decide alone is `workspace_declaration_mismatch`, never
 folded; a pnpm package's own bins may sit in
 its own `node_modules/.bin`. Independent npm subprojects (beside, at most, a root npm

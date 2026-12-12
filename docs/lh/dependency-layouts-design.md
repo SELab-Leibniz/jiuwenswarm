@@ -368,6 +368,26 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     lock 中没有任何 `node_modules/util` 位置。用例 `test_a_locked_package_named_like_a_built_in_is_no_fixture_exemption`，变异
     `fixture-built-in-locked`。
 
+**K. 第 16 轮复审的修订（待复审）。** 第 15 轮三个原始反例已修复。下面回应 2 个阻塞项与非阻塞 1、2；每项先有复现反例的测试（在 `6244bd34`
+上失败），并有独立变异。不扩大支持的布局，不改路由优先级。
+
+49. **交接前按放置后的文件系统解析命令路径（阻塞 1，修正第 42 条）。** 第 42 条在副本放置前只展开一次清单记录的链接，再按候选的磁盘严格解析；
+    命令路径若经候选自己的链接再次进入副本（如入库链接 `dist/cli.js` 指回 `packages/cli/node_modules/@demo/core/...`），严格解析失败，该命令被
+    跳过，其查找目录因此没有计入。现在逐个路径分量解析，与副本放置后的文件系统一致：位于捕获根内的分量按清单的条目表（目录、文件，链接按记录的
+    目标）读取，其余按候选检出读取（链接照常展开，绝对链接须在检出之内），两者可任意交替，跳数有上限。命令的真实文件与提供者都按此解析。用例
+    `test_a_command_resolved_back_through_the_copy_still_counts_its_lookup_roots`（入库链接经副本返回；`bin: null` 且 `directories.bin` 的命令被
+    候选改成经副本返回的链接），变异 `p5-command-copy-entries`、`p5-command-candidate-links`。
+50. **夹具内更深层的 `node_modules`（阻塞 2）。** 判定一个夹具时，不跟随链接地遍历其整个子树，其中每一层 `node_modules`（包括夹具包自己的
+    依赖目录）都须是真实目录，其中的 scope 不得是链接，成员名（含文件形式）不得是 lock 中的包名；任何一层不满足即不算夹具。用例
+    `deeper-fixture-root-linked-away`、`deeper-fixture-root-holding-a-locked-file`、`deeper-fixture-scope-linked-away`，正例
+    `test_a_deeper_fixture_root_of_unlocked_names_is_still_a_fixture`；变异 `fixture-deeper-roots`、`fixture-deeper-linked`。
+51. **importer 依赖字段的类型提前核对（非阻塞 1）。** 收集 workspace 链接之前即核对每个 importer 的 `dependencies`、`devDependencies`、
+    `optionalDependencies` 为映射或缺省，否则记 `lock_invalid`。用例 `test_an_importer_field_that_is_no_map_is_a_finding_not_an_exception`
+    （三个字段），变异 `importer-shape-early`。
+52. **规则 D 的夹具入口推导用 pnpm 的 bin 规则（非阻塞 2）。** 入口推导与命令推导使用同一包管理器语义：规则 D 中 `bin: {}` 不读
+    `directories.bin`，该目录因此不是入口。用例 `test_pnpm_reads_a_package_entries_with_its_own_bin_rule`，变异 `fixture-entries-pnpm`。
+53. 非阻塞 3（孪生 workspace 命令测试补入不同 `tiny` 版本的嵌套 importer）本轮未做，现有用例已能证明真实位置的保护。
+
 非阻塞项：恢复前核对与 `package.json` 解析对过深嵌套的 JSON（`RecursionError`）按读取失败处理；最后一条命令的测试增加了恢复后原始字节的断言。
 
 尚未处理的非阻塞项：P6 中根目录带斜杠与不带斜杠查询的统一、旧布局中已声明但磁盘缺失的 workspace link 的专门用例、v1 writer identity
