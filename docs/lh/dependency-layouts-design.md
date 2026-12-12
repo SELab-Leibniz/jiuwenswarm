@@ -277,6 +277,14 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     `store_not_pure`，其下的链接与 shim 都不再查看。用例 `test_a_linked_old_pnpm_importer_root_is_never_read_through`、
     `test_a_linked_hoisted_layer_is_refused_before_anything_below_it_is_read`，变异 `legacy-linked-root`、`hoist-linked`。
 
+34. **夹具扫描只看会被加载的代码（`7a1dd316` 真实镜像，happy-dom 的 madge）。** madge 的 `test/cjs/node_modules` 被拒，是因为第 23 条④
+    把 `package.json`（其 `scripts` 中的 `mocha test/*.js`、`./test/output.sh`）当作源码扫描；这些开发脚本和 CHANGELOG 在消费方的安装里不会被
+    运行或加载。改为只扫描 Node 作为代码加载的文件（`.js`、`.cjs`、`.mjs`、`.jsx`、`.ts`、`.cts`、`.mts`、`.tsx`）；`package.json` 只经
+    入口字段（`main`、`module`、`browser`、`exports`、`imports`、`bin`）参与判断，`scripts`、依赖字段与文档都不参与。代码中指向测试目录的
+    相对路径仍使其不算夹具（用例 `test_a_fixture_the_packages_code_requires_is_a_shadow`），scripts 与文档指向它仍算夹具（用例
+    `test_a_fixture_named_only_by_scripts_and_documents_is_a_fixture`）。变异 `fixture-scan-code-only`。第 29 条②（夹具中不得有 lock 包名）
+    不变：若 madge 的 `test/cjs/node_modules` 中有 lock 包名，happy-dom 仍会被拒，原因文本会带路径。
+
 非阻塞项：恢复前核对与 `package.json` 解析对过深嵌套的 JSON（`RecursionError`）按读取失败处理；最后一条命令的测试增加了恢复后原始字节的断言。
 
 尚未处理的非阻塞项：P6 中根目录带斜杠与不带斜杠查询的统一、旧布局中已声明但磁盘缺失的 workspace link 的专门用例、v1 writer identity
