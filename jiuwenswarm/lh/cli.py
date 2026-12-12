@@ -147,7 +147,14 @@ def _default_config_template() -> Path:
     return Path(get_config_file())
 
 
-def _complete_options(options: argparse.Namespace) -> argparse.Namespace:
+def normalize_options(options: argparse.Namespace) -> argparse.Namespace:
+    """Validate and complete the options without writing anything.
+
+    The side-effect-free half of ``_complete_options``: it reads the file
+    system (the work directory, the worker on ``PATH``) but creates no
+    directory and writes no task file, so a routing preflight can run it on a
+    copy of the options before deciding where the request goes.
+    """
     if (options.prompt is None) == (options.task is None):
         raise ValueError("--lh requires exactly one of a task prompt or --task FILE")
     if bool(options.memgraph_command) != bool(options.memgraph_receipt):
@@ -157,11 +164,29 @@ def _complete_options(options: argparse.Namespace) -> argparse.Namespace:
     options.task_id = options.task_id or f"lh-{stamp}"
     if options.output is None:
         options.output = Path(tempfile.gettempdir()) / "jiuwenswarm-lh" / f"{options.task_id}-{options.trial_id}"
+    options.worker_bin = options.worker_bin or _default_worker_bin()
+    return options
+
+
+def validate_options(options: argparse.Namespace) -> None:
+    """Run every option check the controller applies, on a copy, without side effects.
+
+    ``normalize_options``, then the full ``BenchmarkArguments`` contract and
+    its ``BenchConfig``. A prompt that would be written to a task file is
+    checked against the path it would get; nothing is created.
+    """
+    candidate = normalize_options(argparse.Namespace(**vars(options)))
+    if candidate.task is None:
+        candidate.task = candidate.output.parent / f"{candidate.output.name}.task.md"
+    arguments_from_namespace(candidate).config()
+
+
+def _complete_options(options: argparse.Namespace) -> argparse.Namespace:
+    options = normalize_options(options)
     if options.task is None:
         options.output.parent.mkdir(parents=True, exist_ok=True)
         options.task = options.output.parent / f"{options.output.name}.task.md"
         options.task.write_text(options.prompt, encoding="utf-8")
-    options.worker_bin = options.worker_bin or _default_worker_bin()
     options.config_template = options.config_template or _default_config_template()
     return options
 
@@ -294,7 +319,14 @@ def outcome_exit_code(outcome: Any) -> int:
 
 
 async def run_controller(options: argparse.Namespace) -> Any:
-    """Run one controller invocation and return its ``BenchmarkOutcome``."""
+    """Run one controller invocation and return its ``BenchmarkOutcome``.
+
+    SIGINT/SIGTERM ask the controller to cancel. When an outer machine entry
+    already owns the process signals, its owner delegates them here for the
+    controller's lifetime instead of a second set of handlers being installed.
+    """
+    from jiuwenswarm.channels.process_cli.machine_signals import active_command_signals
+
     from .controller import LongHorizonBenchmark
 
     if bool(options.memgraph_command) != bool(options.memgraph_receipt):
@@ -310,15 +342,24 @@ async def run_controller(options: argparse.Namespace) -> Any:
             memory = CommandMemory(shlex.split(options.memgraph_command), options.memgraph_receipt)
             plugin.set_memory_provider(memory, identity=memory.identity)
         controller = LongHorizonBenchmark(args, plugin=plugin)
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            with contextlib.suppress(NotImplementedError, RuntimeError):
-                loop.add_signal_handler(sig, lambda: loop.create_task(controller.cancel()))
-                installed.append(sig)
-        try:
-            outcome = await controller.run()
-        except asyncio.CancelledError:
-            await controller.cancel()
-            raise
+        owner = active_command_signals()
+        delegated = contextlib.nullcontext()
+        if owner is not None:
+            # The outer entry's handlers stay installed; they ask for the same cancel.
+            delegated = owner.delegate(
+                lambda: loop.call_soon_threadsafe(lambda: loop.create_task(controller.cancel()))
+            )
+        else:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                with contextlib.suppress(NotImplementedError, RuntimeError):
+                    loop.add_signal_handler(sig, lambda: loop.create_task(controller.cancel()))
+                    installed.append(sig)
+        with delegated:
+            try:
+                outcome = await controller.run()
+            except asyncio.CancelledError:
+                await controller.cancel()
+                raise
     finally:
         for sig in installed:
             loop.remove_signal_handler(sig)

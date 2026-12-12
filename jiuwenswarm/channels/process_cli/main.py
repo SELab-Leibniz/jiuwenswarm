@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
@@ -333,6 +334,8 @@ def _write_stderr(stream: TextIO, message: str) -> None:
 def main() -> None:
     if "--lh" in sys.argv[1:]:
         # ``--lh`` 走 long-horizon 控制器流程；不带该参数时保持原有行为。
+        # 起点时间在入口处只记录一次，预检与之后的执行都计入同一预算。
+        entry = time.time()
         from jiuwenswarm.lh.cli import main as lh_main, split_lh_flag
         from jiuwenswarm.lh.run_json import execute_lh_run_json, find_run_json
 
@@ -340,17 +343,9 @@ def main() -> None:
         run_json, lh_argv = find_run_json(remaining)
         if run_json is not None:
             # ``--run-json FILE --lh``：run JSON 给出题目与工作区，--lh 之后的参数配置控制器。
-            from jiuwenswarm.lh.run_json import lh_unsupported_reason
-
-            reason = lh_unsupported_reason(run_json, lh_argv)
-            if reason is not None:
-                # LH 无法为这个工作区的公开检查准备依赖（检查会因缺少测试运行器而全部无法判定），
-                # 改走不带 --lh 的普通单次运行，并在 stderr 留下原因。
-                from jiuwenswarm.channels.process_cli.machine_entry import execute_source
-
-                _write_stderr(sys.stderr, f"jiuwenswarm-process: --lh 已改为普通运行：{reason}")
-                sys.exit(execute_source(run_json))
-            sys.exit(execute_lh_run_json(run_json, lh_argv))
+            # 外层入口一次解析输入、先定 request ID、统一 stdout/信号/日志，
+            # 由依赖预检决定走 LH 还是普通单次运行（同一条 JSONL 流，路由时先写 lh.routed）。
+            sys.exit(execute_lh_run_json(run_json, lh_argv, entry=entry))
         sys.exit(lh_main(remaining, prog="jiuwenswarm-process --lh"))
     parser = build_parser()
     args = parser.parse_args()

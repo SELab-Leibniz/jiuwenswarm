@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import signal
-from collections.abc import Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any, TypeVar
@@ -38,10 +38,18 @@ class CommandSignals:
         self.cleaning = False
         self._settled = False
         self._task: asyncio.Task[Any] | None = None
+        self._delegate: Callable[[], None] | None = None
 
     def interrupt(self, _signum: int, _frame: Any) -> None:
         """The signal callback owns no Runtime or transport implementation."""
-        if self._settled or self.interrupted:
+        if self._settled:
+            return
+        if self._delegate is not None and not self.cleaning:
+            # A component that cancels gracefully (and reports its own outcome)
+            # asked for the signal; every signal is passed on to it.
+            self._delegate()
+            return
+        if self.interrupted:
             return
         self.interrupted = True
         if self.cleaning:
@@ -60,6 +68,21 @@ class CommandSignals:
         finally:
             self.cleaning = True
             self._task = previous
+
+    @contextlib.contextmanager
+    def delegate(self, callback: Callable[[], None]) -> Iterator[None]:
+        """Pass signals to ``callback`` instead of cancelling, while the block runs.
+
+        The handlers this owner installed stay the only ones; the callback must
+        be safe to call from a signal handler (for example it only schedules
+        work with ``loop.call_soon_threadsafe``).
+        """
+        previous = self._delegate
+        self._delegate = callback
+        try:
+            yield
+        finally:
+            self._delegate = previous
 
     def finalize(self, result: _Result) -> _Result:
         """Freeze the outcome before publication; keep the first failure."""
@@ -96,6 +119,11 @@ def command_signals() -> Iterator[CommandSignals]:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
         _ACTIVE.reset(token)
+
+
+def active_command_signals() -> CommandSignals | None:
+    """The signal owner of the current machine invocation, when one is installed."""
+    return _ACTIVE.get()
 
 
 def defer_command_signals() -> None:

@@ -12,7 +12,7 @@ import logging
 import os
 import sys
 import uuid
-from collections.abc import Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, TextIO, TypeVar
@@ -221,14 +221,36 @@ async def _execute_document(source: str, writer: OneShotWriter) -> OneShotRunRes
     else:
         run_input = read_run_input(source)
     writer.request_id = run_input.request_id or writer.request_id
+    return await execute_run_input(run_input, writer)
+
+
+async def execute_run_input(
+    run_input: OneShotRunInput,
+    writer: OneShotWriter,
+    *,
+    deadline_unix: float | None = None,
+    cleanup_deadline_unix: float | None = None,
+) -> OneShotRunResult:
+    """Run one already-parsed request unattended with the caller's writer.
+
+    The caller has fixed the request ID and owns stdout, the signal handlers
+    and the terminal result. ``deadline_unix`` (an absolute wall-clock bound
+    an outer entry computed once) replaces the document's relative
+    ``timeout_seconds``; ``cleanup_deadline_unix`` bounds the cleanup steps.
+    """
     run_input = prepare_workspace(run_input)
     await asyncio.sleep(0)
     from jiuwenswarm.channels.process_cli.machine import run_with_signals
     from jiuwenswarm.channels.process_cli.duplex_control import DuplexController
 
     await asyncio.sleep(0)
+    bounds: dict[str, float] = {}
+    if deadline_unix is not None:
+        bounds["deadline_unix"] = deadline_unix
+    if cleanup_deadline_unix is not None:
+        bounds["cleanup_deadline_unix"] = cleanup_deadline_unix
     return await run_with_signals(
-        run_input, writer, control=DuplexController(None, writer, unattended=True)
+        run_input, writer, control=DuplexController(None, writer, unattended=True), **bounds
     )
 
 
@@ -275,25 +297,39 @@ def _run_async(
     )
 
 
-def execute_source(
-    source: str, *, conflicting_arguments: bool = False, json_lines: bool = False
+def _startup_failure(writer: OneShotWriter, error: BaseException) -> OneShotRunResult:
+    logger.warning("one-shot bootstrap failed (%s)", type(error).__name__)
+    return _failure(
+        writer,
+        code="STARTUP_FAILED",
+        message="Command startup or shutdown failed.",
+        exit_code=1,
+    )
+
+
+def execute_request(
+    dispatch: Callable[[OneShotWriter, CommandSignals], OneShotRunResult],
+    *,
+    startup_failure: Callable[[OneShotWriter, BaseException], OneShotRunResult] = _startup_failure,
+    annotate: Callable[[OneShotWriter, OneShotRunResult], OneShotRunResult] | None = None,
 ) -> int:
-    """Read exactly one request and exit; never enter REPL or spawn a worker."""
+    """Own one request's stdout, signal handlers, logging and terminal result.
+
+    ``dispatch`` runs the request with the one writer and signal owner made
+    here and returns its outcome. Whatever it raises becomes a structured
+    failure (``startup_failure`` for an unexpected error). While output is
+    writable exactly one terminal result is written; once the output stream is
+    broken nothing is retried or written again and the exit status is nonzero.
+    ``annotate`` may add closed details to the final result before it is
+    written.
+    """
     with protocol_stdout() as output, command_signals() as signals:
         writer = OneShotWriter(output, request_id=str(uuid.uuid4()))
         try:
             # This must run before prepare_workspace() chdirs into the project
             # and before any runtime import can initialize a relative log sink.
             _configure_stage_logging()
-            if conflicting_arguments:
-                option = "--run-jsonl" if json_lines else "--run-json"
-                raise MachineInputError(
-                    f"{option} cannot be combined with legacy execution arguments."
-                )
-            if json_lines:
-                result = _run_async(_execute_duplex(writer), signals)
-            else:
-                result = _run_async(_execute_document(source, writer), signals)
+            result = dispatch(writer, signals)
         except MachineInputError as error:
             writer.request_id = error.request_id or writer.request_id
             result = _failure(writer, code=error.code, message=str(error), exit_code=2)
@@ -310,14 +346,10 @@ def execute_source(
                 writer, code="CANCELLED", message="Command interrupted.", exit_code=130
             )
         except (Exception, builtins.SystemExit) as error:  # noqa: BLE001 - bootstrap/shutdown boundary
-            logger.warning("one-shot bootstrap failed (%s)", type(error).__name__)
-            result = _failure(
-                writer,
-                code="STARTUP_FAILED",
-                message="Command startup or shutdown failed.",
-                exit_code=1,
-            )
+            result = startup_failure(writer, error)
         result = signals.finalize(result)
+        if annotate is not None:
+            result = annotate(writer, result)
         if writer.broken:
             return result.exit_code or 1
         try:
@@ -325,3 +357,26 @@ def execute_source(
         except (OSError, ValueError):
             return 1
         return result.exit_code
+
+
+def run_async(operation: Coroutine[Any, Any, _Result], signals: CommandSignals) -> _Result:
+    """Run one request coroutine on a private loop bound to ``signals``."""
+    return _run_async(operation, signals)
+
+
+def execute_source(
+    source: str, *, conflicting_arguments: bool = False, json_lines: bool = False
+) -> int:
+    """Read exactly one request and exit; never enter REPL or spawn a worker."""
+
+    def dispatch(writer: OneShotWriter, signals: CommandSignals) -> OneShotRunResult:
+        if conflicting_arguments:
+            option = "--run-jsonl" if json_lines else "--run-json"
+            raise MachineInputError(
+                f"{option} cannot be combined with legacy execution arguments."
+            )
+        if json_lines:
+            return _run_async(_execute_duplex(writer), signals)
+        return _run_async(_execute_document(source, writer), signals)
+
+    return execute_request(dispatch)

@@ -311,7 +311,12 @@ def test_lh_finished_keeps_old_payload_without_public_review_metadata(tmp_path, 
     assert "public_review" not in finished
     assert set(finished) == {
         "event_type", "long_horizon", "outcome", "applied_files", "verified_workspace_tree",
-        "apply_error", "elapsed_seconds",
+        "apply_error", "elapsed_seconds", "dependency_capture",
+    }
+    # A direct call made no routing preflight; an unhosted run never captures.
+    assert finished["dependency_capture"] == {
+        "preflight_status": "not_run", "preflight_reason_code": None, "capture_status": "not_applicable",
+        "basis": None, "layout": None, "roots_count": 0, "reason_code": None,
     }
 
 

@@ -14,15 +14,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import io
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
-import uuid
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
@@ -42,7 +44,9 @@ from jiuwenswarm.channels.process_cli.protocol import (
 from .checkpoint_guard import sanitize_controller_memory_diagnostic
 from .dependency_environment import (
     CAPTURE_SCHEMA,
+    LAYOUT_LABELS,
     DependencyIntegrityError,
+    LayoutDecision,
     capture_dependency_input,
     descriptor_cleanup_available,
     unsupported_dependency_layout,
@@ -54,6 +58,14 @@ from .runtime_error_diagnostics import sanitize_runtime_error_category
 
 LH_EVENT_ENABLED = "lh.enabled"
 LH_EVENT_FINISHED = "lh.finished"
+LH_EVENT_ROUTED = "lh.routed"
+# ``off`` switches the dependency preflight routing off (to measure LH alone).
+ROUTING_SWITCH_ENV = "JIUWENSWARM_LH_ROUTING"
+# The ordinary run's cleanup runs after its main deadline: at most seven
+# bounded steps of five seconds (``machine.SHUTDOWN_TIMEOUT_SECONDS``).
+ORDINARY_CLEANUP_RESERVE_SECONDS = 35.0
+_CLOSED_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+_REVISION = re.compile(r"[0-9a-f]{7,64}\Z")
 SUPPORTED_MODES = (None, "agent.code.normal")
 HOST_DEADLINE_ENV = "JIUWENSWARM_HOST_DEADLINE_UNIX"
 # ``datetime`` only represents years 1..9999. A larger epoch (for example a
@@ -163,6 +175,9 @@ class DeadlineBudget:
     host_deadline_unix: float | None
     publication_deadline_unix: float
     publish_reserve_seconds: float | None
+    # The caller/default model deadline before any host clipping; an ordinary
+    # run routed from this request keeps it (``origin + model budget``).
+    model_deadline_unix: float | None = None
 
     @property
     def host_ceiling(self) -> bool:
@@ -352,6 +367,7 @@ def resolve_deadline_budget(options: argparse.Namespace, run_input: Any, entry: 
         host_deadline_unix=host_deadline,
         publication_deadline_unix=publication_deadline,
         publish_reserve_seconds=reserve,
+        model_deadline_unix=model_deadline,
     )
 
 
@@ -453,7 +469,9 @@ def _capture_hosted_dependencies(
 
     Only the approved hosted native suite opts in.  Benchmark, ordinary direct
     ``--lh``, unhosted run-json and the explicit opt-out keep their original
-    behavior and produce no dependency report.
+    behavior and produce no capture record (``None``). An ``empty`` record (no
+    ``node_modules``) is returned as it is, for the observation; the caller
+    hands only a non-empty record to the controller.
     """
     if (
         bool(getattr(options, "no_dependency_materialization", False))
@@ -478,66 +496,93 @@ def _capture_hosted_dependencies(
             "schema": CAPTURE_SCHEMA,
             "status": "skipped",
             "reason": f"dependency capture failed: {exc}"[:500],
+            "reason_code": "capture_failed",
             "input_dir": None,
             "roots": [],
             "identity": {},
         }
-    return None if capture.get("status") == "empty" else capture
+    return capture
 
 
-def lh_unsupported_reason(source: str, lh_argv: list[str]) -> str | None:
-    """Return why ``--lh`` should not run this run-JSON document, else ``None``.
+def _closed_code(value: object) -> str | None:
+    """A reason code as a closed label: a fixed identifier, or ``other``."""
+    if value is None:
+        return None
+    return value if isinstance(value, str) and _CLOSED_CODE.fullmatch(value) else "other"
 
-    A suite run judges its candidates with public checks executed in a fresh
-    checkout that receives the project's installed dependencies only through
-    the hosted dependency capture.  When the workspace installs Node
-    dependencies in a layout that capture does not support, every check that
-    needs the project's test runner fails before any test runs, the review is
-    left without evidence and the run ends on an unverified draft.  Such a
-    document is better served by the ordinary one-shot run.
 
-    The decision reads the run JSON and the caller's workspace only; nothing
-    is prepared, moved or written.  Any problem reading them, an explicit
-    ``--no-dependency-materialization``, a non-suite workflow or an
-    unsupported platform keeps ``--lh`` (the existing behavior).  ``-`` (stdin)
-    is never routed, because reading it here would consume the document.
+def dependency_capture_observation(
+    options: argparse.Namespace, capture: dict[str, object] | None, preflight: LayoutDecision | None
+) -> dict[str, object]:
+    """The closed ``lh.finished.dependency_capture`` fields of one LH run.
+
+    Every case has its own value: ``disabled`` (the run never captures),
+    ``not_applicable`` (no host ceiling), and otherwise the capture's own
+    status (``empty``, ``ready``, ``skipped``, ``rejected``). The preflight that
+    let the request run as LH is reported next to it; ``not_run`` when no
+    routing preflight was made for this run. No path, reason text or Git
+    output is copied.
     """
-    if source == "-":
-        return None
-    try:
-        options = parse_lh_arguments(lh_argv)
-        if (
-            bool(getattr(options, "no_dependency_materialization", False))
-            or getattr(options, "workflow", "") != "suite"
-            or not descriptor_cleanup_available()
-        ):
-            return None
-        run_input = read_run_input(source)
-        workspace = run_input.workspace
-        if workspace is None or not workspace.cwd:
-            return None
-        target = Path(workspace.cwd).expanduser().resolve(strict=True)
-        decision = unsupported_dependency_layout(target, deadline=time.time() + 60.0)
-    except Exception:  # noqa: BLE001 - routing must never fail the run
-        return None
-    if not decision.routes:
-        return None
-    return f"unsupported dependency layout for public checks: {decision.status}/{decision.reason_code}"
+    capture_layouts = {"pnpm": "pnpm", "npm": "npm-root"}
+    if bool(getattr(options, "no_dependency_materialization", False)) or getattr(options, "workflow", "") != "suite":
+        status, reason_code = "disabled", None
+    elif not bool(getattr(options, "hosted_run_json", False)):
+        status, reason_code = "not_applicable", None
+    elif capture is None:
+        status, reason_code = "skipped", "descriptor_cleanup_unavailable"
+    else:
+        status = str(capture.get("status"))
+        reason_code = _closed_code(capture.get("reason_code"))
+    if status not in ("disabled", "not_applicable", "empty", "ready", "skipped", "rejected"):
+        status = "skipped"
+    roots = capture.get("roots") if isinstance(capture, dict) else None
+    layout = capture_layouts.get(str(capture.get("layout"))) if isinstance(capture, dict) else None
+    if layout is None and preflight is not None and preflight.layout in LAYOUT_LABELS and preflight.layout != "none":
+        layout = preflight.layout
+    return {
+        "preflight_status": preflight.status if preflight is not None else "not_run",
+        "preflight_reason_code": _closed_code(preflight.reason_code) if preflight is not None else None,
+        "capture_status": status,
+        "basis": "tracked-lock" if status == "ready" and isinstance(capture, dict) and capture.get("basis") == "tracked-lock" else None,
+        "layout": layout,
+        "roots_count": len(roots) if isinstance(roots, list) else 0,
+        "reason_code": reason_code,
+    }
 
 
-async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter) -> OneShotRunResult:
-    from .cli import _complete_options, arguments_from_namespace, outcome_exit_code, run_controller
+@dataclass
+class LHRequest:
+    """One ``--run-json … --lh`` request, parsed and budgeted exactly once.
 
-    # The hard window is process-entry relative, so parsing and reading the
-    # document count as setup rather than free time before the clock starts.
-    started = time.time()
+    ``budget`` is the request's only ``DeadlineBudget``; both the LH run and an
+    ordinary run routed from it consume it. ``enabled`` turns true once
+    ``lh.enabled`` has been written.
+    """
+
+    options: argparse.Namespace
+    run_input: Any
+    budget: DeadlineBudget
+    entry: float
+    preflight: LayoutDecision | None = None
+    enabled: bool = False
+    capture: dict[str, object] | None = field(default=None, repr=False)
+
+
+def prepare_lh_request(
+    source: str, lh_argv: list[str], writer: OneShotWriter, *, entry: float
+) -> LHRequest:
+    """Parse the options and the run input once, fix the request ID and resolve the budget.
+
+    The request ID is taken from the input before anything is written. Every
+    step is side-effect free: an invalid request raises the structured
+    argument or input error the LH entry has always reported.
+    """
     options = parse_lh_arguments(lh_argv)
     run_input = read_run_input(source)
     writer.request_id = run_input.request_id or writer.request_id
     _validate_run_input(run_input)
-    workspace = run_input.workspace
     original_cli_budget = options.budget_seconds
-    budget = resolve_deadline_budget(options, run_input, started)
+    budget = resolve_deadline_budget(options, run_input, entry)
     # Only a real host ceiling opts into the hosted-suite continuation. A
     # run-JSON timeout alone, or the historical --host-timeout-seconds path
     # without a ceiling, keeps the original legacy behavior.
@@ -559,6 +604,222 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
             options.turn_timeout = budget.seconds
     options.budget_seconds = budget.seconds
     options.budget_started_at_unix = budget.started_at_unix
+    return LHRequest(options=options, run_input=run_input, budget=budget, entry=entry)
+
+
+def _not_applicable(reason_code: str) -> LayoutDecision:
+    return LayoutDecision("not_applicable", reason_code)
+
+
+def _ordinary_deadline(budget: DeadlineBudget) -> float | None:
+    """The main deadline of an ordinary run: the model deadline or the hard one less cleanup, the earlier."""
+    if budget.hard_deadline_unix is None:
+        return None
+    model = budget.model_deadline_unix if budget.model_deadline_unix is not None else budget.deadline_unix
+    return min(model, budget.hard_deadline_unix - ORDINARY_CLEANUP_RESERVE_SECONDS)
+
+
+def routing_decision(source: str, request: LHRequest, writer: OneShotWriter) -> LayoutDecision:
+    """Decide whether this LH request runs as an ordinary one-shot run instead.
+
+    Only a request whose hosted dependency capture would run can be routed,
+    and only when routing loses none of its execution constraints. In order:
+    the routing switch, stdin, a missing host ceiling, a non-suite workflow,
+    an explicit opt-out, a platform without descriptor cleanup, the bounded
+    control profile, an explicit Work resume and any explicit ``--verify`` are
+    ``not_applicable``. Then the full option contract of the controller runs
+    on a copy of the options (``invalid_arguments`` keeps LH, which reports
+    the error itself). Only then is the workspace inspected, within the same
+    budget. Nothing is written.
+    """
+    options, budget = request.options, request.budget
+    if os.environ.get(ROUTING_SWITCH_ENV, "").strip().lower() == "off":
+        return _not_applicable("routing_disabled")
+    if source == "-":
+        return _not_applicable("stdin")
+    if not budget.host_ceiling:
+        return _not_applicable("not_hosted")
+    if getattr(options, "workflow", "") != "suite":
+        return _not_applicable("not_suite")
+    if bool(getattr(options, "no_dependency_materialization", False)):
+        return _not_applicable("materialization_disabled")
+    if not descriptor_cleanup_available():
+        return _not_applicable("descriptor_cleanup_unavailable")
+    if getattr(options, "control_profile", "legacy") == "bounded":
+        return _not_applicable("bounded_profile")
+    if getattr(options, "work_id", None) is not None:
+        return _not_applicable("explicit_work_id")
+    if getattr(options, "verify", None) is not None:
+        return _not_applicable("explicit_verify")
+    workspace = request.run_input.workspace
+    try:
+        target = Path(workspace.cwd if workspace and workspace.cwd else os.getcwd()).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        return LayoutDecision("inspection_failed", "read_failed")
+    from .cli import validate_options
+
+    candidate = argparse.Namespace(**vars(options))
+    candidate.workdir = target
+    candidate.prompt = request.run_input.input
+    candidate.trial_id = candidate.trial_id or "1"
+    candidate.task_id = candidate.task_id or f"run-{writer.request_id}"
+    try:
+        validate_options(candidate)
+    except Exception:  # noqa: BLE001 - any contract error keeps LH, which reports it
+        return LayoutDecision("invalid_arguments", "argument_validation")
+    deadline = min(budget.deadline_unix, _ordinary_deadline(budget) or budget.deadline_unix)
+    return unsupported_dependency_layout(target, deadline=deadline)
+
+
+def preflight_decision(source: str, lh_argv: list[str], *, entry: float | None = None) -> LayoutDecision:
+    """The routing decision of one run-JSON document, without running it.
+
+    A document or option that cannot be read keeps LH, as the LH entry then
+    reports the error itself.
+    """
+    if source == "-":
+        return _not_applicable("stdin")
+    writer = OneShotWriter(io.StringIO(), request_id="preflight")
+    try:
+        request = prepare_lh_request(source, lh_argv, writer, entry=time.time() if entry is None else entry)
+    except (LHArgumentError, LHCombinationError):
+        return LayoutDecision("invalid_arguments", "argument_validation")
+    except MachineInputError:
+        return LayoutDecision("inspection_failed", "read_failed")
+    return routing_decision(source, request, writer)
+
+
+def _controller_revision() -> str | None:
+    value = os.environ.get("JIUWENSWARM_SUITE_COMMIT", "").strip().lower()
+    return value if _REVISION.fullmatch(value) else None
+
+
+def _timed_out(writer: OneShotWriter) -> OneShotRunResult:
+    return OneShotRunResult(
+        sequence=writer.sequence,
+        request_id=writer.request_id,
+        session_id=writer.session_id,
+        status=RunStatus.TIMED_OUT,
+        exit_code=124,
+        error=RuntimeErrorInfo(code="TIMEOUT", message="Command timed out."),
+    )
+
+
+def _budget_spent(budget: DeadlineBudget, deadline: float | None = None) -> bool:
+    now = time.time()
+    limits = [budget.deadline_unix, budget.hard_deadline_unix, deadline]
+    return any(limit is not None and limit <= now for limit in limits)
+
+
+async def _run_routed(request: LHRequest, writer: OneShotWriter) -> OneShotRunResult:
+    """Announce the routing in the same stream, then run the ordinary one-shot run."""
+    from jiuwenswarm.channels.process_cli.machine_entry import execute_run_input
+
+    decision = request.preflight or LayoutDecision("not_applicable", "not_run")
+    _event(
+        writer,
+        LH_EVENT_ROUTED,
+        {
+            "decision": "ordinary",
+            "stage": "preflight",
+            "status": decision.status,
+            "reason_code": _closed_code(decision.reason_code),
+            "layout": decision.layout if decision.layout in LAYOUT_LABELS else None,
+            "roots_count": decision.roots_count,
+            "controller_rev": _controller_revision(),
+        },
+    )
+    sys.stderr.write(
+        f"jiuwenswarm-process: --lh 已改为普通运行：{decision.status}/{decision.reason_code}\n"
+    )
+    sys.stderr.flush()
+    deadline = _ordinary_deadline(request.budget)
+    if deadline is None or _budget_spent(request.budget, deadline):
+        return _timed_out(writer)
+    return await execute_run_input(
+        request.run_input,
+        writer,
+        deadline_unix=deadline,
+        cleanup_deadline_unix=request.budget.hard_deadline_unix,
+    )
+
+
+def _lh_startup_failure(writer: OneShotWriter, error: BaseException) -> OneShotRunResult:
+    return OneShotRunResult(
+        sequence=writer.sequence,
+        request_id=writer.request_id,
+        session_id=writer.session_id,
+        status=RunStatus.FAILED,
+        exit_code=1,
+        error=RuntimeErrorInfo(
+            code="LH_STARTUP_FAILED", message=f"{type(error).__name__}: {error}"[:2000]
+        ),
+    )
+
+
+def execute_lh_run_json(source: str, lh_argv: list[str], *, entry: float | None = None) -> int:
+    """The single outer entry of ``--run-json FILE --lh``.
+
+    It owns the whole lifecycle: one start time, one parse of the run input
+    (the request ID is fixed before the first record), one budget, stdout, the
+    signal handlers, logging and exactly one terminal result. The preflight
+    then dispatches to the LH run or, when the decision table routes the
+    request, to the ordinary one-shot run in the same JSONL stream after an
+    ``lh.routed`` event. A failure before ``lh.enabled`` carries the closed
+    ``{preflight_status, startup_failed}`` in its error details.
+    """
+    started = time.time() if entry is None else entry
+    state: dict[str, LHRequest | None] = {"request": None}
+
+    def dispatch(writer: OneShotWriter, signals: Any) -> OneShotRunResult:
+        from jiuwenswarm.channels.process_cli.machine_entry import run_async
+
+        request = prepare_lh_request(source, lh_argv, writer, entry=started)
+        state["request"] = request
+        request.preflight = routing_decision(source, request, writer)
+        if request.preflight.routes:
+            return run_async(_run_routed(request, writer), signals)
+        if _budget_spent(request.budget):
+            # The preflight used the rest of the budget: no model starts.
+            return _timed_out(writer)
+        return run_async(run_lh_document(source, lh_argv, writer, request=request), signals)
+
+    def annotate(writer: OneShotWriter, result: OneShotRunResult) -> OneShotRunResult:
+        request = state["request"]
+        routed = request is not None and request.preflight is not None and request.preflight.routes
+        if routed or (request is not None and request.enabled) or result.error is None:
+            return result
+        preflight = request.preflight if request is not None else None
+        details = {
+            **dict(result.error.details),
+            "preflight_status": preflight.status if preflight is not None else "not_run",
+            "startup_failed": True,
+        }
+        return replace(result, error=replace(result.error, details=details))
+
+    from jiuwenswarm.channels.process_cli.machine_entry import execute_request
+
+    return execute_request(dispatch, startup_failure=_lh_startup_failure, annotate=annotate)
+
+
+async def run_lh_document(
+    source: str, lh_argv: list[str], writer: OneShotWriter, *, request: LHRequest | None = None
+) -> OneShotRunResult:
+    """Run one prepared request through the long-horizon controller.
+
+    ``request`` is what the outer entry already parsed, budgeted and routed;
+    without one (a direct call) the document is prepared here, with this
+    call's start as the entry time and no routing preflight.
+    """
+    from .cli import _complete_options, arguments_from_namespace, outcome_exit_code, run_controller
+
+    if request is None:
+        # The hard window is process-entry relative, so parsing and reading the
+        # document count as setup rather than free time before the clock starts.
+        request = prepare_lh_request(source, lh_argv, writer, entry=time.time())
+    started = request.entry
+    options, run_input, budget = request.options, request.run_input, request.budget
+    workspace = run_input.workspace
     target = Path(workspace.cwd if workspace and workspace.cwd else os.getcwd()).expanduser().resolve(strict=True)
     options.trial_id = options.trial_id or "1"
     options.task_id = options.task_id or f"run-{writer.request_id}"
@@ -567,7 +828,15 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
         scratch_path = Path(scratch)
         options.workdir = prepare_arena(target, scratch_path)
         baseline = _git(options.workdir, "rev-parse", "HEAD^{tree}").stdout.strip()
-        options.dependency_capture = _capture_hosted_dependencies(options, scratch_path, budget)
+        capture = _capture_hosted_dependencies(options, scratch_path, budget)
+        if isinstance(capture, dict) and request.preflight is not None:
+            # Both verdicts stay on the record: the preflight on the caller's
+            # workspace and the capture on the prepared arena.
+            capture["preflight_status"] = request.preflight.status
+            capture["preflight_reason_code"] = request.preflight.reason_code
+        request.capture = capture
+        # An empty capture authorises nothing; the controller sees no record.
+        options.dependency_capture = None if capture is None or capture.get("status") == "empty" else capture
         options.prompt = run_input.input
         if options.output is None:
             options.output = Path(tempfile.gettempdir()) / "jiuwenswarm-lh" / f"{options.task_id}-{options.trial_id}"
@@ -588,6 +857,7 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
         }
         enabled_payload.update(_clock_payload(budget))
         _event(writer, LH_EVENT_ENABLED, enabled_payload)
+        request.enabled = True
         outcome = await run_controller(options)
         changed: list[str] = []
         verified_tree: str | None = None
@@ -650,6 +920,7 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
             "verified_workspace_tree": verified_tree,
             "apply_error": apply_error,
             "elapsed_seconds": round(time.time() - started, 3),
+            "dependency_capture": dependency_capture_observation(options, request.capture, request.preflight),
         }
         if budget.host_ceiling:
             finished_payload["budget_seconds"] = args.budget_seconds
@@ -725,50 +996,3 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
         ),
         usage=usage,
     )
-
-
-def execute_lh_run_json(source: str, lh_argv: list[str]) -> int:
-    """Run one ``--run-json`` document through the long-horizon controller."""
-    from jiuwenswarm.channels.process_cli.machine_entry import protocol_stdout
-
-    with protocol_stdout() as output:
-        writer = OneShotWriter(output, request_id=str(uuid.uuid4()))
-        try:
-            result = asyncio.run(run_lh_document(source, lh_argv, writer))
-        except MachineInputError as error:
-            writer.request_id = error.request_id or writer.request_id
-            result = OneShotRunResult(
-                sequence=writer.sequence,
-                request_id=writer.request_id,
-                session_id=writer.session_id,
-                status=RunStatus.FAILED,
-                exit_code=2,
-                error=RuntimeErrorInfo(code=error.code, message=str(error), details=error.details),
-            )
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            result = OneShotRunResult(
-                sequence=writer.sequence,
-                request_id=writer.request_id,
-                session_id=writer.session_id,
-                status=RunStatus.CANCELLED,
-                exit_code=130,
-                error=RuntimeErrorInfo(code="CANCELLED", message="Command interrupted."),
-            )
-        except Exception as error:  # noqa: BLE001 - one terminal record per process
-            result = OneShotRunResult(
-                sequence=writer.sequence,
-                request_id=writer.request_id,
-                session_id=writer.session_id,
-                status=RunStatus.FAILED,
-                exit_code=1,
-                error=RuntimeErrorInfo(
-                    code="LH_STARTUP_FAILED", message=f"{type(error).__name__}: {error}"[:2000]
-                ),
-            )
-        if writer.broken:
-            return result.exit_code or 1
-        try:
-            writer.write_result(result)
-        except (OSError, ValueError):
-            return 1
-        return result.exit_code

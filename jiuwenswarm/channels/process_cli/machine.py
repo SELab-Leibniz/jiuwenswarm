@@ -169,6 +169,9 @@ class _MachineRun:
         self.cleanup_errors: list[str] = []
         self.control = control
         self.session_lease: SessionLease | None = None
+        # Absolute wall-clock bound of the cleanup steps, when an outer entry
+        # owns a hard deadline; otherwise each step keeps its fixed timeout.
+        self.cleanup_deadline_unix: float | None = None
 
     def fail(
         self,
@@ -431,10 +434,13 @@ class _MachineRun:
     async def cleanup_step(
         self, name: str, operation: Callable[[], Awaitable[Any]]
     ) -> None:
+        timeout = SHUTDOWN_TIMEOUT_SECONDS
+        if self.cleanup_deadline_unix is not None:
+            timeout = max(0.0, min(timeout, self.cleanup_deadline_unix - time.time()))
         try:
             # Stay in the consuming task: async generator context tokens cannot
             # safely be reset by wait_for's separate task.
-            async with asyncio.timeout(SHUTDOWN_TIMEOUT_SECONDS):
+            async with asyncio.timeout(timeout):
                 await operation()
         except (Exception, asyncio.CancelledError, builtins.SystemExit) as error:
             self.cleanup_errors.append(name)
@@ -515,21 +521,36 @@ async def run_machine(
     *,
     client_factory: Callable[[], InProcessRuntimeClient] = InProcessRuntimeClient,
     control: DuplexController | None = None,
+    deadline_unix: float | None = None,
+    cleanup_deadline_unix: float | None = None,
 ) -> OneShotRunResult:
     """Return the sole outcome only after cancelling/releasing owned resources.
 
     The caller writes it after asyncio's own shutdown, not while Runtime is
     still active. A broken pipe is a failed run whose cleanup still happens.
+
+    ``deadline_unix`` replaces the relative ``timeout_seconds`` when an outer
+    entry already owns the request's budget: the remaining time is measured
+    right before the model starts, and nothing starts once it has passed.
+    ``cleanup_deadline_unix`` bounds every cleanup step by that hard deadline.
     """
     run = _MachineRun(run_input, writer, control=control)
-    deadline = asyncio.timeout(run_input.timeout_seconds)
+    run.cleanup_deadline_unix = cleanup_deadline_unix
+    if deadline_unix is None:
+        deadline = asyncio.timeout(run_input.timeout_seconds)
+    else:
+        remaining = deadline_unix - time.time()
+        deadline = asyncio.timeout_at(asyncio.get_running_loop().time() + remaining)
     try:
         if control is not None:
             control.start()
+        if deadline_unix is not None and deadline_unix <= time.time():
+            # The budget ended before the model could start.
+            raise TimeoutError
         async with deadline:
             await run.execute(client_factory)
     except TimeoutError as error:
-        if deadline.expired():
+        if deadline.expired() or (deadline_unix is not None and deadline_unix <= time.time()):
             run.fail(
                 RuntimeErrorInfo(code="TIMEOUT", message="Command timed out."),
                 status=RunStatus.TIMED_OUT,
@@ -578,7 +599,17 @@ async def run_with_signals(
     writer: OneShotWriter,
     *,
     control: DuplexController | None = None,
+    deadline_unix: float | None = None,
+    cleanup_deadline_unix: float | None = None,
 ) -> OneShotRunResult:
     """Route OS termination to the same bounded cancellation/cleanup path."""
     with command_signals() as signals:
-        return await signals.run(run_machine(run_input, writer, control=control))
+        return await signals.run(
+            run_machine(
+                run_input,
+                writer,
+                control=control,
+                deadline_unix=deadline_unix,
+                cleanup_deadline_unix=cleanup_deadline_unix,
+            )
+        )
