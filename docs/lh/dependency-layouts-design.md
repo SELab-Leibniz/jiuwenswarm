@@ -16,8 +16,11 @@ lock 校验（`tracked-lock`）。
 R1. **开关。** `--dependency-parity verifier` 只在 hosted suite 下生效（与捕获本身的生效条件相同），默认 `lock` 行为不变。捕获记录与
     manifest 的 `basis` 为 `image-tree`，布局标签为 `image-tree`；`lh.finished.dependency_capture` 的 `basis` 报告实际的 basis。
 R2. **捕获条件。** 不看布局与 lock（单根、多根、workspace、pnpm、npm、yarn、lock 入库与否、多个独立根都可以），只要求每个外层
-    `node_modules`：是真实目录且其上各级都是真实目录、其下没有入库文件、被入库 `.gitignore` 规则忽略；复制会放置的每个路径都按候选的规则被
-    忽略且规则来源入库（P6，批量 check-ignore）。其余照旧：移出工作区、逐文件 sha256 写入 manifest、只读封存；manifest 不记录 lock 标识、
+    `node_modules`：是真实目录且其上各级都是真实目录、其下没有入库文件、复制会放置的每个文件和链接都按入库 `.gitignore` 规则被忽略且规则
+    来源入库（P6，批量 check-ignore）。目录（包括根本身）不必被忽略：`git status` 从不列出目录本身，只列出其中未被忽略的文件，delivered 补丁
+    因此只会带上未被忽略的文件和链接。eicrud 的 `/node_modules` 与 `**/node_modules/**` 正是这种情形：`cli/node_modules` 这个路径本身不被
+    命中，而其下的一切都被命中，verifier 看到的与「根被忽略」相同。只忽略了一部分文件时照旧拒绝（`entry_not_ignored`）。交接侧同样不在复制前
+    询问根本身，复制后按同一规则（只看文件和链接）复查。其余照旧：移出工作区、逐文件 sha256 写入 manifest、只读封存；manifest 不记录 lock 标识、
     预期条目和依赖边。
 R3. **链接。** 根内的相对链接照原样，须真实解析在工作区之内。指向工作区内的绝对链接（如 eicrud 的
     `cli/node_modules/@eicrud/shared -> /app/shared`）在 manifest 中记录原目标（`original_target`），并改写为指向同一位置的相对链接：
@@ -32,12 +35,15 @@ R4. **不适用的规则。** P1、P3、bin 规范化、夹具与遮蔽等 lock 
     镜像的树）；P5 中「候选初始根位于捕获查找路径上即拒绝交接」及其命令查找建模（40 跳上限、两种读法）；规则 A 的资格证明。
 R5. **保留的保证。** C1（manifest 摘要绑定、交接状态表、失败时拒绝整个检查集合）、guard 在检查之间的复原（包括改写的链接与 `outside`
     链接）、P6（捕获侧与验证交接后按候选规则复查）、writer 副本的删除与 G1，以及外层根在检查之间的复原与验收资格。
-R6. **预检路由。** 该模式下能捕获即 `supported`（布局 `image-tree`），不路由；只有确实拿不到时（根不是真实目录、根下有入库文件、根未被忽略或
-    规则来源不合法、链接越界、读取失败或超出上限）按原决策表处理，其中只有「仅根本身未被忽略」（`root_not_ignored`）路由。
+R6. **预检路由。** 该模式下能捕获即 `supported`（布局 `image-tree`），不路由；只有确实拿不到时（根不是真实目录、根下有入库文件、有文件或
+    链接未被忽略或规则来源不合法、链接越界、读取失败或超出上限）按原决策表处理。该模式不询问根本身，因此不会出现 `root_not_ignored`：未被忽略
+    的文件记 `entry_not_ignored`，不路由，保持 LH。
 R7. **验证。** 用例 `tests/lh/test_dependency_parity.py`：meriyah（lock 未入库）、katex（yarn.lock 与 npm 安装的树）、delegation（两个独立根）
     的捕获与交接；eicrud 形态的改写链接在验证检出与 writer 中都到达检出自己的（打过补丁的）源码；工作区外的绝对链接保持原样并有警告；候选
     提交自己的 `node_modules` 时照常交接；检查改动改写链接或 `outside` 链接后在下一条检查前复原；反例：只有根本身未被忽略、整棵树未被忽略、
-    根下有入库文件、根是链接、相对链接越界、改写后越界。默认 basis 不变（`test_the_lock_basis_stays_the_default`）。变异脚本
+    根下有入库文件、根是链接、相对链接越界、改写后越界；正例另有只忽略根下内容（`node_modules/**`）、只忽略文件而不忽略目录、eicrud 的
+    `**/node_modules/**` 加 arena 拷贝。默认 basis 不变（`test_the_lock_basis_stays_the_default`）。run_json 把调用方工作区作为
+    `image_root` 交给 arena 的捕获（`test_the_hosted_arena_is_captured_knowing_the_caller_s_workspace`）。变异脚本
     `lh-review/probes/mutations-deps93-parity.sh`（14 个变异，锚点缺失即中止）。
 
 ## rev 11 相对 rev 10 的变化：实现反馈（第 11 轮复审后修订，待复审）

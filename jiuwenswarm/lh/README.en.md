@@ -613,8 +613,9 @@ exits nonzero.
 - `--dependency-parity verifier` (hosted suite only) hands the checks the
   dependency tree the task image installed, byte for byte and in place, as the
   verifier runs the delivered patch against it: whatever the layout or lock, each
-  outer `node_modules` must only be a real directory holding no tracked file and
-  ignored by the tracked rules; an absolute link into the workspace (or into the
+  outer `node_modules` must only be a real directory holding no tracked file whose
+  every file and link is ignored by the tracked rules (the directory itself need
+  not be, as `git status` never lists it: `**/node_modules/**`); an absolute link into the workspace (or into the
   caller's workspace the arena was copied from) becomes the relative link to the
   same place in the checkout, one outside it (or into the caller's `.git` or
   `.pact`) is kept with a warning, and the candidate's own `node_modules` does not stop the
