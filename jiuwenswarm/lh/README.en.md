@@ -121,6 +121,40 @@ The block appears only after successful verification and is never inferred from
 present. Partial candidates keep a null `verified_workspace_tree` and are not
 marked accepted; a failed, timed-out or cancelled verification omits the block.
 
+Publication delivers a tree derived from the candidate, not the candidate
+itself. A Worker is told to put a new regression check in a new `lh_checks/`
+directory in the owning package and to give every test target, script or
+package name it adds for it the `lh_` prefix; Core runs such a check only while
+its files are in the candidate tree, so the candidate keeps them. Only this
+controller's guidance names a directory `lh_checks`, so it is the ownership
+mark: every `lh_checks` directory (at any depth) the candidate adds that holds
+no S0 path is withheld, all of them at once. A Core registration of the files
+is extra evidence (`registered_check_files`), and its absence keeps nothing; a
+plain `checks` directory is never withheld. Manifest entries the candidate
+inserted for them -- an `lh_`-named Cargo `[[test]]`, `[[bench]]` or
+`[[example]]` table whose `path` is a withheld file, an `lh_`-prefixed script of
+the top-level `package.json` `scripts` -- are removed only when that leaves the
+file byte for byte the S0 file, keeping the candidate's file mode. Everything
+is published as it is, with the reason recorded, when the original task names
+`lh_checks` or the base name of a file in it, an S0 file was moved into the
+directory, the directory holds its own module manifest (`go.mod`,
+`Cargo.toml`, `package.json`, `pyproject.toml`, `setup.py`, `setup.cfg`), a
+manifest cannot be restored byte for byte, a command that is not the
+controller's own (a supplied check, the caller's `--verify`) contains any
+`lh_` text, any file of the tree to publish (documentation included, changed
+or not) still refers to a withheld file by path, directory name, Go import path
+(from the nearest `go.mod`, subpackages included), Cargo target name or package
+script name, a symlink resolves through it, or no task change would be left. The
+`publication` block then adds `delivered_tree`, `withheld_check_files`,
+`restored_check_registrations` and `registered_check_files` when files are
+withheld; otherwise `kept_check_directories`, `kept_check_reason` and
+optionally `kept_check_reference`, with the reason `caller_holds_candidate` when
+the caller already holds the full candidate. Any failure of the derivation
+other than the publication deadline publishes the sealed patch and records
+`strip_fallback` under the reason of that name. `has_task_changes` describes
+the tree the caller holds, `selected_tree` remains Core's candidate tree, and
+these keys are cleared before each publication.
+
 When the controller ends with an internal failure and the only sealed candidate
 it can export is the unchanged S0, there is nothing to deliver:
 `outcome.candidate_available` is false, publication is not attempted and

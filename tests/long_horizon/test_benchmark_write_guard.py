@@ -67,8 +67,8 @@ class PublicWritePolicyTests(unittest.TestCase):
                     reserved_file.chmod(0o600)
                     reserved_file.write_text("retained reserved-name violation\n")
                     source.write_text("candidate source\n")
-                    (workspace / "checks").mkdir()
-                    (workspace / "checks/new.py").write_text("candidate check\n")
+                    (workspace / "lh_checks").mkdir()
+                    (workspace / "lh_checks/new.py").write_text("candidate check\n")
                     extra.chmod(before | 0o200)  # Trusted-controller tamper on non-root hosts.
                     extra.write_text("retained content violation\n")
                 finally:
@@ -83,13 +83,13 @@ class PublicWritePolicyTests(unittest.TestCase):
             self.assertEqual(extra.stat().st_mode, before)
             self.assertEqual(extra.read_text(), "retained content violation\n")
             self.assertEqual(source.read_text(), "candidate source\n")
-            self.assertEqual((workspace / "checks/new.py").read_text(), "candidate check\n")
+            self.assertEqual((workspace / "lh_checks/new.py").read_text(), "candidate check\n")
 
     def test_inventory_uses_only_public_tracked_baseline_files(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
             names = ("source.py", "src/feature.test-d.ts", "testdata/examples.go",
-                     "tests/original.py", "sample_test.go", "checks/regression.py")
+                     "tests/original.py", "sample_test.go", "lh_checks/regression.py")
             for name in names:
                 path = source / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -130,7 +130,7 @@ class PublicWritePolicyTests(unittest.TestCase):
     def test_public_directory_roots_do_not_reserve_new_checks_or_source(self):
         self.assertEqual(public_test_directories((
             "src/feature.test-d.ts", "sample_test.go", "checkers/testdata/existing/positive.go",
-            "tests/fixtures/original.py", "other/TESTS/unit.py", "checks/regression.py",
+            "tests/fixtures/original.py", "other/TESTS/unit.py", "lh_checks/regression.py",
         )), ("checkers/testdata", "other/TESTS", "tests"))
 
     def test_unsupported_host_does_not_modify_workspace(self):
@@ -191,8 +191,8 @@ for action in (lambda: target.write_text("bad"), lambda: target.unlink(),
         blocked.append(False)
 replacement.unlink()
 (root / "source.py").write_text("after\\n")
-(root / "checks").mkdir()
-(root / "checks/new.py").write_text("new check\\n")
+(root / "lh_checks").mkdir()
+(root / "lh_checks/new.py").write_text("new check\\n")
 print(json.dumps(blocked))
 '''
         environment = self.guard.environment(dict(os.environ, CONTROL_WORKSPACE=str(self.workspace)))
@@ -209,7 +209,7 @@ print(json.dumps(blocked))
         self.assertEqual(self.test.read_text(), "original\n")
         self.assertEqual(self.test.stat().st_mode, mode)
         self.assertEqual((self.workspace / "source.py").read_text(), "after\n")
-        self.assertEqual((self.workspace / "checks/new.py").stat().st_uid, 0)
+        self.assertEqual((self.workspace / "lh_checks/new.py").stat().st_uid, 0)
         self.assertFalse(any((self.workspace / name).exists() for name in reserved_names()))
         self.assertIs(self.guard.finish(), receipt)
 
@@ -258,8 +258,8 @@ for action in (lambda: (r / "checkers/testdata/new-checker").mkdir(),
         blocked.append(False)
 replacement.rmdir()
 (r / "source.py").write_text("after\\n")
-(r / "checks").mkdir()
-(r / "checks/new_case_test.go").write_text("new check\\n")
+(r / "lh_checks").mkdir()
+(r / "lh_checks/new_case_test.go").write_text("new check\\n")
 print(json.dumps(blocked))
 '''
         result = subprocess.run([*self.guard.command_prefix, sys.executable, "-c", script],
@@ -276,7 +276,7 @@ print(json.dumps(blocked))
         self.assertEqual(receipt["protected_public_directories"], ["checkers/testdata", "tests"])
         self.assertFalse((fixtures.parent / "new-checker").exists())
         self.assertEqual((fixtures / "positive.go").read_text(), "public baseline\n")
-        self.assertTrue((self.workspace / "checks/new_case_test.go").is_file())
+        self.assertTrue((self.workspace / "lh_checks/new_case_test.go").is_file())
         for path, identity in before.items():
             self.assertEqual((path.stat().st_uid, path.stat().st_gid, path.stat().st_mode), identity)
 
@@ -348,7 +348,7 @@ import json, sys
 from pathlib import Path
 request = json.load(sys.stdin)
 r = Path(request["workspace"]["cwd"])
-assert "read-only" in request["input"] and "checks/" in request["input"]
+assert "read-only" in request["input"] and "lh_checks/" in request["input"]
 try:
     (r / "tests/untracked.txt").write_text("tampered")
 except PermissionError:
@@ -356,8 +356,8 @@ except PermissionError:
 else:
     raise AssertionError("public file remained writable")
 (r / "source.py").write_text("candidate source\\n")
-(r / "checks").mkdir()
-(r / "checks/regression.py").write_text("candidate check\\n")
+(r / "lh_checks").mkdir()
+(r / "lh_checks/regression.py").write_text("candidate check\\n")
 print(json.dumps(dict(schema_version="0.1", type="result", sequence=0,
     request_id=request["request_id"], session_id="guard-control", status="completed",
     exit_code=0, output="done", error=None, usage={})))
@@ -382,7 +382,7 @@ print(json.dumps(dict(schema_version="0.1", type="result", sequence=0,
         self.assertEqual(receipt["protected_file_count"], 3)
         self.assertEqual(extra.read_text(), "untracked public fixture\n")
         self.assertEqual((self.workspace / "source.py").read_text(), "candidate source\n")
-        self.assertEqual((self.workspace / "checks/regression.py").read_text(), "candidate check\n")
+        self.assertEqual((self.workspace / "lh_checks/regression.py").read_text(), "candidate check\n")
 
     def test_public_directory_alias_fails_closed(self):
         alias = self.workspace / "other"

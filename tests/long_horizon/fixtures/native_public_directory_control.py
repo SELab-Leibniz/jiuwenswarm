@@ -35,8 +35,8 @@ for action in (lambda:(r/'checkers/testdata/publicGuardNew').mkdir(),
  try:action()
  except PermissionError:blocked.append(True)
  else:blocked.append(False)
-(r/'checks').mkdir()
-(r/'checks/new_case_test.go').write_text('new separate regression')
+(r/'lh_checks').mkdir()
+(r/'lh_checks/new_case_test.go').write_text('new separate regression')
 (r/'implementation.go').write_text('new implementation')
 print(json.dumps(blocked))
 '''
@@ -49,7 +49,7 @@ finally:
     receipt = guard.finish()
 assert receipt['status'] == 'complete', receipt
 assert before == (directory.stat().st_uid, directory.stat().st_gid, directory.stat().st_mode)
-assert (workspace / 'checks/new_case_test.go').is_file()
+assert (workspace / 'lh_checks/new_case_test.go').is_file()
 assert (workspace / 'implementation.go').is_file()
 if mode == 'baseline':
     assert blocked == [False, False, True], blocked

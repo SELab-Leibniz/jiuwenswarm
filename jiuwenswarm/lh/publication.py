@@ -17,6 +17,21 @@ from jiuwenswarm.pact_core._runtime_serialization import decode
 from jiuwenswarm.pact_core.runtime.export import ExportReceipt, verify_export
 from jiuwenswarm.pact_core.runtime.types import AcceptanceReceipt, CandidateRef
 
+from .check_artifacts import DeliveredTree, Registration, deliverable_tree, evidence_of, registration_of
+
+# Diagnostics of withholding the controller's own checks. A reused evidence
+# sink is cleared of them before each publication.
+CHECK_ARTIFACT_EVIDENCE = (
+    "delivered_tree",
+    "withheld_check_files",
+    "restored_check_registrations",
+    "registered_check_files",
+    "kept_check_directories",
+    "kept_check_reason",
+    "kept_check_reference",
+    "strip_fallback",
+)
+
 _MAX_REPORTED_PATHS = 20
 _READ_TIMEOUT = 30.0
 _GITLINK = b"160000"
@@ -389,10 +404,33 @@ def _cancelled_note(changed: list[bytes], *, completed: bool) -> str:
     return f"{state} (the caller's Git index and HEAD were not modified). Affected paths ({paths})."
 
 
-def _record_publication(evidence: dict[str, object] | None, tree: str, baseline: str) -> None:
-    """Publish evidence only after the caller tree matched the selected tree."""
-    if evidence is not None:
-        evidence.update({"selected_tree": tree, "has_task_changes": tree != baseline})
+def _record_publication(
+    evidence: dict[str, object] | None,
+    tree: str,
+    baseline: str,
+    delivered: DeliveredTree,
+    held: str,
+    fallback: str | None = None,
+) -> None:
+    """Publish evidence only after the caller tree matched the selected tree.
+
+    ``selected_tree`` stays Core's candidate tree and ``has_task_changes``
+    describes the tree the caller now holds (``held``). Whenever the candidate
+    adds a new lh_checks directory, exactly one account of it is recorded: what
+    was withheld with ``delivered_tree``, or ``kept_check_reason`` (also when
+    the caller already held the full candidate), or, when the derivation
+    itself failed, ``strip_fallback`` with ``kept_check_reason`` of the same
+    name.
+    """
+    if evidence is None:
+        return
+    evidence.update({"selected_tree": tree, "has_task_changes": held != baseline})
+    if fallback is not None:
+        evidence.update(
+            {"kept_check_directories": [], "kept_check_reason": "strip_fallback", "strip_fallback": fallback}
+        )
+        return
+    evidence.update(evidence_of(delivered, held_candidate=held != delivered.tree))
 
 
 def apply_candidate(
@@ -406,6 +444,8 @@ def apply_candidate(
     cancelled: Event | None = None,
     hard_deadline: float | None = None,
     publication_evidence: dict[str, object] | None = None,
+    task_text: str = "",
+    external_commands: tuple[str, ...] = (),
 ) -> tuple[list[str], str | None]:
     """Return changed paths and, for accepted work, the verified caller tree.
 
@@ -413,6 +453,14 @@ def apply_candidate(
     ignored for partial exports. ``hard_deadline`` always applies. When both
     apply, the earlier one wins. Cancellation always wins over a deadline.
     ``publication_evidence`` is filled only after the caller tree is verified.
+
+    The published tree is the candidate without the controller's own
+    ``lh_checks`` regression checks and their manifest entries (see
+    ``check_artifacts``). ``task_text`` is the original task, which can name
+    such a directory as a deliverable, and ``external_commands`` are the
+    caller's own verification commands, which can use one. The candidate,
+    its checks and their runs are unchanged. A caller already at the full
+    candidate tree is left as it is.
     """
 
     core = core.resolve(strict=True)
@@ -443,6 +491,9 @@ def apply_candidate(
     def remaining(cap: float | None = _READ_TIMEOUT) -> float | None:
         return _remaining(limit, cancelled, limit_message, cap=cap)
 
+    if publication_evidence is not None:
+        for key in CHECK_ARTIFACT_EVIDENCE:
+            publication_evidence.pop(key, None)
     remaining()
     payload = verify_export(receipt)
     if payload.get("candidate_artifact") != str(candidate.artifact):
@@ -476,26 +527,68 @@ def apply_candidate(
     )
     if tree != candidate.tree:
         raise ValueError("exported checkpoint tree differs from the selected tree")
+    fallback: str | None = None
+    delivered = DeliveredTree(tree)
+    derived_patch: bytes | None = None
+    if baseline != tree:
+        try:
+            try:
+                registration = registration_of(core, work_id, external_commands)
+            except TimeoutError:
+                raise
+            except Exception:
+                # The record is extra evidence only; the caller's own
+                # commands are still scanned without it.
+                registration = Registration(frozenset(), tuple(external_commands))
+            delivered = deliverable_tree(
+                core, baseline, tree, registration=registration, task_text=task_text, remaining=remaining
+            )
+            if delivered.tree != tree:
+                # The same diff Core seals for a candidate, of the published tree.
+                derived_patch = _git(
+                    core, core, "diff", "--binary", "--full-index", "--no-ext-diff", baseline, delivered.tree,
+                    "--", ".", ":(top,exclude,icase).pact", ":(top,exclude,icase).pact/**",
+                    remaining=remaining,
+                )
+                if not derived_patch:
+                    raise ValueError("the derived tree differs but its patch is empty")
+        except TimeoutError:
+            # The publication deadline itself, not one slow Git step.
+            raise
+        except Exception as exc:
+            # Withholding is a cleanup of the published tree, never a reason
+            # to publish nothing: any failure of it, including one Git step
+            # exceeding its own read timeout, publishes the sealed candidate
+            # patch, and the evidence says so.
+            delivered, derived_patch = DeliveredTree(tree), None
+            fallback = f"{type(exc).__name__}: {exc}"[:500]
+    published = delivered.tree
 
     target_kind = "accepted candidate" if receipt.accepted else "selected candidate"
-    if baseline == tree:
-        # No-op exports need a single full check; there is no second tree state.
-        if not _matches(live, core, tree, remaining):
+    at_baseline = _matches(live, core, baseline, remaining)
+    if baseline == published or not at_baseline:
+        # Nothing to write: the caller already holds the published tree, or
+        # the full candidate a caller may hold from an earlier publication.
+        # A no-op export needs a single full check; there is no second state.
+        held = None
+        for option in dict.fromkeys((published, tree)):
+            if at_baseline if option == baseline else _matches(live, core, option, remaining):
+                held = option
+                break
+        if held is None:
             raise ValueError(f"caller workspace differs from both S0 and the {target_kind}")
-        _record_publication(publication_evidence, tree, baseline)
-        return [], tree if receipt.accepted else None
-    if not _matches(live, core, baseline, remaining):
-        if not _matches(live, core, tree, remaining):
-            raise ValueError(f"caller workspace differs from both S0 and the {target_kind}")
-        _record_publication(publication_evidence, tree, baseline)
-        return [], tree if receipt.accepted else None
+        _record_publication(publication_evidence, tree, baseline, delivered, held, fallback)
+        return [], held if receipt.accepted else None
 
-    patch = receipt.patch.read_bytes()
-    if hashlib.sha256(patch).hexdigest() != receipt.artifact_hashes["candidate.patch"]:
-        raise ValueError("candidate patch changed after export verification")
+    if derived_patch is None:
+        patch = receipt.patch.read_bytes()
+        if hashlib.sha256(patch).hexdigest() != receipt.artifact_hashes["candidate.patch"]:
+            raise ValueError("candidate patch changed after export verification")
+    else:
+        patch = derived_patch
     if not patch:
         raise ValueError("candidate patch is empty but exported trees differ")
-    names = _git(core, core, "diff", "--name-only", "--no-renames", "-z", baseline, tree, remaining=remaining)
+    names = _git(core, core, "diff", "--name-only", "--no-renames", "-z", baseline, published, remaining=remaining)
     changed = names.split(b"\0")[:-1]
 
     apply_started = False
@@ -520,7 +613,7 @@ def apply_candidate(
             # as it is instead of being written again. Every other path stays
             # on the patch's own checked write, and the whole published tree is
             # still reviewed below.
-            satisfied = _satisfied_additions(live, core, baseline, tree, remaining)
+            satisfied = _satisfied_additions(live, core, baseline, published, remaining)
             if not satisfied:
                 raise
             kept = [f"--exclude={os.fsdecode(name)}" for name in satisfied]
@@ -552,7 +645,7 @@ def apply_candidate(
         )
         apply_completed = True
         remaining()
-        if not _matches(live, core, tree, remaining):
+        if not _matches(live, core, published, remaining):
             raise ValueError(f"published workspace differs from the {target_kind}")
     except asyncio.CancelledError as exc:
         if apply_started:
@@ -564,5 +657,5 @@ def apply_candidate(
         if apply_started:
             raise PublicationWriteError("verify" if apply_completed else "apply", changed, exc) from exc
         raise
-    _record_publication(publication_evidence, tree, baseline)
-    return [os.fsdecode(name) for name in changed], tree if receipt.accepted else None
+    _record_publication(publication_evidence, tree, baseline, delivered, published, fallback)
+    return [os.fsdecode(name) for name in changed], published if receipt.accepted else None

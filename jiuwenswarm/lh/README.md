@@ -143,6 +143,24 @@ accepted 发布时钟，partial 发布不受该 JSON 时钟的 hard 约束，控
 `applied_files` 推断任务是否有改动——幂等候选可能已经存在，因而返回空的 changed 路径但仍有任务改动。
 partial 候选的 `verified_workspace_tree` 仍为 `null`，也不会被标记为已验收；核对失败、超时或取消时整键省略。
 
+发布的是由候选派生的树，而不是候选本身。Worker 被要求把新增回归检查放进所属包内新建的 `lh_checks/` 目录，
+并为它新增的测试目标、脚本或包名加 `lh_` 前缀；Core 只在这些文件位于候选树中时才运行检查，所以候选保留
+它们。`lh_checks` 只由本控制器的提示产生，因此作为所有权标记：候选新增、S0 中没有任何路径的 `lh_checks`
+目录（任意深度）全部不发布，全有或全无；Core 对这些文件的登记只作附加证据（`registered_check_files`），缺失
+不阻止剥离；普通 `checks` 目录不再剥离。构建清单中候选为它们新增的登记——`lh_` 名且 `path` 指向被剥文件的
+Cargo `[[test]]`/`[[bench]]`/`[[example]]` 整表、顶层 `scripts` 中 `lh_` 前缀的 `package.json` script——只在
+去掉后与 S0 逐字节相同时恢复为 S0（保留候选的文件模式）。以下任一情况整体照常发布并记录原因：原始任务出现
+`lh_checks` 或目录中某文件的文件名、S0 文件被移入该目录、目录内含独立模块清单（`go.mod`、`Cargo.toml`、
+`package.json`、`pyproject.toml`、`setup.py`、`setup.cfg`）、清单无法逐字节恢复、supplied 检查命令或调用方的
+`--verify` 等非本控制器命令中出现任何 `lh_` 字样，或者待发布整棵树的任一文件（含文档，无论是否改动）仍以路径、
+目录名、Go 导入路径（取最近的 `go.mod`，含子包）、Cargo 测试目标名或 package 脚本名引用它、某个符号链接的
+解析路径经过它，或剥离后不再有任何任务改动。剥离时
+`publication` 增加 `delivered_tree`、`withheld_check_files`、`restored_check_registrations` 与
+`registered_check_files`；保留时增加 `kept_check_directories`、`kept_check_reason` 与可选的
+`kept_check_reference`，调用方已持有完整候选时原因为 `caller_holds_candidate`；派生过程的任何异常（发布截止的
+`TimeoutError` 除外）都改为发布原补丁并记录 `strip_fallback`，原因同名。`has_task_changes` 描述调用方实际
+持有的树，`selected_tree` 仍是 Core 的候选树；每次发布前先清除这些键。
+
 控制器以内部失败结束，且能导出的唯一封存候选与 S0 完全相同时，没有可交付的改动：`outcome.candidate_available`
 为 false，不执行发布，`publication` 整键省略，退出码仍为 3，`selection.json` 的 `export_status` 为
 `exported_without_task_changes`。已封存且不同于 S0 的候选在失败停止时照常发布；非失败停止的行为不变。

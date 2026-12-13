@@ -48,7 +48,7 @@ from .dependency_environment import (
     unsupported_dependency_layout,
 )
 from .partial_review_feedback import sanitize_projection
-from .publication import apply_candidate, caller_tracked, git_env
+from .publication import CHECK_ARTIFACT_EVIDENCE, apply_candidate, caller_tracked, git_env
 from .public_review import sanitize_review_diagnostics
 from .runtime_error_diagnostics import sanitize_runtime_error_category
 
@@ -603,6 +603,14 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
                     "deadline": budget.publication_deadline_unix,
                     "cancelled": cancelled,
                     "publication_evidence": publication_evidence,
+                    # The original task decides whether an lh_checks directory is a
+                    # deliverable or the controller's own regression check.
+                    "task_text": options.prompt or "",
+                    # The caller's own verification can run a file the
+                    # controller would otherwise withhold.
+                    "external_commands": tuple(
+                        command for command in (args.verify_command,) if isinstance(command, str) and command
+                    ),
                 }
                 if budget.hard_deadline_unix is not None:
                     apply_kwargs["hard_deadline"] = budget.hard_deadline_unix
@@ -666,6 +674,12 @@ async def run_lh_document(source: str, lh_argv: list[str], writer: OneShotWriter
                 "selected_tree": publication_evidence["selected_tree"],
                 "has_task_changes": publication_evidence["has_task_changes"],
             }
+            # Present only when the candidate adds a new lh_checks directory:
+            # what publication withheld and the verified tree, or why it kept
+            # everything, or the failure that made it publish the candidate.
+            for key in CHECK_ARTIFACT_EVIDENCE:
+                if key in publication_evidence:
+                    finished_payload["publication"][key] = publication_evidence[key]
         # Explicit whitelist projection: never forward the controller's
         # free-form detail/notes. The old payload keeps exactly its prior keys
         # when no mandatory public review was closed.

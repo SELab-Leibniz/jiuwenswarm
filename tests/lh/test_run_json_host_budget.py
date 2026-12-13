@@ -134,7 +134,8 @@ def _partial_outcome(tmp_path: Path) -> BenchmarkOutcome:
 
 def _fake_apply(applied: dict, evidence: dict | None = None):
     def apply(selection, live, core, baseline, *, work_id, deadline, cancelled=None,
-              hard_deadline=None, publication_evidence=None):
+              hard_deadline=None, publication_evidence=None, task_text="",
+              external_commands=()):
         applied.update(
             selection=selection, live=live, core=core, baseline=baseline, work_id=work_id,
             deadline=deadline, hard_deadline=hard_deadline,

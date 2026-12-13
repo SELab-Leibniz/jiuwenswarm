@@ -72,7 +72,7 @@ class Fixture(BaseHTTPRequestHandler):
                      ("bash", {"command": "mkdir -p .pact/checks"})]
         elif number == 3:
             calls = [("write_file", {"file_path": str(workspace / "source.py"), "content": "value = 2\n"}),
-                     ("bash", {"command": "mkdir -p checks; printf 'assert True\\n' > checks/new_check.py"})]
+                     ("bash", {"command": "mkdir -p lh_checks; printf 'assert True\\n' > lh_checks/new_check.py"})]
         else:
             calls = []
         delta = {"role": "assistant"}
@@ -159,7 +159,7 @@ for label,readonly in [("mutable-1",False),("readonly",True),("mutable-2",False)
     assert (workspace/"tests/original.py").read_text()=="# original public test\n"
     if not readonly:
         assert (workspace/"source.py").read_text()=="value = 2\n"
-        assert (workspace/"checks/new_check.py").read_text()=="assert True\n"
+        assert (workspace/"lh_checks/new_check.py").read_text()=="assert True\n"
         assert metadata["native_write_guard"]["status"]=="complete"
         assert metadata["native_write_guard"]["protected_directory_entries_unchanged"]
         assert not (workspace/"tests/new_case.py").exists()

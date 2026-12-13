@@ -43,3 +43,19 @@ def test_unavailable_is_not_reported_only_because_head_is_detached():
 
     assert "If primary branch evidence is explicitly required and unavailable, report unavailable" not in text
     assert "Do not report unavailable solely because HEAD is detached" in text
+
+
+def test_the_goal_contract_does_not_turn_process_instructions_into_criteria():
+    # "Inspect the source first" and "compare the outputs yourself afterwards"
+    # describe how the worker works; no check of the delivered repository can
+    # observe them, and as criteria they stopped every run that kept them.
+    from jiuwenswarm.long_horizon.clarification.prompts import pact_goal_contract_instructions
+
+    text = pact_goal_contract_instructions()
+
+    assert "Preserve explicitly requested before-edit investigation" not in text
+    assert "Do not turn instructions about how the work is carried out into acceptance criteria" in text
+    # What the delivered work itself shows stays a criterion.
+    assert "tests or documentation the user asks to add or update" in text
+    assert "requested Git delivery state such as committed changes" in text
+    assert "still reaches every worker unchanged" in text

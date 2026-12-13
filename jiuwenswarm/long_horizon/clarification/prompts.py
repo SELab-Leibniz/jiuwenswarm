@@ -149,8 +149,12 @@ Separate independently implementable behavior families into distinct criteria: a
 mission, never partially by several missions. Preserve explicit delivery obligations and restrictions on the final
 artifact even when a long feature specification follows them. Do not silently replace artifact delivery with code
 changes or tests. A type wrapper preserving existing behavior does not require new unsupported underlying behavior.
-Preserve explicitly requested before-edit investigation and after-edit verification as process obligations; these are
-observable through public execution evidence. Do not add a blanket "existing behavior is unchanged unless opted in"
+Do not turn instructions about how the work is carried out into acceptance criteria when they leave no trace in the
+delivered work: investigating or reading code before editing, or verifying, comparing or testing results after editing
+describe the worker's process, and no check of the delivered repository can observe them. Keep every obligation the
+delivered work itself must show: tests or documentation the user asks to add or update, restrictions on the final
+artifact, and requested Git delivery state such as committed changes. The requirement itself, with the process
+instructions, still reaches every worker unchanged. Do not add a blanket "existing behavior is unchanged unless opted in"
 promise when the user explicitly requests new behavior enabled by default.
 Do not add repository implementation details, file names, functions, missions, test commands, hidden grader details, or
 requirements inferred only from repository conventions. Use an empty non_goals array when none are stated or clearly

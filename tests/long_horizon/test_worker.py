@@ -833,17 +833,19 @@ class BenchmarkPromptGuidanceTests(unittest.TestCase):
     REQUEST = "Implement a public feature.\nTASK-CONTENT λ {} %s " + chr(92) + "relative\n"
     SOURCE = PurePosixPath("/example/source")
     CANDIDATE = PurePosixPath("/example/candidate")
+    # The benchmark cells name the lh_checks/ directory publication withholds
+    # (jiuwenswarm.lh.check_artifacts); the other cells are the reviewed baseline.
     FROZEN = {
         (False, False, False): "b3754d5f7b88d9c56dc1d0167b5117ed7e4bd400c64fc9064babf3eda584c865",
         (False, False, True): "d8c0c29ad6eb9043656c9a62d508f79699fc90f808445a54187c643280398c21",
         (False, True, False): "b3754d5f7b88d9c56dc1d0167b5117ed7e4bd400c64fc9064babf3eda584c865",
         (False, True, True): "d8c0c29ad6eb9043656c9a62d508f79699fc90f808445a54187c643280398c21",
-        (True, False, True): "11c99a25984fd92284a83a5f2debac20f9f42430bee072af2fe58e283cffe01f",
-        (True, True, True): "202c8ceb3ad8862df5e9100295746be3ef997d44e16531702f8c75a97808d6cc",
+        (True, False, True): "e97973af029dcde7001975047efcf96270cf4ef8e782767dc78b255611a698da",
+        (True, True, True): "ae4b099e54e76b89e5e51e6fd237effdd3dd52c26a5df55575b648d3eb7224b4",
     }
     FROZEN_WRITABLE_BASELINE = {
-        (True, False, False): "bb0ac85f8ec8a08b0b289d1fd415d7a959b022f3588d86501374fdc1f8ec75b0",
-        (True, True, False): "0ded0016bf399b06e9a383b6035ecd9b555c5c3fc74237c5c8271298c9afbbdc",
+        (True, False, False): "f177a0fe28ba28de597cb302631b42864cfbe13b996375cfe9d4ea466466eadc",
+        (True, True, False): "d185be579905b660ba8d099d49fe579c5a733d69ca6aa5756c2445e5d8d3ed12",
     }
 
     def prompt(self, benchmark: bool, guarded: bool, read_only: bool) -> str:
@@ -924,6 +926,33 @@ class BenchmarkPromptGuidanceTests(unittest.TestCase):
         ):
             with self.subTest(stale=stale):
                 self.assertNotIn(stale, guidance)
+
+    def test_regression_checks_go_to_lh_checks_with_lh_names_and_no_repository_writes(self):
+        guidance = " ".join(_PUBLIC_REGRESSION_CHECK_GUIDANCE.split())
+        for clause in (
+            "put it in a new lh_checks/ directory in the owning package",
+            "use another permitted new lh_checks/ directory",
+            "lh_checks/ is only for these public regression checks of your own: a test or any other "
+            "file the task or user asks you to deliver goes where the task names it or the project's "
+            "conventions put it, never in lh_checks/, because lh_checks/ is not delivered.",
+            "Give every test target, script or package name you add for these checks the lh_ prefix, "
+            "for example a Cargo [[test]] named lh_coredump or a package.json script lh_spill, and never "
+            "reuse the name of an existing or common test target.",
+            "A check must not write files inside the repository or move a tool's cache: put build output "
+            "and caches in a temporary directory, for example GOCACHE and GOTMPDIR set to t.TempDir() for "
+            "a Go build.",
+        ):
+            with self.subTest(clause=clause):
+                self.assertEqual(guidance.count(clause), 1)
+        self.assertNotIn("new checks/ directory", guidance)
+        self.assertNotIn("separate checks/ directory", guidance)
+        for guarded in (False, True):
+            with self.subTest(guarded=guarded):
+                text = " ".join(self.prompt(True, guarded, False).split())
+                self.assertIn("checks in a separate new lh_checks/ directory", text)
+                self.assertNotIn(" checks/ directory", text.replace("lh_checks/ directory", ""))
+        self.assertIn("regression checks in a separate lh_checks/ directory outside those public test trees",
+                      " ".join(self.prompt(True, True, False).split()))
 
 
 class ToolNormalizationTests(unittest.TestCase):
