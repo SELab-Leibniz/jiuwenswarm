@@ -189,6 +189,9 @@ _DEPENDENCY_MANIFEST_SCHEMA = "long-horizon/dependency-manifest/v2"
 # A manifest written before the expected entries existed stays readable; it
 # carries bare blob ids as its identity and no expected entries or edges.
 _DEPENDENCY_MANIFEST_SCHEMA_V1 = "long-horizon/dependency-manifest/v1"
+# The image-tree basis (``--dependency-parity verifier``): the image's tree handed over as
+# the verifier uses it, whatever the candidate's manifests and locks (see the capture).
+_IMAGE_TREE_BASIS = "image-tree"
 _DEPENDENCY_MANIFEST_BYTES = 16 * 1024 * 1024
 # ``_receive_dependencies`` takes the initial outer-root state itself unless given one.
 _OBSERVE_OUTER = object()
@@ -373,6 +376,10 @@ def _load_dependency_manifest(input_dir: Path, digest: object) -> dict:
             raise ValueError("dependency manifest entry is outside its roots")
         if entry.get("kind") not in ("dir", "file", "link"):
             raise ValueError("dependency manifest entry kind is invalid")
+        if entry.get("outside") is not None and (
+            entry.get("outside") is not True or entry.get("kind") != "link" or manifest.get("basis") != _IMAGE_TREE_BASIS
+        ):
+            raise ValueError("dependency manifest link outside the workspace without the image-tree basis")
     if manifest["schema"] == _DEPENDENCY_MANIFEST_SCHEMA:
         for field in ("expected", "bundled"):
             items = manifest.get(field)
@@ -1305,6 +1312,28 @@ def _handoff_status(state: str) -> str:
     return "materialized" if state in ("materialized", "materialized_watched", "materialized_unwatched") else "skipped"
 
 
+def _place_link(root: str, destination: str, entry: dict) -> None:
+    """Create one captured link, after checking where it leads.
+
+    A link is relative and resolves inside the checkout; only the image-tree
+    basis carries links marked ``outside``, absolute ones kept exactly as the
+    image had them (the verifier reads the same unpatched path).
+    """
+    target = entry.get("target")
+    relative = entry.get("path")
+    if entry.get("outside") is True:
+        if not isinstance(target, str) or not os.path.isabs(target):
+            raise ValueError("captured dependency link is invalid: " + str(relative))
+        os.symlink(target, destination)
+        return
+    if not isinstance(target, str) or not target or os.path.isabs(target):
+        raise ValueError("captured dependency link is invalid: " + str(relative))
+    resolved = os.path.realpath(os.path.join(os.path.dirname(destination), target))
+    if os.path.commonpath([resolved, root]) != root:
+        raise ValueError("captured dependency link leaves the checkout: " + str(relative))
+    os.symlink(target, destination)
+
+
 def _hand_over(input_dir: Path, root: str, manifest: dict, *, blocked: str | None = None) -> dict:
     """Give this checkout its own copy of the dependencies captured for the Work.
 
@@ -1341,7 +1370,9 @@ def _hand_over(input_dir: Path, root: str, manifest: dict, *, blocked: str | Non
 
     roots = list(manifest["roots"])
     summary["roots"] = roots
-    if _checkout_identity(root, with_mode=_manifest_is_v2(manifest)) != manifest["identity"]:
+    if manifest.get("basis") != _IMAGE_TREE_BASIS and _checkout_identity(
+        root, with_mode=_manifest_is_v2(manifest)
+    ) != manifest["identity"]:
         return done(
             "identity_changed",
             "the candidate's package manifests or lock files are not the ones the dependencies were installed for",
@@ -1386,13 +1417,7 @@ def _hand_over(input_dir: Path, root: str, manifest: dict, *, blocked: str | Non
                 files += 1
                 size += int(entry["size"])
             else:
-                target = entry.get("target")
-                if not isinstance(target, str) or not target or os.path.isabs(target):
-                    raise ValueError("captured dependency link is invalid: " + relative)
-                resolved = os.path.realpath(os.path.join(os.path.dirname(destination), target))
-                if os.path.commonpath([resolved, root]) != root:
-                    raise ValueError("captured dependency link leaves the checkout: " + relative)
-                os.symlink(target, destination)
+                _place_link(root, destination, entry)
         for entry in sorted(manifest["entries"], key=lambda item: item["path"], reverse=True):
             mode = entry.get("mode")
             if entry["kind"] == "link" or isinstance(mode, bool) or not isinstance(mode, int):
@@ -1481,7 +1506,9 @@ def _receive_dependencies(
     # ``occupied`` below; one a captured resolution searches first blocks the copy.
     blocked = None
     others = sorted(item for item in outer.initial_roots if item not in roots)
-    if others:
+    # The image-tree basis hands over what the verifier runs with: the candidate's own
+    # node_modules is part of the delivered patch there as here, so none blocks the copy.
+    if others and manifest.get("basis") != _IMAGE_TREE_BASIS:
         searched = resolution_roots(manifest)
         commands = command_resolution_roots(root, manifest) if searched is not None else None
         # Undecided command lookups: every candidate root counts as searched.
@@ -1734,13 +1761,7 @@ class _DependencyGuard:
             elif entry["kind"] == "file":
                 _copy_dependency_file(self.source / path, Path(full), entry)
             else:
-                target = entry.get("target")
-                if not isinstance(target, str) or not target or os.path.isabs(target):
-                    raise ValueError("captured dependency link is invalid: " + path)
-                resolved = os.path.realpath(os.path.join(os.path.dirname(full), target))
-                if os.path.commonpath([resolved, self.root]) != self.root:
-                    raise ValueError("captured dependency link leaves the checkout: " + path)
-                os.symlink(target, full)
+                _place_link(self.root, full, entry)
         for path in sorted(replace | modes, reverse=True):
             entry = self.entries[path]
             mode = entry.get("mode")

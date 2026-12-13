@@ -62,6 +62,12 @@ CAPTURE_SCHEMA = "long-horizon/dependency-input/v1"
 # identity file as ``"<mode> <blob>"`` (P4); v1 manifests stay readable.
 MANIFEST_SCHEMA = "long-horizon/dependency-manifest/v2"
 MANIFEST_SCHEMA_V1 = "long-horizon/dependency-manifest/v1"
+# What a capture hands over. ``tracked-lock``: a tree proved to be the one the tracked
+# lock describes. ``image-tree`` (``--dependency-parity verifier``): the tree the task
+# image installed, byte for byte and in place, as the verifier runs the delivered
+# patch against it; no lock is consulted.
+BASIS_TRACKED_LOCK = "tracked-lock"
+BASIS_IMAGE_TREE = "image-tree"
 DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 DEFAULT_MAX_ENTRIES = 200_000
 DEFAULT_MAX_LOCK_BYTES = 8 * 1024 * 1024
@@ -842,7 +848,14 @@ def _scan_manifest(
     max_entries: int,
     deadline: float | None,
     clock: Callable[[], float],
+    image_tree_base: str | None = None,
 ) -> tuple[dict[str, object], ...]:
+    """Every entry of the moved roots: files by size, mode and digest, links by target.
+
+    ``image_tree_base`` (the workspace the roots were moved from) hands links
+    over as the image-tree basis does (``_image_tree_link``); without it an
+    absolute link is refused.
+    """
     entries: list[dict[str, object]] = []
     total = 0
     for relative in roots:
@@ -871,9 +884,12 @@ def _scan_manifest(
                 mode = stat.S_IMODE(info.st_mode)
                 if stat.S_ISLNK(info.st_mode):
                     target = os.readlink(child.path)
-                    if os.path.isabs(target):
+                    if image_tree_base is not None:
+                        entries.append({"path": name, "kind": "link", **_image_tree_link(name, target, image_tree_base)})
+                    elif os.path.isabs(target):
                         raise _Reject(f"absolute dependency link: {name}", code="absolute_link")
-                    entries.append({"path": name, "kind": "link", "target": target})
+                    else:
+                        entries.append({"path": name, "kind": "link", "target": target})
                 elif stat.S_ISDIR(info.st_mode):
                     entries.append({"path": name, "kind": "dir", "mode": mode})
                     stack.append((Path(child.path), name))
@@ -1007,6 +1023,7 @@ LAYOUT_LABELS = frozenset(
         "npm-untracked-lock",
         "npm-foreign-lock",
         "unrecognised",
+        "image-tree",
     }
 )
 _PNPM_MARKERS = (".modules.yaml", ".pnpm")
@@ -1147,6 +1164,108 @@ def _root_links_contained(
                     _note(findings, _Reject(f"absolute dependency link: {shown}", code="absolute_link"))
                 elif os.path.commonpath([os.path.realpath(path), base]) != base:
                     _note(findings, _Reject(f"dependency link leaves the workspace: {shown}", code="link_escapes"))
+
+
+def _image_tree_link(name: str, target: str, base: str) -> dict[str, object]:
+    """How the image-tree basis hands over one link below a root.
+
+    ``name`` is the link's path relative to the workspace ``base``. A relative
+    link is kept as it is. An absolute link naming a place inside the workspace
+    becomes the relative link to the same place, its original target recorded:
+    in a checkout it then reaches the checkout's own (patched) file, as the
+    image's link reaches the patched workspace in the verifier. An absolute link
+    outside the workspace is kept and marked ``outside``: the verifier reads the
+    same path, which no patch touches.
+    """
+    if not os.path.isabs(target):
+        return {"target": target}
+    normal = os.path.normpath(target)
+    if os.path.commonpath([normal, base]) == base:
+        rewritten = os.path.relpath(normal, os.path.join(base, os.path.dirname(name)))
+        return {"target": rewritten.replace(os.sep, "/"), "original_target": target}
+    return {"target": target, "outside": True}
+
+
+def _image_tree_links(
+    workspace: Path,
+    found: list[tuple[str, os.stat_result]],
+    *,
+    max_entries: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+    findings: list[Exception],
+) -> list[str]:
+    """Every link below the roots, as the image-tree basis hands it over; returns the ones kept outside.
+
+    A relative link, and an absolute one rewritten to a relative one, must
+    really resolve inside the workspace (``link_escapes`` otherwise): in a
+    checkout it would reach another place than in the image.
+    """
+    base = str(workspace)
+    real_base = os.path.realpath(base)
+    outside: list[str] = []
+    seen = 0
+    for relative, info in found:
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            continue
+        for directory, dirnames, filenames in os.walk(workspace / relative, followlinks=False):
+            _check_time(deadline, clock)
+            for name in (*dirnames, *filenames):
+                seen += 1
+                if seen > max_entries:
+                    raise _Skip("dependency roots exceed the scan entry bound", code="scan_bound")
+                path = os.path.join(directory, name)
+                if not os.path.islink(path):
+                    continue
+                shown = os.path.relpath(path, workspace).replace(os.sep, "/")
+                handed = _image_tree_link(shown, os.readlink(path), base)
+                if handed.get("outside"):
+                    outside.append(shown)
+                    continue
+                resolved = os.path.realpath(os.path.join(os.path.dirname(path), str(handed["target"])))
+                if os.path.commonpath([resolved, real_base]) != real_base:
+                    findings.append(_Reject(f"dependency link leaves the workspace: {shown}", code="link_escapes"))
+    return outside
+
+
+def _qualify_image_tree(
+    workspace: Path,
+    found: list[tuple[str, os.stat_result]],
+    tracked: tuple[str, ...],
+    *,
+    max_entries: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+    findings: list[Exception],
+) -> tuple[tuple[str, ...], list[str], list[str]]:
+    """What the image-tree basis requires of every root, whatever the layout or lock.
+
+    Each outer ``node_modules`` is a real directory below real directories,
+    holds no tracked file and is ignored by the tracked rules, every path the
+    copy materializes included (P6, with the rule sources checked); every link
+    stays inside the workspace unless it is an absolute one outside it. Returns
+    the roots, the links kept outside the workspace and the queried paths.
+    """
+    _common_root_checks(workspace, found, tracked, deadline=deadline, clock=clock, findings=findings)
+    roots = tuple(
+        relative
+        for relative, info in found
+        if _safe_relative(relative) and stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+    )
+    # Both record their own findings; ``_value`` records what they raise (a bound, a read).
+    _ok, outside = _value(
+        findings,
+        lambda: _image_tree_links(
+            workspace, found, max_entries=max_entries, deadline=deadline, clock=clock, findings=findings,
+        ),
+    )
+    _ok, paths = _value(
+        findings,
+        lambda: _assert_materialized_ignored(
+            workspace, roots, tracked, max_entries=max_entries, deadline=deadline, clock=clock, findings=findings,
+        ),
+    )
+    return roots, list(outside or []), list(paths or [])
 
 
 def _independent_npm_roots(
@@ -2285,6 +2404,7 @@ def unsupported_dependency_layout(
     deadline: float | None = None,
     clock: Callable[[], float] = time.time,
     consistency: bool = True,
+    basis: str = BASIS_TRACKED_LOCK,
 ) -> LayoutDecision:
     """Decide, read-only, whether a hosted suite can hand this project's dependencies to its checks.
 
@@ -2295,6 +2415,10 @@ def unsupported_dependency_layout(
     one ``LayoutDecision`` taken over all findings by a fixed priority:
     inspection failure, resource bound, unsafe, routable unsafe, unsupported
     layout, supported. Nothing is moved, copied or written.
+
+    ``basis`` ``image-tree`` (``--dependency-parity verifier``) decides with
+    the image-tree requirements alone (``_qualify_image_tree``): any layout
+    the capture can hand over is ``supported``.
     """
     try:
         workspace = Path(workspace).expanduser().resolve()
@@ -2311,10 +2435,16 @@ def unsupported_dependency_layout(
         if not found:
             return LayoutDecision("not_applicable", "no_node_modules")
         tracked = _tracked_files(workspace, deadline=deadline, clock=clock)
-        layout = _assess_layout(
-            workspace, found, tracked, max_lock_bytes=max_lock_bytes, max_entries=max_entries,
-            deadline=deadline, clock=clock, findings=findings,
-        )
+        if basis == BASIS_IMAGE_TREE:
+            layout = "image-tree"
+            _qualify_image_tree(
+                workspace, found, tracked, max_entries=max_entries, deadline=deadline, clock=clock, findings=findings,
+            )
+        else:
+            layout = _assess_layout(
+                workspace, found, tracked, max_lock_bytes=max_lock_bytes, max_entries=max_entries,
+                deadline=deadline, clock=clock, findings=findings,
+            )
         if consistency:
             _passes(
                 findings,
@@ -2341,11 +2471,15 @@ def capture_dependency_input(
     max_lock_bytes: int = DEFAULT_MAX_LOCK_BYTES,
     deadline: float | None = None,
     clock: Callable[[], float] = time.time,
+    basis: str = BASIS_TRACKED_LOCK,
 ) -> dict[str, object]:
     """Qualify and detach the arena's pnpm roots before Core runs.
 
     Returns a serialisable capture record.  A non-``ready`` record never
-    authorises any role-side materialization.
+    authorises any role-side materialization. ``basis`` ``image-tree``
+    qualifies the roots by the image-tree requirements alone
+    (``_qualify_image_tree``) and records no lock identity, expected entries or
+    edges; links are handed over as ``_image_tree_link`` says.
     """
     workspace = Path(workspace).expanduser().resolve()
     input_root = Path(input_root).expanduser().resolve()
@@ -2377,6 +2511,8 @@ def capture_dependency_input(
             raise _Skip("dependency byte cap is not positive", code="cap_invalid")
         if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries <= 0:
             raise _Skip("dependency entry cap is not positive", code="cap_invalid")
+        if basis not in (BASIS_TRACKED_LOCK, BASIS_IMAGE_TREE):
+            raise _Skip("unknown dependency capture basis", code="cap_invalid")
         # Discovery is read-only.  Nothing is moved out of the prepared arena
         # until every root has been qualified; a rejected or skipped capture
         # therefore leaves the original working tree exactly as it was.
@@ -2388,94 +2524,110 @@ def capture_dependency_input(
             result["status"] = "empty"
             return result
         tracked = _tracked_files(workspace, deadline=deadline, clock=clock)
-        npm_locks = [lock for lock in _NPM_LOCKFILES if lock in tracked]
         plan: Plan | None = None
         strict = False
         # Every qualification finding is collected, then the one the decision table ranks
         # first is the capture's reason: the same reason the preflight gives (section 4.2).
         findings: list[Exception] = []
-        _passes(findings, _root_links_contained, workspace, found, max_entries=max_entries, deadline=deadline, clock=clock)
-        if "pnpm-lock.yaml" in tracked and "package.json" not in tracked:
-            # Rule D: the workspace file and the pnpm lock stand in for the root manifest.
-            layout, label = "pnpm-no-root-manifest", "pnpm-no-root-manifest"
-            identity = _identity_for_head(
-                workspace, max_bytes=max_lock_bytes, deadline=deadline, clock=clock, require=_NO_ROOT_MANIFEST_FILES
+        image_tree = basis == BASIS_IMAGE_TREE
+        if image_tree:
+            layout = label = "image-tree"
+            identity: dict[str, str] = {}
+            roots, outside, paths = _qualify_image_tree(
+                workspace, found, tracked, max_entries=max_entries, deadline=deadline, clock=clock, findings=findings,
             )
-            result["identity"] = dict(sorted(identity.items()))
-            roots, plan = _qualify_pnpm_no_root(
-                workspace, found, tracked, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock,
-                findings=findings,
-            )
-            strict = True
+            if outside:
+                # Kept as they are: the verifier reads the same paths outside the workspace.
+                result["resolution_warnings"] = {
+                    "count": len(outside),
+                    "codes": ["absolute_link_outside_workspace"],
+                    "samples": [path[:300] for path in outside[:_SEAL_FAILURES_LISTED]],
+                }
         else:
-            if "package.json" not in tracked or ("pnpm-lock.yaml" not in tracked and not npm_locks):
-                raise _Skip("root package.json and a supported lock file are not tracked", code="untracked_lock")
-            layout = "pnpm" if "pnpm-lock.yaml" in tracked else "npm"
-            if layout == "npm" and len(npm_locks) != 1:
-                raise _Reject("both package-lock.json and npm-shrinkwrap.json are tracked", code="ambiguous_lock")
-            lock_name = "pnpm-lock.yaml" if layout == "pnpm" else npm_locks[0]
-            lock_bytes = _tracked_blob(
-                workspace, lock_name, max_bytes=max_lock_bytes, deadline=deadline, clock=clock
-            )
-            importers = (
-                _lock_importers(lock_bytes, max_bytes=max_lock_bytes, deadline=deadline, clock=clock)
-                if layout == "pnpm"
-                else frozenset()
-            )
-            _root_package_manager(workspace, layout, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock)
-            identity = _identity_for_head(
-                workspace, max_bytes=max_lock_bytes, deadline=deadline, clock=clock, require=_TRACKED_LOCK_FILES
-            )
-            result["identity"] = dict(sorted(identity.items()))
-            if layout == "pnpm":
-                label = "pnpm"
-                roots = _validate_roots(
-                    workspace,
-                    workspace,
-                    found,
-                    tracked,
-                    importers,
-                    lock_bytes,
-                    max_lock_bytes=max_lock_bytes,
-                    deadline=deadline,
-                    clock=clock,
+            npm_locks = [lock for lock in _NPM_LOCKFILES if lock in tracked]
+            _passes(findings, _root_links_contained, workspace, found, max_entries=max_entries, deadline=deadline, clock=clock)
+            if "pnpm-lock.yaml" in tracked and "package.json" not in tracked:
+                # Rule D: the workspace file and the pnpm lock stand in for the root manifest.
+                layout, label = "pnpm-no-root-manifest", "pnpm-no-root-manifest"
+                identity = _identity_for_head(
+                    workspace, max_bytes=max_lock_bytes, deadline=deadline, clock=clock, require=_NO_ROOT_MANIFEST_FILES
+                )
+                result["identity"] = dict(sorted(identity.items()))
+                roots, plan = _qualify_pnpm_no_root(
+                    workspace, found, tracked, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock,
                     findings=findings,
                 )
-                plan = _pnpm_link_contract(
-                    workspace, lock_bytes, identity, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock,
-                    findings=findings,
-                )
+                strict = True
             else:
-                roots, plan, strict = _qualify_npm_layout(
-                    workspace,
-                    found,
-                    tracked,
-                    lock_name,
-                    lock_bytes,
-                    max_lock_bytes=max_lock_bytes,
-                    max_entries=max_entries,
-                    deadline=deadline,
-                    clock=clock,
-                    findings=findings,
+                if "package.json" not in tracked or ("pnpm-lock.yaml" not in tracked and not npm_locks):
+                    raise _Skip("root package.json and a supported lock file are not tracked", code="untracked_lock")
+                layout = "pnpm" if "pnpm-lock.yaml" in tracked else "npm"
+                if layout == "npm" and len(npm_locks) != 1:
+                    raise _Reject("both package-lock.json and npm-shrinkwrap.json are tracked", code="ambiguous_lock")
+                lock_name = "pnpm-lock.yaml" if layout == "pnpm" else npm_locks[0]
+                lock_bytes = _tracked_blob(
+                    workspace, lock_name, max_bytes=max_lock_bytes, deadline=deadline, clock=clock
                 )
-                layout = label = "npm-workspace" if strict else "npm"
-                if label == "npm":
-                    label = "npm-root"
-        recorded = [] if plan is None else [*plan.warnings, *([] if strict else plan.resolution)]
-        if recorded:
-            # Recorded, not enforced: peer edges npm itself tolerates in every layout, and
-            # P1/P3 in the layout supported before (section 3.4).
-            result["resolution_warnings"] = {
-                "count": len(recorded),
-                "codes": sorted({problem.code for problem in recorded}),
-                # Each names the source, the declared range and the location it resolved to.
-                "samples": [str(problem)[:300] for problem in recorded[:_SEAL_FAILURES_LISTED]],
-            }
-        # P6 on the real directories, before anything moves.
-        ok, paths = _value(
-            findings, _assert_materialized_ignored, workspace, roots, tracked,
-            max_entries=max_entries, deadline=deadline, clock=clock,
-        )
+                importers = (
+                    _lock_importers(lock_bytes, max_bytes=max_lock_bytes, deadline=deadline, clock=clock)
+                    if layout == "pnpm"
+                    else frozenset()
+                )
+                _root_package_manager(workspace, layout, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock)
+                identity = _identity_for_head(
+                    workspace, max_bytes=max_lock_bytes, deadline=deadline, clock=clock, require=_TRACKED_LOCK_FILES
+                )
+                result["identity"] = dict(sorted(identity.items()))
+                if layout == "pnpm":
+                    label = "pnpm"
+                    roots = _validate_roots(
+                        workspace,
+                        workspace,
+                        found,
+                        tracked,
+                        importers,
+                        lock_bytes,
+                        max_lock_bytes=max_lock_bytes,
+                        deadline=deadline,
+                        clock=clock,
+                        findings=findings,
+                    )
+                    plan = _pnpm_link_contract(
+                        workspace, lock_bytes, identity, max_lock_bytes=max_lock_bytes, deadline=deadline, clock=clock,
+                        findings=findings,
+                    )
+                else:
+                    roots, plan, strict = _qualify_npm_layout(
+                        workspace,
+                        found,
+                        tracked,
+                        lock_name,
+                        lock_bytes,
+                        max_lock_bytes=max_lock_bytes,
+                        max_entries=max_entries,
+                        deadline=deadline,
+                        clock=clock,
+                        findings=findings,
+                    )
+                    layout = label = "npm-workspace" if strict else "npm"
+                    if label == "npm":
+                        label = "npm-root"
+            recorded = [] if plan is None else [*plan.warnings, *([] if strict else plan.resolution)]
+            if recorded:
+                # Recorded, not enforced: peer edges npm itself tolerates in every layout, and
+                # P1/P3 in the layout supported before (section 3.4).
+                result["resolution_warnings"] = {
+                    "count": len(recorded),
+                    "codes": sorted({problem.code for problem in recorded}),
+                    # Each names the source, the declared range and the location it resolved to.
+                    "samples": [str(problem)[:300] for problem in recorded[:_SEAL_FAILURES_LISTED]],
+                }
+        if not image_tree:
+            # P6 on the real directories, before anything moves.
+            ok, paths = _value(
+                findings, _assert_materialized_ignored, workspace, roots, tracked,
+                max_entries=max_entries, deadline=deadline, clock=clock,
+            )
         if findings:
             raise min(findings, key=lambda problem: _rank(str(getattr(problem, "code", "read_failed"))))
         queried = set(paths)
@@ -2489,12 +2641,13 @@ def capture_dependency_input(
                 max_entries=max_entries,
                 deadline=deadline,
                 clock=clock,
+                image_tree_base=str(workspace) if image_tree else None,
             )
             if set(materialized_paths(list(entries))) != queried:
                 raise _Reject("the dependency roots changed while they were captured", code="capture_changed")
             manifest = {
                 "schema": MANIFEST_SCHEMA,
-                "basis": "tracked-lock",
+                "basis": basis,
                 "layout": label,
                 "roots": list(roots),
                 "identity": dict(sorted(identity.items())),
@@ -2530,7 +2683,7 @@ def capture_dependency_input(
             input_dir=str(input_root),
             roots=list(roots),
             layout=layout,
-            basis="tracked-lock",
+            basis=basis,
             manifest_sha256=manifest_digest,
             seal={
                 "complete": not seal_failures,
@@ -2783,18 +2936,24 @@ class DependencySession:
             raise _Skip("dependency capture has an invalid root set")
         self._input_dir = input_dir
         self._identity = dict(capture.get("identity") or {}) if isinstance(capture.get("identity"), dict) else {}
-        observed = _identity_for_head(
-            self.worktree, max_bytes=DEFAULT_MAX_LOCK_BYTES, deadline=self.deadline, clock=self.clock
-        )
-        if observed != self._identity:
-            raise _Skip("candidate manifest/workspace/lock identity changed since capture")
         manifest = self._read_manifest(input_dir, capture.get("manifest_sha256"))
+        image_tree = manifest.get("basis") == BASIS_IMAGE_TREE
+        if image_tree != (capture.get("basis") == BASIS_IMAGE_TREE):
+            raise _Reject("dependency manifest basis disagrees with its capture")
+        if not image_tree:
+            # The image-tree basis hands over the image's tree whatever the candidate's
+            # manifests and locks say, as the verifier does; the lock basis requires them unchanged.
+            observed = _identity_for_head(
+                self.worktree, max_bytes=DEFAULT_MAX_LOCK_BYTES, deadline=self.deadline, clock=self.clock
+            )
+            if observed != self._identity:
+                raise _Skip("candidate manifest/workspace/lock identity changed since capture")
         if tuple(manifest.get("roots", ())) != tuple(roots):
             raise _Reject("dependency manifest root set disagrees with its capture")
         entries = manifest.get("entries")
         if not isinstance(entries, list):
             raise _Reject("dependency manifest has no entries")
-        self._entries = tuple(self._validate_entries(entries, roots))
+        self._entries = tuple(self._validate_entries(entries, roots, image_tree=image_tree))
         total = sum(int(entry.get("size", 0)) for entry in self._entries if entry["kind"] == "file")
         if total > self.max_total_bytes:
             raise _Skip("dependency roots exceed the configured byte cap")
@@ -2811,7 +2970,7 @@ class DependencySession:
         self._roots = tuple(sorted(roots))
         try:
             self._copy_entries(input_dir, self._entries)
-            self._validate_links(roots)
+            self._validate_links(roots, image_tree=image_tree)
             # P2: the same full-tree check the verification hand-over and the guard make.
             unexpected = verify_expected_layout(str(self.worktree), manifest)
             if unexpected is not None:
@@ -2854,7 +3013,7 @@ class DependencySession:
         return payload
 
     def _validate_entries(
-        self, entries: list[object], roots: list[str]
+        self, entries: list[object], roots: list[str], *, image_tree: bool = False
     ) -> list[dict[str, object]]:
         validated: list[dict[str, object]] = []
         seen: set[str] = set()
@@ -2889,9 +3048,14 @@ class DependencySession:
                 entry.update(size=size, mode=mode, sha256=digest)
             elif kind == "link":
                 target = raw.get("target")
-                if not isinstance(target, str) or not target or os.path.isabs(target):
+                outside = raw.get("outside") is True
+                if outside and not image_tree:
+                    raise _Reject("dependency manifest link outside the workspace without the image-tree basis")
+                if not isinstance(target, str) or not target or os.path.isabs(target) != outside:
                     raise _Reject("dependency manifest link target is invalid")
                 entry["target"] = target
+                if outside:
+                    entry["outside"] = True
             else:
                 raise _Reject("dependency manifest entry kind is invalid")
             validated.append(entry)
@@ -2991,7 +3155,15 @@ class DependencySession:
         if digest.hexdigest() != entry["sha256"]:
             raise _Reject(f"private dependency file digest changed: {entry['path']}")
 
-    def _validate_links(self, roots: list[str]) -> None:
+    def _validate_links(self, roots: list[str], *, image_tree: bool = False) -> None:
+        """Every materialized link: relative, inside the checkout, and resolving where the basis allows.
+
+        The lock basis requires a link leaving the roots to reach a tracked
+        directory. The image-tree basis keeps the image's links: any place
+        inside the checkout, and an absolute link the manifest marks
+        ``outside`` exactly as it was recorded.
+        """
+        outside = {str(entry["path"]): entry["target"] for entry in self._entries if entry.get("outside")}
         tracked = _tracked_files(self.worktree, deadline=self.deadline, clock=self.clock)
         tracked_dirs = _tracked_dirs(tracked)
         resolved_roots = tuple((self.worktree / root).resolve() for root in roots)
@@ -3004,11 +3176,18 @@ class DependencySession:
                     if not path.is_symlink():
                         continue
                     target = os.readlink(path)
+                    relative_path = path.relative_to(self.worktree).as_posix()
+                    if image_tree and relative_path in outside:
+                        if target != outside[relative_path]:
+                            raise _Reject(f"dependency link is not the recorded one: {path}")
+                        continue
                     if os.path.isabs(target):
                         raise _Reject(f"absolute dependency link: {path}")
                     resolved = (path.parent / target).resolve(strict=False)
                     if not _is_within(resolved, self.worktree):
                         raise _Reject(f"dependency link escapes the role checkout: {path}")
+                    if image_tree:
+                        continue
                     if any(_is_within(resolved, candidate) for candidate in resolved_roots):
                         if not resolved.exists():
                             raise _Reject(f"broken dependency link: {path}")
@@ -3215,6 +3394,8 @@ def verification_dependency_input(args: Any) -> DependencyBinding | None:
 DependencyScope = DependencySession
 
 __all__ = [
+    "BASIS_IMAGE_TREE",
+    "BASIS_TRACKED_LOCK",
     "CAPTURE_SCHEMA",
     "DEFAULT_MAX_ENTRIES",
     "DEFAULT_MAX_LOCK_BYTES",
