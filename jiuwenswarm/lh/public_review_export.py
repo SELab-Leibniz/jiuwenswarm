@@ -52,7 +52,8 @@ _GOAL_CONTRACT_SCHEMA = "pact-runtime/goal-contract/v1"
 _CHECKPOINT_FILE = re.compile(r"[0-9a-f]{64}\.json\Z")
 _CHECK_ID = re.compile(r"ac(\d+)-check\d+\Z")
 # The sections, most important first; an oversized file drops them from the end.
-_SECTIONS = ("contract", "public_review", "criteria", "supplement", "partial_review_feedback")
+_SECTIONS = ("contract", "internal_failure", "public_review", "criteria", "supplement", "partial_review_feedback")
+_MAX_FAILURE_DETAIL = 2000
 
 
 def _label(value: Any) -> str | None:
@@ -230,6 +231,34 @@ def _recovery(report: dict) -> dict:
     return {}
 
 
+def _internal_failure(report: dict) -> dict[str, Any] | None:
+    """The controller's own failure record, when the run ended on one, and where it was.
+
+    ``detail`` is the controller's exception text (``str(exc)``, already at
+    most 2000 characters in the report). The stage is the Work's phase at the
+    end and the last role call's role, purpose and status; a call's own detail
+    text is not read.
+    """
+    failure = report.get("internal_failure")
+    if not isinstance(failure, dict):
+        return None
+    long_horizon = report.get("long_horizon") if isinstance(report.get("long_horizon"), dict) else {}
+    budget = report.get("budget") if isinstance(report.get("budget"), dict) else {}
+    calls = budget.get("calls") if isinstance(budget.get("calls"), list) else []
+    last = calls[-1] if calls and isinstance(calls[-1], dict) else None
+    detail = failure.get("detail")
+    return {
+        "type": _label(failure.get("type")),
+        "reason": _label(failure.get("reason")),
+        "detail": detail[:_MAX_FAILURE_DETAIL] if type(detail) is str and detail else None,
+        "stop_reason": _label(report.get("stop_reason")),
+        "phase": _label(long_horizon.get("phase")),
+        "last_call": (
+            {name: _label(last.get(name)) for name in ("role", "purpose", "status")} if last is not None else None
+        ),
+    }
+
+
 def _identifiers(value: Any) -> list[str]:
     return [item for item in value if type(item) is str] if isinstance(value, list) else []
 
@@ -367,6 +396,7 @@ def build_public_review_diagnostics(
         "schema": DIAGNOSTICS_SCHEMA,
         "truncated_sections": [],
         "contract": {"criteria": criteria},
+        "internal_failure": _internal_failure(report),
         "public_review": review,
         "criteria": _criteria(verification, recovery, criteria, records, failing),
         "supplement": _supplement(records, lanes, criteria),

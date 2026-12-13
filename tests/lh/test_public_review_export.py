@@ -352,3 +352,42 @@ def test_a_repair_exhausted_criterion_is_named_from_the_recorded_contract(tmp_pa
         assert {row["criterion_index"] for row in unnamed} == {None}
     else:
         assert [(row["criterion_index"], row["criterion_inferred"]) for row in unnamed] == [(4, True)]
+
+
+def test_a_runtime_error_carries_the_controllers_failure_and_where_it_happened(tmp_path):
+    """5501 (optique, pact_contract): no public review section; the failure text is what was missing."""
+    report = tmp_path / "selection.json"
+    report.write_text(json.dumps({
+        "stop_reason": "runtime_error",
+        "internal_failure": {"type": "RuntimeContractError", "reason": "runtime_error",
+                             "detail": "check file must be a regular file in the saved candidate"},
+        "budget": {"work_inputs": {"contract": PLAN_CONTRACT}, "calls": [
+            {"role": "worker", "purpose": "implementation", "status": "completed", "detail": EVIDENCE},
+            {"role": "reviewer", "purpose": "review", "status": "failed", "detail": EVIDENCE},
+        ]},
+        "long_horizon": {"phase": "p1_started"},
+    }))
+    target = tmp_path / "logs"
+    target.mkdir()
+
+    export_public_review(target, report, None, None, None)
+
+    text = (target / DIAGNOSTICS_FILE).read_text()
+    payload = json.loads(text)
+    assert payload["internal_failure"] == {
+        "type": "RuntimeContractError", "reason": "runtime_error",
+        "detail": "check file must be a regular file in the saved candidate",
+        "stop_reason": "runtime_error", "phase": "p1_started",
+        "last_call": {"role": "reviewer", "purpose": "review", "status": "failed"},
+    }
+    assert payload["public_review"]["failing_criterion"] is None
+    assert "plan-fulfilled" not in text and "EVIDENCE-MARKER-7c1e" not in text
+
+
+def test_a_run_without_an_internal_failure_has_none(tmp_path):
+    target = tmp_path / "logs"
+    target.mkdir()
+
+    export_public_review(target, _report(tmp_path), _output(tmp_path), None, None)
+
+    assert json.loads((target / DIAGNOSTICS_FILE).read_text())["internal_failure"] is None
