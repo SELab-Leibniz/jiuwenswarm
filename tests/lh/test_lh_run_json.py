@@ -217,6 +217,48 @@ def test_lh_finished_projects_bounded_public_review_metadata(tmp_path, monkeypat
     assert "public_review_diagnostics" not in finished["outcome"]
 
 
+def _finished_with(tmp_path, monkeypatch, extra: list[str]) -> tuple[dict, int]:
+    tmp_path.mkdir(exist_ok=True)
+    repo = _repo(tmp_path)
+    source = _run_doc(tmp_path, repo)
+
+    async def fake_controller(options):
+        return BenchmarkOutcome(None, False, "budget_exhausted", "work-diag")
+
+    monkeypatch.setattr(cli, "run_controller", fake_controller)
+    stream = io.StringIO()
+    writer = OneShotWriter(stream, request_id="req-diag-export")
+    result = asyncio.run(run_json.run_lh_document(str(source), _support(tmp_path) + extra, writer))
+    finished = next(record["payload"] for record in _records(stream)
+                    if record.get("type") == "event" and record.get("event_type") == "lh.finished")
+    return finished, result.exit_code
+
+
+def test_lh_diagnostics_dir_writes_the_file_and_reports_it(tmp_path, monkeypatch):
+    target = tmp_path / "agent-logs"
+    target.mkdir()
+
+    finished, code = _finished_with(tmp_path, monkeypatch, ["--lh-diagnostics-dir", str(target)])
+    plain, plain_code = _finished_with(tmp_path / "plain", monkeypatch, [])
+
+    written = target / "lh-public-review.json"
+    assert finished["diagnostics"] == {"written": True, "bytes": written.stat().st_size, "truncated": False}
+    assert json.loads(written.read_text())["schema"] == "long-horizon/public-review-diagnostics/v1"
+    assert "diagnostics" not in plain and code == plain_code
+
+
+def test_a_diagnostics_dir_that_cannot_be_written_never_changes_the_run(tmp_path, monkeypatch):
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file, not a directory\n")
+
+    finished, code = _finished_with(tmp_path, monkeypatch, ["--lh-diagnostics-dir", str(blocked)])
+    plain, plain_code = _finished_with(tmp_path / "plain", monkeypatch, [])
+
+    assert finished["diagnostics"] == {"written": False, "bytes": None, "truncated": False}
+    assert code == plain_code
+    assert finished["outcome"] == plain["outcome"]
+
+
 def test_lh_finished_validates_untrusted_public_review_at_serialization(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
     source = _run_doc(tmp_path, repo)

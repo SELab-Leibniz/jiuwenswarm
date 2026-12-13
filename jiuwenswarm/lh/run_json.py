@@ -54,6 +54,7 @@ from .dependency_environment import (
     unsupported_dependency_layout,
 )
 from .partial_review_feedback import sanitize_projection
+from .public_review_export import export_public_review
 from .publication import apply_candidate, caller_tracked, git_env
 from .public_review import sanitize_review_diagnostics
 from .runtime_error_diagnostics import sanitize_runtime_error_category
@@ -954,6 +955,15 @@ async def run_lh_document(
         outcome_payload.pop("runtime_error_category", None)
         outcome_payload.pop("controller_memory_diagnostic", None)
         outcome_payload.pop("partial_review_feedback", None)
+        # Opt-in (--lh-diagnostics-dir): one bounded file beside the archived logs.
+        # Never raises; ``None`` without the option keeps the event's prior shape.
+        diagnostics = export_public_review(
+            getattr(options, "lh_diagnostics_dir", None),
+            outcome.selection,
+            options.output,
+            public_review,
+            review_feedback,
+        )
         finished_payload = {
             "long_horizon": True,
             "outcome": outcome_payload | {"selection": str(outcome.selection) if outcome.selection else None},
@@ -987,6 +997,8 @@ async def run_lh_document(
         # review. Absent whenever that stage did not run.
         if review_feedback is not None:
             finished_payload["partial_review_feedback"] = review_feedback
+        if diagnostics is not None:
+            finished_payload["diagnostics"] = diagnostics
         if (
             runtime_error_category is not None
             and outcome.internal_failure is True

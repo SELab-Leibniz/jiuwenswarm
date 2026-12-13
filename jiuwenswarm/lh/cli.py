@@ -105,6 +105,16 @@ def build_parser(prog: str = "jiuwenswarm --lh") -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--lh-diagnostics-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Write lh-public-review.json (at most 1 MB) into this directory when the run finishes: the Goal "
+            "Contract criteria, how the public review ended and why, and per-criterion outcomes. "
+            "No prompt, evidence, file content, command output or patch. Never affects the run."
+        ),
+    )
+    parser.add_argument(
         "--no-partial-review-feedback",
         action="store_true",
         help=(
