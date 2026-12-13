@@ -148,7 +148,7 @@
       "source_sha256": "1dd32d90e8ceeb0a5d5a0589d5444d85bc893bc627f40d6aa116f83c6f3ceed8"
     },
     "jiuwenswarm/lh/check_prerequisites.py": {
-      "sha256": "856155716aaa84d8e2616e64f6cc5faa1d3b981c7efd87c873f9af5f91354f2d",
+      "sha256": "67aff330842bfe1aafe15c32fd863d175ea853cd8bae0bd8a4c6b13f432b0cbe",
       "source": "src/long_horizon/check_prerequisites.py",
       "source_sha256": "d58ac2f833315cf8a613584862f440c6c2b5a1c3a4d4bfc1a70cbaa31e9d641a"
     },

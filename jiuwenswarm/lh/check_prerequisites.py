@@ -837,21 +837,51 @@ def resolution_roots(manifest: dict | None) -> set[str] | None:
     return found
 
 
-_LINK_HOPS = 32
+# The links one path may follow: Linux's MAXSYMLINKS (macOS stops at 32). Past it a
+# command's resolution is not decided here, and P5 treats it as unknown.
+_LINK_HOPS = 40
 
 
-def _resolved_before_copy(root: str, path: str, entries: dict[str, tuple[str, str | None]], roots: list[str]) -> str | None:
+class _Undecided(Exception):
+    """A command path whose resolution this check does not settle (too many links)."""
+
+
+def _resolved_before_copy(
+    root: str,
+    path: str,
+    entries: dict[str, tuple[str, str | None]],
+    roots: list[str],
+    *,
+    lexical: bool = False,
+) -> str | None:
     """Where ``path`` will really lead once the copy is placed, relative to the checkout; ``None`` if nowhere.
 
-    Components are resolved one at a time, as the file system will: an entry
-    inside a captured root is read from the manifest's own entries (the copy
-    is not there yet; a link by its recorded target), anything else from the
-    candidate's checkout (its links followed). So a path may leave the copy
-    through a workspace link, come back through a link of the candidate and
-    leave again. A path outside the checkout, or beyond the hop bound, is ``None``.
+    Components are resolved one at a time: an entry inside a captured root is
+    read from the manifest's own entries (the copy is not there yet; a link by
+    its recorded target), anything else from the candidate's checkout (its
+    links followed). So a path may leave the copy through a workspace link,
+    come back through a link of the candidate and leave again. A path outside
+    the checkout is ``None``; more than ``_LINK_HOPS`` links raise
+    ``_Undecided``.
+
+    ``lexical`` reads the path as Node's ``fs.realpathSync`` does (the
+    resolution of every CommonJS main module): the path is normalised first and
+    every link target is joined to what is left and normalised again, so
+    ``current/..`` folds before ``current`` is looked at. Without it, ``..``
+    follows the link first, as the system does.
     """
     real_root = os.path.realpath(root)
-    pending = [part for part in path.split("/") if part not in ("", ".")]
+
+    def parts(text: str) -> list[str] | None:
+        if lexical:
+            text = posixpath.normpath(text)
+            if text == ".." or text.startswith("../") or posixpath.isabs(text):
+                return None
+        return [part for part in text.split("/") if part not in ("", ".")]
+
+    pending = parts(path)
+    if pending is None:
+        return None
     done: list[str] = []
     hops = 0
     while pending:
@@ -886,23 +916,26 @@ def _resolved_before_copy(root: str, path: str, entries: dict[str, tuple[str, st
                     inside = os.path.normpath(literal)
                     if os.path.commonpath([inside, real_root]) != real_root:
                         return None
-                    pending = [p for p in os.path.relpath(inside, real_root).split(os.sep) if p not in ("", ".")] + pending
+                    # Relative to the checkout from here on.
                     done = []
-                    hops += 1
-                    if hops > _LINK_HOPS:
-                        return None
-                    continue
+                    literal = os.path.relpath(inside, real_root).replace(os.sep, "/")
         if literal is not None:
             hops += 1
             if hops > _LINK_HOPS:
-                return None
-            pending = [p for p in literal.split("/") if p not in ("", ".")] + pending
+                raise _Undecided(path)
+            if lexical:
+                joined = parts(posixpath.join("/".join(done), literal, *pending))
+                if joined is None:
+                    return None
+                pending, done = joined, []
+            else:
+                pending = [p for p in literal.split("/") if p not in ("", ".")] + pending
             continue
         done.append(part)
     return "/".join(done)
 
 
-def command_resolution_roots(root: str, manifest: dict | None) -> set[str]:
+def command_resolution_roots(root: str, manifest: dict | None) -> set[str] | None:
     """Outer ``node_modules`` a handed workspace command searches before its own package's.
 
     A command file below its package (``tools/bin/sub/cli``) looks up from its
@@ -912,6 +945,11 @@ def command_resolution_roots(root: str, manifest: dict | None) -> set[str]:
     placed, with every path resolved as it will be once it is
     (``_resolved_before_copy``): the copy's entries from the manifest, the
     candidate's own links from the checkout, in whatever order a path meets them.
+
+    ``None`` when a command's lookups are not decided here: its path follows
+    more links than one path may, or Node and the system resolve it to
+    different files (``_resolved_before_copy`` with and without ``lexical``).
+    The hand-over then treats every candidate root as one it searches.
     """
     if not _manifest_is_v2(manifest):
         return set()
@@ -925,8 +963,20 @@ def command_resolution_roots(root: str, manifest: dict | None) -> set[str]:
     for item in manifest.get("expected", ()):
         if item.get("bin") not in ("link", "shim"):
             continue
-        resolved = _resolved_before_copy(root, str(item.get("file")), entries, roots)
-        provider = _resolved_before_copy(root, str(item.get("package")), entries, roots)
+        try:
+            readings = [
+                (
+                    _resolved_before_copy(root, str(item.get("file")), entries, roots, lexical=lexical),
+                    _resolved_before_copy(root, str(item.get("package")), entries, roots, lexical=lexical),
+                )
+                for lexical in (False, True)
+            ]
+        except _Undecided:
+            return None
+        if readings[0] != readings[1]:
+            # Node would load another file than the system shows: which lookups apply is unknown.
+            return None
+        resolved, provider = readings[0]
         if resolved is None or provider is None:
             continue
         if any(resolved == base or resolved.startswith(base + "/") for base in roots):
@@ -1433,8 +1483,9 @@ def _receive_dependencies(
     others = sorted(item for item in outer.initial_roots if item not in roots)
     if others:
         searched = resolution_roots(manifest)
-        if searched is not None:
-            searched |= command_resolution_roots(root, manifest)
+        commands = command_resolution_roots(root, manifest) if searched is not None else None
+        # Undecided command lookups: every candidate root counts as searched.
+        searched = None if commands is None else searched | commands
         blocked = next((item for item in others if searched is None or item in searched), None)
     try:
         handoff = _hand_over(dependency_input, root, manifest, blocked=blocked)

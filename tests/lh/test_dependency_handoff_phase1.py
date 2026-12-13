@@ -725,3 +725,108 @@ def test_a_command_resolved_back_through_the_copy_still_counts_its_lookup_roots(
     handoff = _hand_over_with_a_candidate_tiny(tmp_path, repo, record, tiny)
 
     assert handoff["state"] == state, handoff
+
+
+def _core_command(repo: Path, dist_link: str) -> None:
+    from dependency_layout_support import pnpm_shim, write as write_file
+
+    core = json.loads((repo / "packages/core/package.json").read_text())
+    core["bin"] = {"core-cli": "dist/cli.js"}
+    write_file(repo / "packages/core/package.json", json.dumps(core, indent=2) + "\n")
+    link(repo / "packages/core/dist/cli.js", dist_link)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "core ships a command through links")
+    write_file(repo / "packages/cli/node_modules/.bin/core-cli", pnpm_shim("../@demo/core/dist/cli.js"), 0o755)
+
+
+def _link_chain(repo: Path, links: int) -> None:
+    """dist/cli.js -> dist/l1 -> ... -> ../tools/cli.js: ``links`` tracked links in all."""
+    from dependency_layout_support import write as write_file
+
+    write_file(repo / "packages/core/tools/cli.js", "#!/usr/bin/env node\nrequire('tiny');\n", 0o755)
+    for index in range(1, links):
+        target = f"l{index + 1}" if index + 1 < links else "../tools/cli.js"
+        link(repo / f"packages/core/dist/l{index}", target)
+    _core_command(repo, "l1" if links > 1 else "../tools/cli.js")
+
+
+@pytest.mark.parametrize("hops", [32, 33, 40])
+def test_a_long_link_chain_to_a_command_still_counts_its_lookup_roots(tmp_path, hops):
+    """Review round 17: the captured link and the tracked chain together, up to Linux's 40 links."""
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    _link_chain(repo, hops - 1)
+    record = capture_dependency_input(repo, tmp_path / "dependency-input", deadline=time.time() + 60)
+    if record["status"] != "ready":
+        pytest.skip(f"this system follows fewer than {hops} links in one path: {record.get('reason')}")
+
+    handoff = _hand_over_with_a_candidate_tiny(tmp_path, repo, record, "packages/core/tools/node_modules/tiny.js")
+
+    assert handoff["state"] == "candidate_resolution_root", handoff
+
+
+def test_a_command_path_node_reads_otherwise_than_the_system_is_not_handed_over(tmp_path):
+    """Review round 17: Node folds `current/..` in a link target before resolving `current`; the system does not."""
+    from dependency_layout_support import write as write_file
+
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    for path in ("tools/cli.js", "other/cli.js"):
+        write_file(repo / "packages/core" / path, "#!/usr/bin/env node\nrequire('tiny');\n", 0o755)
+    write_file(repo / "packages/core/other/v1/README", "tracked, so the directory is in the checkout too\n")
+    link(repo / "packages/core/tools/current", "../other/v1")
+    _core_command(repo, "../../cli/node_modules/@demo/core/tools/current/../cli.js")
+    record = captured(repo, tmp_path)
+
+    handoff = _hand_over_with_a_candidate_tiny(tmp_path, repo, record, "packages/core/tools/node_modules/tiny.js")
+
+    assert (handoff["status"], handoff["state"]) == ("skipped", "candidate_resolution_root"), handoff
+
+
+def _command_manifest(root: Path) -> dict:
+    """The manifest entries ``command_resolution_roots`` reads: the copy's workspace link and one shim."""
+    (root / "packages/cli").mkdir(parents=True, exist_ok=True)
+    return {
+        "schema": check_prerequisites._DEPENDENCY_MANIFEST_SCHEMA,
+        "roots": ["packages/cli/node_modules"],
+        "entries": [
+            {"path": "packages/cli/node_modules", "kind": "dir"},
+            {"path": "packages/cli/node_modules/@demo", "kind": "dir"},
+            {"path": "packages/cli/node_modules/@demo/core", "kind": "link", "target": "../../../core"},
+        ],
+        "expected": [{
+            "path": "packages/cli/node_modules/.bin/core-cli", "bin": "shim",
+            "file": "packages/cli/node_modules/@demo/core/dist/cli.js", "package": "packages/cli/node_modules/@demo/core",
+        }],
+    }
+
+
+@pytest.mark.parametrize("hops", [33, 40, 41])
+def test_command_lookup_roots_follow_every_link_a_path_may_take_and_no_more(tmp_path, hops):
+    """Up to 40 links in one path (Linux's bound) are followed; past it nothing is decided: ``None``."""
+    from dependency_layout_support import write as write_file
+
+    root = tmp_path / "checkout"
+    write_file(root / "packages/core/tools/cli.js", "require('tiny');\n")
+    links = hops - 1
+    for index in range(1, links):
+        link(root / f"packages/core/dist/l{index}", f"l{index + 1}" if index + 1 < links else "../tools/cli.js")
+    link(root / "packages/core/dist/cli.js", "l1")
+
+    found = check_prerequisites.command_resolution_roots(str(root), _command_manifest(root))
+
+    if hops <= 40:
+        assert found == {"packages/core/tools/node_modules"}, found
+    else:
+        assert found is None
+
+
+def test_command_lookup_roots_are_undecided_where_node_and_the_system_part(tmp_path):
+    from dependency_layout_support import write as write_file
+
+    root = tmp_path / "checkout"
+    for path in ("tools/cli.js", "other/cli.js"):
+        write_file(root / "packages/core" / path, "require('tiny');\n")
+    (root / "packages/core/other/v1").mkdir(parents=True)
+    link(root / "packages/core/tools/current", "../other/v1")
+    link(root / "packages/core/dist/cli.js", "../../cli/node_modules/@demo/core/tools/current/../cli.js")
+
+    assert check_prerequisites.command_resolution_roots(str(root), _command_manifest(root)) is None
