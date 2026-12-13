@@ -470,7 +470,7 @@ def _capture_basis(options: argparse.Namespace) -> str:
 
 
 def _capture_hosted_dependencies(
-    options: argparse.Namespace, scratch_path: Path, budget: DeadlineBudget
+    options: argparse.Namespace, scratch_path: Path, budget: DeadlineBudget, *, image_root: Path | None = None
 ) -> dict[str, object] | None:
     """Detach ignored pnpm roots from the disposable arena before Core starts.
 
@@ -478,7 +478,9 @@ def _capture_hosted_dependencies(
     ``--lh``, unhosted run-json and the explicit opt-out keep their original
     behavior and produce no capture record (``None``). An ``empty`` record (no
     ``node_modules``) is returned as it is, for the observation; the caller
-    hands only a non-empty record to the controller.
+    hands only a non-empty record to the controller. ``image_root`` is the
+    caller's workspace the arena was copied from: the image's absolute links
+    name places in it.
     """
     if (
         bool(getattr(options, "no_dependency_materialization", False))
@@ -494,6 +496,7 @@ def _capture_hosted_dependencies(
             max_total_bytes=options.snapshot_max_total_bytes,
             deadline=budget.deadline_unix,
             basis=_capture_basis(options),
+            image_root=image_root,
         )
     except DependencyIntegrityError:
         # The arena could not be restored after a partial move.  Starting Core
@@ -854,7 +857,7 @@ async def run_lh_document(
         scratch_path = Path(scratch)
         options.workdir = prepare_arena(target, scratch_path)
         baseline = _git(options.workdir, "rev-parse", "HEAD^{tree}").stdout.strip()
-        capture = _capture_hosted_dependencies(options, scratch_path, budget)
+        capture = _capture_hosted_dependencies(options, scratch_path, budget, image_root=target)
         if isinstance(capture, dict) and request.preflight is not None:
             # Both verdicts stay on the record: the preflight on the caller's
             # workspace and the capture on the prepared arena.

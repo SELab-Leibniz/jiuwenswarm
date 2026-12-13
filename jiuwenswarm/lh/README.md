@@ -201,8 +201,8 @@ P1 可以在临时检出中复测。只有 Core 在候选上实际运行检查�
 `--no-dependency-materialization` 为 hosted native suite 关闭下文所述的离线 pnpm/npm 捕获与逐角色、逐验证物化；
 benchmark、unhosted 和直接 `--lh` 不受影响。
 `--dependency-parity verifier`（只在 hosted suite 下生效）把任务镜像原地安装的依赖树逐字节交给检查，与 verifier 运行补丁时使用的树一致：
-不看布局与 lock，只要求每个外层 `node_modules` 是真实目录、其下没有入库文件、被入库规则忽略；指向工作区内的绝对链接改写为指向检出中
-同一位置的相对链接，指向工作区外的保持原样并记警告；候选自己的 `node_modules` 不阻止交接。默认 `lock` 仍先证明依赖树与入库 lock 一致。
+不看布局与 lock，只要求每个外层 `node_modules` 是真实目录、其下没有入库文件、被入库规则忽略；指向工作区内（包括 arena 所拷贝的调用方
+工作区内）的绝对链接改写为指向检出中同一位置的相对链接，指向工作区外的（以及调用方的 `.git`、`.pact`）保持原样并记警告；候选自己的 `node_modules` 不阻止交接。默认 `lock` 仍先证明依赖树与入库 lock 一致。
 Linux root 环境下可通过 `--reviewer-uid` / `--reviewer-gid` 配置专用 Reviewer 身份。
 
 ### Hosted pnpm/npm 依赖物化

@@ -24,6 +24,10 @@ R3. **链接。** 根内的相对链接照原样，须真实解析在工作区�
     在检出中它到达检出自己的（已打补丁的）源码，与 verifier 中到达打过补丁的工作区一致。改写后的链接同样须真实解析在工作区之内
     （否则 `link_escapes`），交接与复原时再按「不越出检出」核对。指向工作区外的绝对链接保持原样，标记 `outside`，记警告
     `absolute_link_outside_workspace`：verifier 读取的是同一个不受补丁影响的路径。只有 `image-tree` 的 manifest 可以带 `outside` 链接。
+    捕获在 arena 上进行，而 arena 是调用方工作区（如 `/app`）的拷贝，镜像里的绝对链接写的仍是调用方的路径；因此捕获同时接收 arena 的来源
+    `image_root`，目标落在 `image_root` 内的绝对链接按 arena 内对应位置改写（同样记录 `original_target`，同样须真实解析在工作区内）。
+    arena 不复制的部分（任一级为 `.git` 或 `.pact`）按 `outside` 保留原样并记警告：delivered 补丁按 `git status` 收集，从不包含 `.git`，
+    `.pact` 是控制器自己的状态，verifier 读到的与原路径相同，保留原链接与之一致；拒绝则会让整个捕获失败而得不到任何好处。
 R4. **不适用的规则。** P1、P3、bin 规范化、夹具与遮蔽等 lock 一致性规则；P4 的候选标识核对（候选改动 manifest 或 lock 时 verifier 仍使用
     镜像的树）；P5 中「候选初始根位于捕获查找路径上即拒绝交接」及其命令查找建模（40 跳上限、两种读法）；规则 A 的资格证明。
 R5. **保留的保证。** C1（manifest 摘要绑定、交接状态表、失败时拒绝整个检查集合）、guard 在检查之间的复原（包括改写的链接与 `outside`

@@ -324,3 +324,47 @@ def test_a_link_a_check_changes_is_put_back_before_the_next(tmp_path, path, expe
 
     after = next(row for row in rows if row["name"] == "after")
     assert after["status"] == "passed", after
+
+
+def _arena_copied_from(original: Path, arena: Path) -> None:
+    """The caller's workspace ``original`` and the arena copied from it: the image's links still name ``original``."""
+    original.mkdir(parents=True)
+    write(original / "shared/index.js", "module.exports = 'original';\n")
+    write(original / ".git/HEAD", "ref: refs/heads/main\n")
+    _eicrud(arena)
+    (arena / "cli/node_modules/@eicrud/shared").unlink()
+    link(arena / "cli/node_modules/@eicrud/shared", str(original.resolve() / "shared"))
+    link(arena / "cli/node_modules/head", str(original.resolve() / ".git/HEAD"))
+
+
+def test_a_link_naming_the_caller_s_workspace_reaches_the_arena_copy_s_own_source(tmp_path):
+    original = tmp_path / "caller"
+    repo = tmp_path / "repo"
+    _arena_copied_from(original, repo)
+
+    record = capture_dependency_input(
+        repo, tmp_path / "dependency-input", deadline=time.time() + 60, basis=BASIS_IMAGE_TREE, image_root=original,
+    )
+
+    assert record["status"] == "ready", record
+    entries = {item["path"]: item for item in _manifest_of(record)["entries"]}
+    shared = entries["cli/node_modules/@eicrud/shared"]
+    assert (shared["target"], shared["original_target"]) == ("../../../shared", str(original.resolve() / "shared"))
+    # .git is not copied into the arena and no patch reaches it: kept as it is, and reported.
+    assert entries["cli/node_modules/head"].get("outside") is True
+    assert record["resolution_warnings"]["samples"] == ["cli/node_modules/head"], record
+    _patch_shared(repo)
+    row = _run(tmp_path, repo, record, "grep -q PATCHED cli/node_modules/@eicrud/shared/index.js")
+    assert row["dependency_handoff"]["state"] == "materialized_watched", row["dependency_handoff"]
+    assert row["status"] == "passed", row
+
+
+def test_without_the_caller_s_workspace_such_a_link_stays_outside(tmp_path):
+    original = tmp_path / "caller"
+    repo = tmp_path / "repo"
+    _arena_copied_from(original, repo)
+
+    record = _image_tree(repo, tmp_path)
+
+    assert record["status"] == "ready", record
+    assert "cli/node_modules/@eicrud/shared" in record["resolution_warnings"]["samples"], record

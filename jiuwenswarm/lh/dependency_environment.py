@@ -849,12 +849,13 @@ def _scan_manifest(
     deadline: float | None,
     clock: Callable[[], float],
     image_tree_base: str | None = None,
+    image_root: str | None = None,
 ) -> tuple[dict[str, object], ...]:
     """Every entry of the moved roots: files by size, mode and digest, links by target.
 
     ``image_tree_base`` (the workspace the roots were moved from) hands links
     over as the image-tree basis does (``_image_tree_link``); without it an
-    absolute link is refused.
+    absolute link is refused. ``image_root`` is the workspace it was copied from.
     """
     entries: list[dict[str, object]] = []
     total = 0
@@ -885,7 +886,7 @@ def _scan_manifest(
                 if stat.S_ISLNK(info.st_mode):
                     target = os.readlink(child.path)
                     if image_tree_base is not None:
-                        entries.append({"path": name, "kind": "link", **_image_tree_link(name, target, image_tree_base)})
+                        entries.append({"path": name, "kind": "link", **_image_tree_link(name, target, image_tree_base, image_root)})
                     elif os.path.isabs(target):
                         raise _Reject(f"absolute dependency link: {name}", code="absolute_link")
                     else:
@@ -1166,24 +1167,42 @@ def _root_links_contained(
                     _note(findings, _Reject(f"dependency link leaves the workspace: {shown}", code="link_escapes"))
 
 
-def _image_tree_link(name: str, target: str, base: str) -> dict[str, object]:
+# What the arena copy of the caller's workspace leaves out, at every depth (``prepare_arena``).
+_NOT_IN_THE_ARENA = frozenset({".git", ".pact"})
+
+
+def _image_tree_link(name: str, target: str, base: str, image_root: str | None = None) -> dict[str, object]:
     """How the image-tree basis hands over one link below a root.
 
     ``name`` is the link's path relative to the workspace ``base``. A relative
     link is kept as it is. An absolute link naming a place inside the workspace
     becomes the relative link to the same place, its original target recorded:
     in a checkout it then reaches the checkout's own (patched) file, as the
-    image's link reaches the patched workspace in the verifier. An absolute link
-    outside the workspace is kept and marked ``outside``: the verifier reads the
-    same path, which no patch touches.
+    image's link reaches the patched workspace in the verifier.
+
+    ``image_root`` is the workspace ``base`` was copied from (the caller's, for
+    the arena): the image's links still name places in it (``/app/shared``), so
+    a target inside it is read as the same place in ``base`` and rewritten the
+    same way. A place the copy left out (``.git``, ``.pact``) is no part of the
+    patched workspace in the verifier either: such a link is kept as it is.
+
+    Any other absolute link is kept and marked ``outside``: the verifier reads
+    the same path, which no patch touches.
     """
     if not os.path.isabs(target):
         return {"target": target}
     normal = os.path.normpath(target)
     if os.path.commonpath([normal, base]) == base:
-        rewritten = os.path.relpath(normal, os.path.join(base, os.path.dirname(name)))
-        return {"target": rewritten.replace(os.sep, "/"), "original_target": target}
-    return {"target": target, "outside": True}
+        inside = normal
+    elif image_root is not None and os.path.commonpath([normal, image_root]) == image_root:
+        relative = os.path.relpath(normal, image_root)
+        if any(part in _NOT_IN_THE_ARENA for part in relative.split(os.sep)):
+            return {"target": target, "outside": True}
+        inside = base if relative == "." else os.path.join(base, relative)
+    else:
+        return {"target": target, "outside": True}
+    rewritten = os.path.relpath(inside, os.path.join(base, os.path.dirname(name)))
+    return {"target": rewritten.replace(os.sep, "/"), "original_target": target}
 
 
 def _image_tree_links(
@@ -1194,6 +1213,7 @@ def _image_tree_links(
     deadline: float | None,
     clock: Callable[[], float],
     findings: list[Exception],
+    image_root: str | None = None,
 ) -> list[str]:
     """Every link below the roots, as the image-tree basis hands it over; returns the ones kept outside.
 
@@ -1218,7 +1238,7 @@ def _image_tree_links(
                 if not os.path.islink(path):
                     continue
                 shown = os.path.relpath(path, workspace).replace(os.sep, "/")
-                handed = _image_tree_link(shown, os.readlink(path), base)
+                handed = _image_tree_link(shown, os.readlink(path), base, image_root)
                 if handed.get("outside"):
                     outside.append(shown)
                     continue
@@ -1237,6 +1257,7 @@ def _qualify_image_tree(
     deadline: float | None,
     clock: Callable[[], float],
     findings: list[Exception],
+    image_root: str | None = None,
 ) -> tuple[tuple[str, ...], list[str], list[str]]:
     """What the image-tree basis requires of every root, whatever the layout or lock.
 
@@ -1257,6 +1278,7 @@ def _qualify_image_tree(
         findings,
         lambda: _image_tree_links(
             workspace, found, max_entries=max_entries, deadline=deadline, clock=clock, findings=findings,
+            image_root=image_root,
         ),
     )
     _ok, paths = _value(
@@ -2472,6 +2494,7 @@ def capture_dependency_input(
     deadline: float | None = None,
     clock: Callable[[], float] = time.time,
     basis: str = BASIS_TRACKED_LOCK,
+    image_root: Path | None = None,
 ) -> dict[str, object]:
     """Qualify and detach the arena's pnpm roots before Core runs.
 
@@ -2479,10 +2502,12 @@ def capture_dependency_input(
     authorises any role-side materialization. ``basis`` ``image-tree``
     qualifies the roots by the image-tree requirements alone
     (``_qualify_image_tree``) and records no lock identity, expected entries or
-    edges; links are handed over as ``_image_tree_link`` says.
+    edges; links are handed over as ``_image_tree_link`` says, ``image_root``
+    being the workspace the arena was copied from (its absolute links name it).
     """
     workspace = Path(workspace).expanduser().resolve()
     input_root = Path(input_root).expanduser().resolve()
+    origin = str(Path(image_root).expanduser().resolve()) if image_root is not None else None
     result: dict[str, object] = {
         "schema": CAPTURE_SCHEMA,
         "status": "skipped",
@@ -2535,6 +2560,7 @@ def capture_dependency_input(
             identity: dict[str, str] = {}
             roots, outside, paths = _qualify_image_tree(
                 workspace, found, tracked, max_entries=max_entries, deadline=deadline, clock=clock, findings=findings,
+                image_root=origin,
             )
             if outside:
                 # Kept as they are: the verifier reads the same paths outside the workspace.
@@ -2642,6 +2668,7 @@ def capture_dependency_input(
                 deadline=deadline,
                 clock=clock,
                 image_tree_base=str(workspace) if image_tree else None,
+                image_root=origin,
             )
             if set(materialized_paths(list(entries))) != queried:
                 raise _Reject("the dependency roots changed while they were captured", code="capture_changed")

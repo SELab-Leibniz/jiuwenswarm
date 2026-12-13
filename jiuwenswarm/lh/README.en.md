@@ -614,9 +614,10 @@ exits nonzero.
   dependency tree the task image installed, byte for byte and in place, as the
   verifier runs the delivered patch against it: whatever the layout or lock, each
   outer `node_modules` must only be a real directory holding no tracked file and
-  ignored by the tracked rules; an absolute link into the workspace becomes the
-  relative link to the same place in the checkout, one outside the workspace is
-  kept with a warning, and the candidate's own `node_modules` does not stop the
+  ignored by the tracked rules; an absolute link into the workspace (or into the
+  caller's workspace the arena was copied from) becomes the relative link to the
+  same place in the checkout, one outside it (or into the caller's `.git` or
+  `.pact`) is kept with a warning, and the candidate's own `node_modules` does not stop the
   hand-over. The default, `lock`, still first proves the tree is the one the
   tracked lock describes.
 
