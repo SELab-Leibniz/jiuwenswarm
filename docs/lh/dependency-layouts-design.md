@@ -5,6 +5,37 @@
 对应 issue：SELab-Leibniz/long-horizon-controller#93。本设计是 #93 的**部分修复**：阶段 1 的 4 题、阶段 2 的 4 题为目标，
 它们都要先通过完整资格检查和真实镜像验证才算「接住」；另 2 题需单独开关评审，2 题继续路由并单独跟踪。
 
+## rev 12：对齐 verifier 模式（`--dependency-parity verifier`，待复审）
+
+**目标。** DeepSWE 的 verifier 在任务镜像里原地安装的依赖之上应用候选交付的补丁（按 `git status` 收集所有未被忽略的文件），再运行隐藏测试。
+LH 的公开检查要预测的正是这个结果，所以交接给检查的依赖只需满足三点：与镜像中的依赖逐字节相同、位置相同、在检查之间不被改动。
+依赖树是否与 lock 一致、候选自己提交的 `node_modules` 是否改变解析，都不影响这个预测：verifier 使用同一棵树，也会看到同样的候选文件。
+这一模式在托管评测中成立（任务镜像与 verifier 镜像的依赖集合一致）；在开发者本机上不一定成立，因此做成显式开关，默认仍是 rev 11 的
+lock 校验（`tracked-lock`）。
+
+R1. **开关。** `--dependency-parity verifier` 只在 hosted suite 下生效（与捕获本身的生效条件相同），默认 `lock` 行为不变。捕获记录与
+    manifest 的 `basis` 为 `image-tree`，布局标签为 `image-tree`；`lh.finished.dependency_capture` 的 `basis` 报告实际的 basis。
+R2. **捕获条件。** 不看布局与 lock（单根、多根、workspace、pnpm、npm、yarn、lock 入库与否、多个独立根都可以），只要求每个外层
+    `node_modules`：是真实目录且其上各级都是真实目录、其下没有入库文件、被入库 `.gitignore` 规则忽略；复制会放置的每个路径都按候选的规则被
+    忽略且规则来源入库（P6，批量 check-ignore）。其余照旧：移出工作区、逐文件 sha256 写入 manifest、只读封存；manifest 不记录 lock 标识、
+    预期条目和依赖边。
+R3. **链接。** 根内的相对链接照原样，须真实解析在工作区之内。指向工作区内的绝对链接（如 eicrud 的
+    `cli/node_modules/@eicrud/shared -> /app/shared`）在 manifest 中记录原目标（`original_target`），并改写为指向同一位置的相对链接：
+    在检出中它到达检出自己的（已打补丁的）源码，与 verifier 中到达打过补丁的工作区一致。改写后的链接同样须真实解析在工作区之内
+    （否则 `link_escapes`），交接与复原时再按「不越出检出」核对。指向工作区外的绝对链接保持原样，标记 `outside`，记警告
+    `absolute_link_outside_workspace`：verifier 读取的是同一个不受补丁影响的路径。只有 `image-tree` 的 manifest 可以带 `outside` 链接。
+R4. **不适用的规则。** P1、P3、bin 规范化、夹具与遮蔽等 lock 一致性规则；P4 的候选标识核对（候选改动 manifest 或 lock 时 verifier 仍使用
+    镜像的树）；P5 中「候选初始根位于捕获查找路径上即拒绝交接」及其命令查找建模（40 跳上限、两种读法）；规则 A 的资格证明。
+R5. **保留的保证。** C1（manifest 摘要绑定、交接状态表、失败时拒绝整个检查集合）、guard 在检查之间的复原（包括改写的链接与 `outside`
+    链接）、P6（捕获侧与验证交接后按候选规则复查）、writer 副本的删除与 G1，以及外层根在检查之间的复原与验收资格。
+R6. **预检路由。** 该模式下能捕获即 `supported`（布局 `image-tree`），不路由；只有确实拿不到时（根不是真实目录、根下有入库文件、根未被忽略或
+    规则来源不合法、链接越界、读取失败或超出上限）按原决策表处理，其中只有「仅根本身未被忽略」（`root_not_ignored`）路由。
+R7. **验证。** 用例 `tests/lh/test_dependency_parity.py`：meriyah（lock 未入库）、katex（yarn.lock 与 npm 安装的树）、delegation（两个独立根）
+    的捕获与交接；eicrud 形态的改写链接在验证检出与 writer 中都到达检出自己的（打过补丁的）源码；工作区外的绝对链接保持原样并有警告；候选
+    提交自己的 `node_modules` 时照常交接；检查改动改写链接或 `outside` 链接后在下一条检查前复原；反例：只有根本身未被忽略、整棵树未被忽略、
+    根下有入库文件、根是链接、相对链接越界、改写后越界。默认 basis 不变（`test_the_lock_basis_stays_the_default`）。变异脚本
+    `lh-review/probes/mutations-deps93-parity.sh`（14 个变异，锚点缺失即中止）。
+
 ## rev 11 相对 rev 10 的变化：实现反馈（第 11 轮复审后修订，待复审）
 
 第 11 轮复审（`lh-review/codex-review-rev11-astra63.md`）裁定第 1 项可以接受，其余放宽或者证明不充分，或者实现放宽过宽；另指出 4 处

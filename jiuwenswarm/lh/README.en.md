@@ -610,6 +610,15 @@ exits nonzero.
 - `--no-dependency-materialization` opts the hosted native suite out of the
   offline pnpm/npm capture and the per-role and per-verification materialization
   described above; it does not change benchmark, unhosted or direct `--lh` runs.
+- `--dependency-parity verifier` (hosted suite only) hands the checks the
+  dependency tree the task image installed, byte for byte and in place, as the
+  verifier runs the delivered patch against it: whatever the layout or lock, each
+  outer `node_modules` must only be a real directory holding no tracked file and
+  ignored by the tracked rules; an absolute link into the workspace becomes the
+  relative link to the same place in the checkout, one outside the workspace is
+  kept with a warning, and the candidate's own `node_modules` does not stop the
+  hand-over. The default, `lock`, still first proves the tree is the one the
+  tracked lock describes.
 
 MemGraph remains disabled by default. Controller retrieval requires both
 `--memgraph-command` and `--memgraph-receipt`. Native MCP retrieval requires
