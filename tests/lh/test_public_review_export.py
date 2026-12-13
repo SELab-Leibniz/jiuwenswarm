@@ -182,3 +182,39 @@ def test_a_missing_directory_whose_parent_exists_is_created(tmp_path):
     result = export_public_review(target, _report(tmp_path), None, None, None)
 
     assert result["written"] is True and (target / DIAGNOSTICS_FILE).is_file()
+
+
+def test_an_incomplete_review_is_read_from_its_recovery_receipt_and_the_recorded_contract(tmp_path):
+    """The failing runs never bind the suite: the receipt and the accepted contract record carry the facts."""
+    report = tmp_path / "selection.json"
+    report.write_text(json.dumps({"long_horizon": {"clarification_attempts": [
+        {"status": "budget_exhausted", "recoverable": {
+            "schema": "long-horizon/public-review-recovery/v1", "reason": "public_evidence_unavailable",
+            "detail": "PublicEvidenceUnavailable: public-verification-ac1: no record of a test run after the edit",
+            "completed_criteria": ["option-depends", "usage-shows-dependency"],
+            "required_criteria": [item["id"] for item in CRITERIA],
+            "completed_count": 2, "required_count": 3, "criterion_index": 3, "criterion_id": "tests-run-after-change",
+            "phase": "generation", "stop_class": "evidence_unavailable", "cause": "evidence_unavailable",
+            "supplement_decision": "unavailable", "supplement_attempts": 1, "supplement_new_files": 4,
+            "degradation": {"reason": "public_evidence_unavailable", "detail": "older"},
+        }},
+    ]}}))
+    root = tmp_path / "lh-out"
+    native = root / "native"
+    native.mkdir(parents=True)
+    stale = {"schema": "pact-runtime/goal-contract/v1", "goal": "g", "acceptance_criteria": [{"id": "stale", "text": "s"}]}
+    current = {"schema": "pact-runtime/goal-contract/v1", "goal": "g", "acceptance_criteria": CRITERIA}
+    (native / "accepted-pact-goal-contract-0001.json").write_text(json.dumps({"value": stale}))
+    (native / "accepted-pact-goal-contract-0004.json").write_text(json.dumps({"value": current}))
+    target = tmp_path / "logs"
+    target.mkdir()
+
+    export_public_review(target, report, root, None, None)
+
+    payload = json.loads((target / DIAGNOSTICS_FILE).read_text())
+    review = payload["public_review"]
+    assert review["source"] == "recovery"
+    assert review["failing_criterion"] == {"index": 3, "id": "tests-run-after-change"}
+    assert "test run after the edit" in review["unavailable_reason"]
+    assert review["degradation"]["supplement_new_files"] == 4
+    assert [row["outcome"] for row in payload["criteria"]] == ["completed", "completed", "failing"]

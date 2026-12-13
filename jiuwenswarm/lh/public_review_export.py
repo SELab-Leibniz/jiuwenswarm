@@ -43,6 +43,8 @@ _MAX_PARSED_RECORDS = 2_000
 _STAGE_SCHEMA = "jiuwenswarm/public-verification-stage/v1"
 _CHECKPOINT_SCHEMA = "jiuwenswarm/reviewed-public-criterion/v1"
 _STAGE_FILE = re.compile(r"public-stage-.+\.json\Z")
+_CONTRACT_FILE = re.compile(r"accepted-pact-goal-contract-(\d+)\.json\Z")
+_RECOVERY_SCHEMA = "long-horizon/public-review-recovery/v1"
 _CHECKPOINT_FILE = re.compile(r"[0-9a-f]{64}\.json\Z")
 _CHECK_ID = re.compile(r"ac(\d+)-check\d+\Z")
 # The sections, most important first; an oversized file drops them from the end.
@@ -79,7 +81,12 @@ def _read_json(path: Path, bound: int) -> Any:
         return None
 
 
-def _contract(report: dict) -> list[dict[str, Any]]:
+def _contract(report: dict, recorded: dict | None) -> list[dict[str, Any]]:
+    """The Goal Contract criteria: the bound suite's, the Work's, else the last one the model produced.
+
+    An incomplete mandatory review never binds the suite, so the contract
+    then exists only as the accepted native record of its generation.
+    """
     long_horizon = report.get("long_horizon") if isinstance(report.get("long_horizon"), dict) else {}
     suite = long_horizon.get("suite") if isinstance(long_horizon.get("suite"), dict) else {}
     contract = suite.get("goal_contract")
@@ -87,6 +94,8 @@ def _contract(report: dict) -> list[dict[str, Any]]:
         budget = report.get("budget") if isinstance(report.get("budget"), dict) else {}
         inputs = budget.get("work_inputs") if isinstance(budget.get("work_inputs"), dict) else {}
         contract = inputs.get("contract")
+    if not isinstance(contract, dict):
+        contract = recorded
     criteria = contract.get("acceptance_criteria") if isinstance(contract, dict) else None
     found: list[dict[str, Any]] = []
     for index, item in enumerate(criteria if isinstance(criteria, list) else [], 1):
@@ -108,12 +117,24 @@ def _suite_verification(report: dict) -> dict:
     return verification if isinstance(verification, dict) else {}
 
 
-def _records(output_root: Path | None) -> tuple[list[dict], list[dict]]:
-    """The public stage receipts and reviewed criterion checkpoints below the run's output."""
+def _recovery(report: dict) -> dict:
+    """The last recoverable public review receipt the controller recorded (an incomplete review's)."""
+    long_horizon = report.get("long_horizon") if isinstance(report.get("long_horizon"), dict) else {}
+    attempts = long_horizon.get("clarification_attempts")
+    for attempt in reversed(attempts if isinstance(attempts, list) else []):
+        receipt = attempt.get("recoverable") if isinstance(attempt, dict) else None
+        if isinstance(receipt, dict) and receipt.get("schema") == _RECOVERY_SCHEMA:
+            return receipt
+    return {}
+
+
+def _records(output_root: Path | None) -> tuple[list[dict], list[dict], dict | None]:
+    """The public stage receipts, reviewed criterion checkpoints and last Goal Contract below the run's output."""
     stages: list[dict] = []
     checkpoints: list[dict] = []
+    contract: tuple[int, dict] | None = None
     if output_root is None:
-        return stages, checkpoints
+        return stages, checkpoints, None
     seen = parsed = 0
     for directory, names, files in os.walk(output_root, followlinks=False):
         seen += len(names) + len(files)
@@ -121,8 +142,15 @@ def _records(output_root: Path | None) -> tuple[list[dict], list[dict]]:
             break
         for name in sorted(files):
             if parsed >= _MAX_PARSED_RECORDS:
-                return stages, checkpoints
-            if _STAGE_FILE.fullmatch(name):
+                return stages, checkpoints, contract[1] if contract else None
+            accepted = _CONTRACT_FILE.fullmatch(name)
+            if accepted:
+                record = _read_json(Path(directory) / name, _MAX_RECORD_BYTES)
+                parsed += 1
+                value = record.get("value") if isinstance(record, dict) else None
+                if isinstance(value, dict) and (contract is None or int(accepted.group(1)) > contract[0]):
+                    contract = (int(accepted.group(1)), value)
+            elif _STAGE_FILE.fullmatch(name):
                 record = _read_json(Path(directory) / name, _MAX_RECORD_BYTES)
                 parsed += 1
                 if isinstance(record, dict) and record.get("schema") == _STAGE_SCHEMA:
@@ -132,11 +160,17 @@ def _records(output_root: Path | None) -> tuple[list[dict], list[dict]]:
                 parsed += 1
                 if isinstance(record, dict) and record.get("schema") == _CHECKPOINT_SCHEMA:
                     checkpoints.append(record)
-    return stages, checkpoints
+    return stages, checkpoints, contract[1] if contract else None
 
 
-def _public_review(verification: dict, criteria: list[dict], public_review: dict | None) -> dict[str, Any]:
+def _public_review(
+    verification: dict, recovery: dict, criteria: list[dict], public_review: dict | None,
+) -> dict[str, Any]:
+    """How the review ended: the bound suite's degradation, else the incomplete review's receipt."""
     degradation = verification.get("degradation") if isinstance(verification.get("degradation"), dict) else {}
+    if not degradation and recovery:
+        nested = recovery.get("degradation") if isinstance(recovery.get("degradation"), dict) else {}
+        degradation = {**nested, **{key: value for key, value in recovery.items() if value is not None}}
     closed = {
         name: _label(degradation.get(name))
         for name in ("reason", "phase", "stop_class", "cause", "supplement_decision")
@@ -150,6 +184,7 @@ def _public_review(verification: dict, criteria: list[dict], public_review: dict
     failing = next((dict(index=item["index"], id=item["id"]) for item in criteria if item["index"] == index), None)
     detail = degradation.get("detail")
     return {
+        "source": "suite" if verification.get("degradation") else "recovery" if recovery else None,
         "status": _label(verification.get("status")),
         "requires_complete_review": verification.get("requires_complete_review") is True,
         "lh_finished": public_review if isinstance(public_review, dict) else None,
@@ -160,7 +195,9 @@ def _public_review(verification: dict, criteria: list[dict], public_review: dict
     }
 
 
-def _criteria(verification: dict, criteria: list[dict], checkpoints: list[dict], failing: int | None) -> list[dict]:
+def _criteria(
+    verification: dict, recovery: dict, criteria: list[dict], checkpoints: list[dict], failing: int | None,
+) -> list[dict]:
     from_checks: dict[int, int] = {}
     checks = verification.get("checks") if verification.get("status") == "ready" else None
     for check in checks if isinstance(checks, list) else []:
@@ -174,12 +211,14 @@ def _criteria(verification: dict, criteria: list[dict], checkpoints: list[dict],
         reviewed = value.get("checks")
         if type(criterion.get("text")) is str and isinstance(reviewed, list):
             by_text[criterion["text"][:_MAX_CRITERION_TEXT]] = len(reviewed)
+    completed = recovery.get("completed_criteria") if isinstance(recovery.get("completed_criteria"), list) else []
     rows = []
     for item in criteria:
         count = from_checks.get(item["index"])
         if count is None:
             count = by_text.get(item["text"]) if item["text"] is not None else None
-        outcome = "completed" if count is not None else "failing" if item["index"] == failing else "incomplete"
+        done = count is not None or (item["id"] is not None and item["id"] in completed)
+        outcome = "completed" if done else "failing" if item["index"] == failing else "incomplete"
         rows.append({"index": item["index"], "outcome": outcome, "public_checks": count})
     return rows
 
@@ -216,17 +255,18 @@ def build_public_review_diagnostics(
     """The diagnostics of one run, from its selection report, its output tree and the closed projections."""
     report = _read_json(selection, _MAX_SELECTION_BYTES) if selection is not None else None
     report = report if isinstance(report, dict) else {}
-    criteria = _contract(report)
+    stages, checkpoints, recorded = _records(output_root)
+    criteria = _contract(report, recorded)
     verification = _suite_verification(report)
-    stages, checkpoints = _records(output_root)
-    review = _public_review(verification, criteria, public_review)
+    recovery = _recovery(report)
+    review = _public_review(verification, recovery, criteria, public_review)
     failing = review["degradation"]["criterion_index"]
     return {
         "schema": DIAGNOSTICS_SCHEMA,
         "truncated_sections": [],
         "contract": {"criteria": criteria},
         "public_review": review,
-        "criteria": _criteria(verification, criteria, checkpoints, failing),
+        "criteria": _criteria(verification, recovery, criteria, checkpoints, failing),
         "supplement": _supplement(stages),
         "partial_review_feedback": partial_review_feedback if isinstance(partial_review_feedback, dict) else None,
     }
