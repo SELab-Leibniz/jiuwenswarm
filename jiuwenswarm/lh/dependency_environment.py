@@ -1117,8 +1117,13 @@ def _common_root_checks(
     deadline: float | None,
     clock: Callable[[], float],
     findings: list[Exception],
+    root_ignored: bool = True,
 ) -> None:
-    """The safety checks every root of every layout must pass."""
+    """The safety checks every root of every layout must pass.
+
+    ``root_ignored`` asks Git about the bare root path too; the image-tree basis
+    leaves it out (``_assert_materialized_ignored`` with ``files_only``).
+    """
     for relative, info in found:
         if not _safe_relative(relative):
             findings.append(_Reject(f"unsupported dependency root: {relative!r}", code="root_path_unsafe"))
@@ -1128,7 +1133,8 @@ def _common_root_checks(
         _passes(findings, _assert_safe_parents, workspace, relative)
         if any(path == relative or path.startswith(relative + "/") for path in tracked):
             findings.append(_Reject(f"tracked file exists under dependency root: {relative}", code="tracked_under_root"))
-        _passes(findings, _assert_ignored, workspace, relative, deadline=deadline, clock=clock)
+        if root_ignored:
+            _passes(findings, _assert_ignored, workspace, relative, deadline=deadline, clock=clock)
 
 
 def _root_links_contained(
@@ -1267,7 +1273,10 @@ def _qualify_image_tree(
     stays inside the workspace unless it is an absolute one outside it. Returns
     the roots, the links kept outside the workspace and the queried paths.
     """
-    _common_root_checks(workspace, found, tracked, deadline=deadline, clock=clock, findings=findings)
+    # Only what the roots hold must be ignored: a directory never shows in `git status`.
+    _common_root_checks(
+        workspace, found, tracked, deadline=deadline, clock=clock, findings=findings, root_ignored=False,
+    )
     roots = tuple(
         relative
         for relative, info in found
@@ -1285,6 +1294,7 @@ def _qualify_image_tree(
         findings,
         lambda: _assert_materialized_ignored(
             workspace, roots, tracked, max_entries=max_entries, deadline=deadline, clock=clock, findings=findings,
+            files_only=True,
         ),
     )
     return roots, list(outside or []), list(paths or [])
@@ -1456,6 +1466,7 @@ def _assert_materialized_ignored(
     deadline: float | None,
     clock: Callable[[], float],
     findings: list[Exception] | None = None,
+    files_only: bool = False,
 ) -> list[str]:
     """P6 at capture: every path the copy materializes is ignored by a tracked ``.gitignore``.
 
@@ -1485,7 +1496,8 @@ def _assert_materialized_ignored(
         return paths
     sources = {path for path in tracked if path.rsplit("/", 1)[-1] == ".gitignore"}
     problems: list[Exception] = []
-    for path, kind in ignore_findings(verdicts, sources):
+    # files_only: the image-tree basis judges files and links alone (``ignore_findings``).
+    for path, kind in ignore_findings(verdicts, sources, files_only=files_only):
         if path.rstrip("/") in roots and kind == "not_ignored":
             code = "root_not_ignored"
         else:

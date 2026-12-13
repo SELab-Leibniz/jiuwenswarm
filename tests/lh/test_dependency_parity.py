@@ -78,6 +78,18 @@ def _delegation(root: Path) -> None:
     _install(root, "b/node_modules/tiny", "tiny", "2.0.0")
 
 
+def _contents_only_ignored(root: Path) -> None:
+    """`node_modules/**`: everything below the root is ignored, the bare directory is not; git status shows nothing."""
+    _repo(root, {".gitignore": "node_modules/**\n", "package.json": _manifest("app")})
+    _install(root, "node_modules/tiny", "tiny")
+
+
+def _only_files_ignored(root: Path) -> None:
+    """Every file below the root is ignored, no directory is: git status still shows nothing of the tree."""
+    _repo(root, {".gitignore": "*.js\npackage.json\n!/package.json\n", "package.json": _manifest("app")})
+    _install(root, "node_modules/tiny", "tiny")
+
+
 def _image_tree(repo: Path, tmp_path: Path) -> dict:
     return capture_dependency_input(
         repo, tmp_path / "dependency-input", deadline=time.time() + 60, basis=BASIS_IMAGE_TREE,
@@ -103,6 +115,8 @@ SHAPES = {
     "meriyah-untracked-lock": (_meriyah, ["node_modules"], "node_modules/tiny/index.js"),
     "katex-yarn-lock-npm-tree": (_katex, ["node_modules"], "node_modules/tiny/index.js"),
     "delegation-independent-roots": (_delegation, ["a/node_modules", "b/node_modules"], "b/node_modules/tiny/index.js"),
+    "contents-only-ignored": (_contents_only_ignored, ["node_modules"], "node_modules/tiny/index.js"),
+    "only-files-ignored": (_only_files_ignored, ["node_modules"], "node_modules/tiny/index.js"),
 }
 
 
@@ -138,10 +152,10 @@ def test_the_lock_basis_stays_the_default(tmp_path):
     assert unsupported_dependency_layout(repo, deadline=time.time() + 60).layout != "image-tree"
 
 
-def _eicrud(root: Path) -> None:
+def _eicrud(root: Path, ignore: str = "node_modules/\n") -> None:
     """The image links cli's @eicrud/shared to the workspace's own shared/ by an absolute path."""
     _repo(root, {
-        ".gitignore": "node_modules/\n",
+        ".gitignore": ignore,
         "shared/package.json": jtext({"name": "@eicrud/shared", "version": "1.0.0"}),
         "shared/index.js": "module.exports = 'original';\n",
         "cli/package.json": jtext({"name": "cli", "version": "1.0.0"}),
@@ -228,10 +242,11 @@ def test_a_candidate_s_own_node_modules_does_not_stop_the_hand_over(tmp_path):
     assert row["status"] == "passed", row
 
 
-def _root_not_ignored(root: Path) -> None:
-    # Only its contents are ignored: the root itself would be part of the patch.
-    _repo(root, {".gitignore": "node_modules/**\n", "package.json": _manifest("app")})
+def _partly_ignored(root: Path) -> None:
+    # node_modules/other is not ignored: its files would be part of the patch the verifier applies.
+    _repo(root, {".gitignore": "node_modules/tiny/\n", "package.json": _manifest("app")})
     _install(root, "node_modules/tiny", "tiny")
+    _install(root, "node_modules/other", "other")
 
 
 def _nothing_ignored(root: Path) -> None:
@@ -268,7 +283,7 @@ def _rewritten_link_leaving_the_workspace(root: Path) -> None:
 
 
 REFUSED = {
-    "root-not-ignored": (_root_not_ignored, "root_not_ignored"),
+    "partly-ignored": (_partly_ignored, "entry_not_ignored"),
     "nothing-ignored": (_nothing_ignored, "entry_not_ignored"),
     "tracked-file-under-the-root": (_tracked_file_under_the_root, "tracked_under_root"),
     "root-is-a-link": (_root_is_a_link, "root_not_directory"),
@@ -326,12 +341,12 @@ def test_a_link_a_check_changes_is_put_back_before_the_next(tmp_path, path, expe
     assert after["status"] == "passed", after
 
 
-def _arena_copied_from(original: Path, arena: Path) -> None:
+def _arena_copied_from(original: Path, arena: Path, ignore: str = "node_modules/\n") -> None:
     """The caller's workspace ``original`` and the arena copied from it: the image's links still name ``original``."""
     original.mkdir(parents=True)
     write(original / "shared/index.js", "module.exports = 'original';\n")
     write(original / ".git/HEAD", "ref: refs/heads/main\n")
-    _eicrud(arena)
+    _eicrud(arena, ignore)
     (arena / "cli/node_modules/@eicrud/shared").unlink()
     link(arena / "cli/node_modules/@eicrud/shared", str(original.resolve() / "shared"))
     link(arena / "cli/node_modules/head", str(original.resolve() / ".git/HEAD"))
@@ -368,3 +383,22 @@ def test_without_the_caller_s_workspace_such_a_link_stays_outside(tmp_path):
 
     assert record["status"] == "ready", record
     assert "cli/node_modules/@eicrud/shared" in record["resolution_warnings"]["samples"], record
+
+
+def test_eicrud_s_own_ignore_rules_and_caller_links_are_handed_over(tmp_path):
+    """The real eicrud image: `/node_modules` and `**/node_modules/**`, so `cli/node_modules` itself is not ignored."""
+    original = tmp_path / "caller"
+    repo = tmp_path / "repo"
+    _arena_copied_from(original, repo, ignore="/node_modules\n**/node_modules/**\n")
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60, basis=BASIS_IMAGE_TREE)
+    record = capture_dependency_input(
+        repo, tmp_path / "dependency-input", deadline=time.time() + 60, basis=BASIS_IMAGE_TREE, image_root=original,
+    )
+
+    assert (decision.status, decision.routes) == ("supported", False), decision
+    assert record["status"] == "ready", record
+    _patch_shared(repo)
+    row = _run(tmp_path, repo, record, "grep -q PATCHED cli/node_modules/@eicrud/shared/index.js")
+    assert row["dependency_handoff"]["state"] == "materialized_watched", row["dependency_handoff"]
+    assert row["status"] == "passed", row

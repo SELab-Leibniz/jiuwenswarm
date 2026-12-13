@@ -434,7 +434,12 @@ def parse_ignore_verdicts(output: bytes, paths: list[str]) -> dict[str, tuple[st
     return verdicts
 
 
-def ignore_findings(verdicts: dict[str, tuple[str, str]], sources: set[str] | frozenset[str]) -> list[tuple[str, str]]:
+def ignore_findings(
+    verdicts: dict[str, tuple[str, str]],
+    sources: set[str] | frozenset[str],
+    *,
+    files_only: bool = False,
+) -> list[tuple[str, str]]:
     """Each queried path that is not ignored, or whose deciding rule has no legitimate source.
 
     A path is ignored exactly when a rule decides it and that rule is not a
@@ -443,9 +448,16 @@ def ignore_findings(verdicts: dict[str, tuple[str, str]], sources: set[str] | fr
     ``.gitignore`` files whose working copy is the committed one), never from
     ``info/exclude``, a user-level excludes file or a ``.gitignore`` shipped
     inside a dependency. Returns ``(path, "not_ignored" | "rule_source")``.
+
+    ``files_only`` (the image-tree basis) judges files and links alone: a
+    directory, the root included, never appears in ``git status`` and so never
+    in a delivered patch; only what it holds can (``**/node_modules/**``
+    ignores everything below ``cli/node_modules`` but not the bare directory).
     """
     found: list[tuple[str, str]] = []
     for path, (source, pattern) in verdicts.items():
+        if files_only and path.endswith("/"):
+            continue
         if not pattern or pattern.startswith("!"):
             found.append((path, "not_ignored"))
         elif source not in sources:
@@ -471,12 +483,13 @@ def _tracked_rule_files(root: str) -> set[str] | None:
     return {name for name in names if name.rsplit("/", 1)[-1] == ".gitignore"}
 
 
-def _candidate_ignore_problem(root: str, entries: list) -> str | None:
+def _candidate_ignore_problem(root: str, entries: list, *, files_only: bool = False) -> str | None:
     """P6 after the copy: every materialized path is ignored by the candidate's tracked rules.
 
     Asked once, on the real copied directories, so a ``.gitignore`` that came
     with a dependency is read where Git would read it -- and refused as a rule
-    source. ``None`` when every path is ignored by a legitimate rule.
+    source. ``None`` when every path is ignored by a legitimate rule;
+    ``files_only`` as in ``ignore_findings``.
     """
     paths = materialized_paths(entries)
     if not paths:
@@ -492,7 +505,7 @@ def _candidate_ignore_problem(root: str, entries: list) -> str | None:
     sources = _tracked_rule_files(root)
     if verdicts is None or sources is None:
         return "not_ignored_by_candidate: the candidate's ignore rules could not be read"
-    found = ignore_findings(verdicts, sources)
+    found = ignore_findings(verdicts, sources, files_only=files_only)
     if found:
         path, kind = found[0]
         return f"not_ignored_by_candidate: {path} ({kind})"
@@ -1390,7 +1403,9 @@ def _hand_over(input_dir: Path, root: str, manifest: dict, *, blocked: str | Non
             "candidate_resolution_root",
             f"the candidate's own dependency root would change a captured resolution: {blocked}",
         )
-    for relative in roots:
+    # The image-tree basis asks only about what the roots hold, after the copy (P6 below):
+    # a directory never shows in `git status`, so it need not be ignored itself.
+    for relative in roots if manifest.get("basis") != _IMAGE_TREE_BASIS else ():
         # The root does not exist yet: the trailing slash lets a directory-only rule match it.
         ignored = _git(["check-ignore", "-q", "--no-index", "--", relative + "/"], root).returncode
         if ignored != 0:
@@ -1430,7 +1445,9 @@ def _hand_over(input_dir: Path, root: str, manifest: dict, *, blocked: str | Non
         return done("copy_failed_dirty", f"dependency copy failed and its removal was not confirmed: {exc}")
     # P6, now that the copied directories exist: Git reads the rule files inside them too.
     try:
-        problem = _candidate_ignore_problem(root, manifest["entries"])
+        problem = _candidate_ignore_problem(
+            root, manifest["entries"], files_only=manifest.get("basis") == _IMAGE_TREE_BASIS
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         problem = f"not_ignored_by_candidate: the candidate's ignore rules could not be read: {exc}"
     if problem is not None:
