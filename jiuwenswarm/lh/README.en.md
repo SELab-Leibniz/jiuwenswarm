@@ -542,7 +542,9 @@ and content at every boundary and before every derived start, and the
 `node_modules` between a command and its package count among the candidate roots
 checked before the hand-over (command paths resolved as they will be once the
 copy is placed: the copy's components from the manifest, the rest from the
-candidate's checkout); a workspace declaration error the lock and the
+candidate's checkout; a path follows at most 40 links, and past that, or where
+Node and the system resolve it to different files, any candidate root blocks
+the hand-over); a workspace declaration error the lock and the
 tracked manifests decide alone is `workspace_declaration_mismatch`, never
 folded; a pnpm package's own bins may sit in
 its own `node_modules/.bin`. Independent npm subprojects (beside, at most, a root npm

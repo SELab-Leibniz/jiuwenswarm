@@ -388,6 +388,26 @@ testem ×2、katex、sql-formatter 按预期路由；kea、koota `ready`。另�
     `directories.bin`，该目录因此不是入口。用例 `test_pnpm_reads_a_package_entries_with_its_own_bin_rule`，变异 `fixture-entries-pnpm`。
 53. 非阻塞 3（孪生 workspace 命令测试补入不同 `tiny` 版本的嵌套 importer）本轮未做，现有用例已能证明真实位置的保护。
 
+**L. 第 17 轮复审的修订（待复审）。** 第 16 轮的夹具深层检查已关闭。下面回应剩余 1 个阻塞项的两种情形与非阻塞 1、2；每项先有复现反例的测试
+（在 `e963d0c2` 上失败），并有独立变异。不扩大支持的布局，不改路由优先级。
+
+54. **命令路径的链接数上限（阻塞 1，修正第 49 条）。** 第 49 条把一条路径上的捕获链接与候选链接合计限制在 32 个，超过即跳过该命令，其查找目录
+    因而缺失；而 Linux 一条路径可以跟随 40 个链接，33–40 个链接的命令能正常运行。现在上限与 Linux 的 MAXSYMLINKS 一致（40）；超过上限时不再
+    跳过，而是判定该命令的查找目录「未定」：此时候选的任何初始根都视为会被查找，有初始根即 `candidate_resolution_root`，不交接。用例
+    `test_command_lookup_roots_follow_every_link_a_path_may_take_and_no_more`（33、40、41 个链接）与端到端的
+    `test_a_long_link_chain_to_a_command_still_counts_its_lookup_roots`（32、33、40；本机系统跟随不了的链接数会跳过，Linux 上全部执行）；
+    变异 `p5-command-hop-bound`、`p5-command-undecided`、`p5-command-undecided-blocks`。
+55. **Node 与系统解析不同的命令路径（阻塞 1）。** Node 的 `fs.realpathSync`（CommonJS 主模块的解析）先规范化路径，展开链接时把链接目标与剩余
+    部分拼接后再规范化，因此链接目标中的 `current/..` 在 `current` 被解析之前就已折叠；系统则先跟随 `current` 再处理 `..`。命令文件与提供者
+    现在按两种读法各解析一次（`_resolved_before_copy` 的 `lexical`），两者不一致即判定查找目录未定，按第 54 条处理，不再只取系统的读法。用例
+    `test_command_lookup_roots_are_undecided_where_node_and_the_system_part` 与端到端的
+    `test_a_command_path_node_reads_otherwise_than_the_system_is_not_handed_over`，变异 `p5-command-node-reading`。
+56. **`bin: null` 改链用例的区分度（非阻塞 1）。** 候选的干扰文件移到只有改链后的命令才会查找的 `tools/src/node_modules`，并新增只在旧目录
+    `tools/bin/sub/node_modules` 放干扰文件的正例（应交接）。不跟随候选链接的变异 `p5-command-candidate-links` 现在被这两个参数各自单独杀死。
+57. **importer 依赖字段的显式 `null`（非阻塞 2，补充第 46、51 条）。** 三个依赖字段为映射、缺省或显式 `null`；`null`（YAML 中只写字段名）与缺省
+    相同，表示没有依赖，不是畸形。用例 `test_an_importer_field_written_as_null_reads_as_absent`。非阻塞 3（孪生命令测试的双版本 importer）
+    本轮仍未做。
+
 非阻塞项：恢复前核对与 `package.json` 解析对过深嵌套的 JSON（`RecursionError`）按读取失败处理；最后一条命令的测试增加了恢复后原始字节的断言。
 
 尚未处理的非阻塞项：P6 中根目录带斜杠与不带斜杠查询的统一、旧布局中已声明但磁盘缺失的 workspace link 的专门用例、v1 writer identity
