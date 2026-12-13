@@ -673,22 +673,45 @@ def _null_bin_command_turned_into_a_link(repo: Path) -> None:
         write_file(repo / "packages/core" / path, "#!/usr/bin/env node\nrequire('tiny');\n", 0o755)
 
 
+_RELINK = ("packages/core/tools/bin/sub/core-cli", "../../../../cli/node_modules/@demo/core/tools/src/cli.js")
 COMMANDS_THROUGH_THE_COPY = {
-    "tracked-link-back-through-the-copy": (_command_through_the_copy, "../@demo/core/dist/cli.js", None),
+    # shape: (prepare, shim target, the candidate's relink, the candidate's tiny, hand-over state)
+    "tracked-link-back-through-the-copy": (
+        _command_through_the_copy, "../@demo/core/dist/cli.js", None,
+        "packages/core/tools/node_modules/tiny.js", "candidate_resolution_root",
+    ),
+    # Only the relinked command looks up from tools/src: no rule that ignores the candidate's link sees it.
     "null-bin-command-turned-into-a-link": (
-        _null_bin_command_turned_into_a_link,
-        "../@demo/core/tools/bin/sub/core-cli",
-        ("packages/core/tools/bin/sub/core-cli", "../../../../cli/node_modules/@demo/core/tools/src/cli.js"),
+        _null_bin_command_turned_into_a_link, "../@demo/core/tools/bin/sub/core-cli", _RELINK,
+        "packages/core/tools/src/node_modules/tiny.js", "candidate_resolution_root",
+    ),
+    # The relinked command no longer looks up from its old directory: a root there changes nothing.
+    "null-bin-command-moved-away-from-a-candidate-root": (
+        _null_bin_command_turned_into_a_link, "../@demo/core/tools/bin/sub/core-cli", _RELINK,
+        "packages/core/tools/bin/sub/node_modules/tiny.js", "materialized_watched",
     ),
 }
 
 
+def _hand_over_with_a_candidate_tiny(tmp_path: Path, repo: Path, record: dict, tiny: str) -> dict:
+    from dependency_layout_support import write as write_file
+
+    write_file(repo / tiny, "module.exports = 'candidate';\n")
+    git(repo, "add", "-A")
+    git(repo, "add", "-f", tiny)
+    git(repo, "commit", "-q", "-m", "the candidate's own tiny")
+    checkout = tmp_path / "verification"
+    candidate = checkout_of(repo, checkout)
+    (row,) = run_wrapper(tmp_path, checkout, candidate, [derived("bare", "true")], handed(record))
+    return row["dependency_handoff"]
+
+
 @pytest.mark.parametrize("shape", sorted(COMMANDS_THROUGH_THE_COPY))
 def test_a_command_resolved_back_through_the_copy_still_counts_its_lookup_roots(tmp_path, shape):
-    """Review round 16: the candidate's links and the captured links are followed in turn before the copy."""
+    """Review rounds 16 and 17: the candidate's links and the captured links are followed in turn."""
     from dependency_layout_support import pnpm_shim, write as write_file
 
-    prepare, shim_target, relink = COMMANDS_THROUGH_THE_COPY[shape]
+    prepare, shim_target, relink, tiny, state = COMMANDS_THROUGH_THE_COPY[shape]
     repo = build_pnpm_no_root(tmp_path / "repo")
     prepare(repo)
     git(repo, "add", "-A")
@@ -698,15 +721,7 @@ def test_a_command_resolved_back_through_the_copy_still_counts_its_lookup_roots(
     if relink is not None:
         (repo / relink[0]).unlink()
         link(repo / relink[0], relink[1])
-    write_file(repo / "packages/core/tools/node_modules/tiny.js", "module.exports = 'candidate';\n")
-    git(repo, "add", "-A")
-    git(repo, "add", "-f", "packages/core/tools/node_modules/tiny.js")
-    git(repo, "commit", "-q", "-m", "the candidate's own tiny")
-    checkout = tmp_path / "verification"
-    candidate = checkout_of(repo, checkout)
 
-    (row,) = run_wrapper(tmp_path, checkout, candidate, [derived("bare", "true")], handed(record))
+    handoff = _hand_over_with_a_candidate_tiny(tmp_path, repo, record, tiny)
 
-    assert (row["dependency_handoff"]["status"], row["dependency_handoff"]["state"]) == (
-        "skipped", "candidate_resolution_root",
-    ), row["dependency_handoff"]
+    assert handoff["state"] == state, handoff
