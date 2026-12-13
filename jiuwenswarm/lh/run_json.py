@@ -515,6 +515,18 @@ def _capture_hosted_dependencies(
     return capture
 
 
+def _prepare_hosted_arena(
+    options: argparse.Namespace, target: Path, scratch_path: Path, budget: DeadlineBudget
+) -> dict[str, object] | None:
+    """Copy the caller's workspace ``target`` into the arena, which becomes ``options.workdir``, and capture it.
+
+    The capture learns where the arena came from (``image_root``): the image's
+    absolute links still name places in the caller's workspace.
+    """
+    options.workdir = prepare_arena(target, scratch_path)
+    return _capture_hosted_dependencies(options, scratch_path, budget, image_root=target)
+
+
 def _closed_code(value: object) -> str | None:
     """A reason code as a closed label: a fixed identifier, or ``other``."""
     if value is None:
@@ -855,9 +867,9 @@ async def run_lh_document(
     writer.session_id = f"lh-{writer.request_id}"
     with tempfile.TemporaryDirectory(prefix="jiuwenswarm-lh-arena-") as scratch:
         scratch_path = Path(scratch)
-        options.workdir = prepare_arena(target, scratch_path)
+        capture = _prepare_hosted_arena(options, target, scratch_path, budget)
+        # The arena's committed tree: the capture moves only ignored roots out of it.
         baseline = _git(options.workdir, "rev-parse", "HEAD^{tree}").stdout.strip()
-        capture = _capture_hosted_dependencies(options, scratch_path, budget, image_root=target)
         if isinstance(capture, dict) and request.preflight is not None:
             # Both verdicts stay on the record: the preflight on the caller's
             # workspace and the capture on the prepared arena.

@@ -705,6 +705,39 @@ def test_dependency_parity_selects_the_capture_basis_and_is_reported():
         parse_lh_arguments(["--dependency-parity", "anything"])
 
 
+def test_the_hosted_arena_is_captured_knowing_the_caller_s_workspace(tmp_path, monkeypatch):
+    """The arena is a copy of the caller's workspace: the capture learns which (``image_root``)."""
+    from jiuwenswarm.lh import run_json
+
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    git(caller, "init", "-q")
+    (caller / "package.json").write_text("{}\n")
+    git(caller, "add", "-A")
+    git(caller, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "caller")
+    seen: dict = {}
+
+    def capture(workspace, input_root, **kwargs):
+        seen.update(workspace=Path(workspace), input_root=Path(input_root), **kwargs)
+        return {"schema": CAPTURE_SCHEMA, "status": "empty", "roots": []}
+
+    monkeypatch.setattr(run_json, "capture_dependency_input", capture)
+    monkeypatch.setattr(run_json, "descriptor_cleanup_available", lambda: True)
+    options = parse_lh_arguments(["--dependency-parity", "verifier"])
+    options.workflow, options.hosted_run_json = "suite", True
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    record = run_json._prepare_hosted_arena(
+        options, caller.resolve(), scratch, SimpleNamespace(deadline_unix=time.time() + 60),
+    )
+
+    assert record["status"] == "empty"
+    assert options.workdir == scratch / "source" and (options.workdir / "package.json").is_file()
+    assert seen["workspace"] == options.workdir
+    assert (seen["image_root"], seen["basis"]) == (caller.resolve(), "image-tree")
+
+
 def test_opt_out_is_accepted_by_the_run_json_lh_parser_and_disables_the_scope(tmp_path):
     options = parse_lh_arguments(["--no-dependency-materialization"])
     assert options.no_dependency_materialization is True
