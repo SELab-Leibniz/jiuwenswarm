@@ -48,26 +48,47 @@ def _report(tmp_path: Path, **verification) -> Path:
     return path
 
 
-def _output(tmp_path: Path) -> Path:
-    """The native records: two reviewed criteria and the failing criterion's stage receipt."""
-    root = tmp_path / "lh-out"
-    lane = root / "lanes" / "a"
+def _lane(root: Path, name: str) -> Path:
+    """One public criterion's native runner directory, as the planning runner lays it out."""
+    lane = root / "session" / "native-attempts" / name
     lane.mkdir(parents=True)
-    for number, (criterion, checks) in enumerate(((CRITERIA[0], 2), (CRITERIA[1], 1)), 1):
-        (lane / f"{str(number) * 64}.json").write_text(json.dumps({
-            "schema": "jiuwenswarm/reviewed-public-criterion/v1", "status": "reviewed",
-            "criterion": {"id": "ac1", "text": criterion["text"]},
-            "value": {"status": "ready", "checks": [{"id": f"ac1-check{i}", "command": EVIDENCE} for i in range(checks)]},
+    return lane
+
+
+def _reviewed(lane: Path, criterion: dict, checks: int) -> None:
+    """The lane's generation and review receipts and the reviewed criterion in its own store."""
+    for sequence, stage in ((1, "public-verification-ac1"), (2, "public-verification-review-ac1")):
+        (lane / f"public-stage-{stage}-{sequence:04d}.json").write_text(json.dumps({
+            "schema": "jiuwenswarm/public-verification-stage/v1", "stage": stage, "status": "completed",
+            "supplement_attempts": 0, "supplement_new_files": 0, "tool_calls": [{"result": EVIDENCE}],
         }))
-    (lane / "public-stage-public-verification-ac1-0007.json").write_text(json.dumps({
+    store = lane / "public-verification-checkpoints" / "identity"
+    store.mkdir(parents=True)
+    (store / (str(len(criterion["id"]) % 10) * 64 + ".json")).write_text(json.dumps({
+        "schema": "jiuwenswarm/reviewed-public-criterion/v1", "status": "reviewed",
+        "criterion": criterion,
+        "value": {"status": "ready", "checks": [{"id": f"ac1-check{i}", "command": EVIDENCE} for i in range(checks)]},
+    }))
+
+
+def _unavailable_lane(lane: Path, *, status: str = "unavailable") -> None:
+    (lane / "public-stage-public-verification-ac1-0001.json").write_text(json.dumps({
         "schema": "jiuwenswarm/public-verification-stage/v1", "stage": "public-verification-ac1",
-        "status": "unavailable", "supplement_attempts": 1, "supplement_new_files": 3,
+        "status": status, "supplement_attempts": 1, "supplement_new_files": 3,
         "supplement": {"new_files": ["packages/core/src/usage.ts", "/etc/passwd", "../outside.ts"],
                        "delivered": [{"path": "packages/core/src/usage.ts", "content": EVIDENCE}]},
         "steps": [{"phase": "supplement", "new_files": ["packages/core/test/usage.test.ts"]}],
         "tool_calls": [{"name": "read_file", "result": EVIDENCE}],
         "inspected_paths": ["packages/core/src/usage.ts"],
     }))
+
+
+def _output(tmp_path: Path) -> Path:
+    """Two reviewed criteria, each on its own lane, and the failing criterion's lane."""
+    root = tmp_path / "lh-out"
+    _reviewed(_lane(root, "a"), CRITERIA[0], 2)
+    _reviewed(_lane(root, "b"), CRITERIA[1], 1)
+    _unavailable_lane(_lane(root, "c"))
     return root
 
 
@@ -95,9 +116,13 @@ def test_the_diagnostics_name_the_failing_criterion_and_why(tmp_path):
     assert review["degradation"]["supplement_decision"] == "unavailable"
     assert review["lh_finished"] == closed
     assert payload["criteria"] == [
-        {"index": 1, "outcome": "completed", "public_checks": 2},
-        {"index": 2, "outcome": "completed", "public_checks": 1},
-        {"index": 3, "outcome": "failing", "public_checks": None},
+        {"index": 1, "id": "option-depends", "outcome": "completed", "public_checks": 2},
+        {"index": 2, "id": "usage-shows-dependency", "outcome": "completed", "public_checks": 1},
+        {"index": 3, "id": "tests-run-after-change", "outcome": "failing", "public_checks": None},
+    ]
+    # Every stage receipt names its criterion; the one lane left unnamed is the failing criterion's.
+    assert sorted({(row["criterion_index"], row["criterion_inferred"]) for row in payload["supplement"]["stages"]}) == [
+        (1, False), (2, False), (3, True),
     ]
     assert payload["supplement"]["files"] == ["packages/core/src/usage.ts", "packages/core/test/usage.test.ts"]
     assert payload["partial_review_feedback"] == feedback
@@ -218,3 +243,112 @@ def test_an_incomplete_review_is_read_from_its_recovery_receipt_and_the_recorded
     assert "test run after the edit" in review["unavailable_reason"]
     assert review["degradation"]["supplement_new_files"] == 4
     assert [row["outcome"] for row in payload["criteria"]] == ["completed", "completed", "failing"]
+
+
+# -- the shapes of the first real runs (#49: delegation, jenkins-5316/5317 and 5321) ----------------
+
+PLAN_CONTRACT = {"schema": "pact-runtime/goal-contract/v1", "goal": "g", "acceptance_criteria": [
+    {"id": "plan-fulfilled", "text": "Fulfil every requirement and acceptance criterion in the accepted plan."}]}
+
+
+def _goal(count: int, last: str) -> dict:
+    criteria = [{"id": f"behavior-{index}", "text": f"Observable behavior {index}."} for index in range(1, count)]
+    criteria.append({"id": last, "text": f"The criterion {last}."})
+    return {"schema": "pact-runtime/goal-contract/v1", "goal": "g", "acceptance_criteria": criteria}
+
+
+def _real_report(tmp_path: Path, goal: dict, *, index: int, completed: int, **receipt) -> Path:
+    """No bound suite; the Work's own contract is the outer plan contract; the review's recovery receipt."""
+    ids = [item["id"] for item in goal["acceptance_criteria"]]
+    report = {
+        "budget": {"work_inputs": {"contract": PLAN_CONTRACT}},
+        "long_horizon": {"clarification_attempts": [{"status": "budget_exhausted", "recoverable": {
+            "schema": "long-horizon/public-review-recovery/v1", "required_criteria": ids,
+            "completed_criteria": [value for position, value in enumerate(ids, 1) if position != index][:completed],
+            "completed_count": completed, "required_count": len(ids), "criterion_index": index,
+            "criterion_id": "ac1", "phase": "generation", **receipt,
+        }}]},
+    }
+    path = tmp_path / "selection.json"
+    path.write_text(json.dumps(report))
+    return path
+
+
+def _planning(root: Path, name: str, payload: dict) -> None:
+    folder = root / "session" / "completed-planning"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"binding-{name}.json").write_text(json.dumps({
+        "schema": "long-horizon/completed-planning-stage/v1", "binding": "binding", "stage": name, "payload": payload,
+    }))
+
+
+def _diagnostics(tmp_path: Path, report: Path, root: Path) -> dict:
+    target = tmp_path / "logs"
+    target.mkdir()
+    assert export_public_review(target, report, root, None, None)["written"] is True
+    return json.loads((target / DIAGNOSTICS_FILE).read_text())
+
+
+def test_a_delivery_criterion_left_unavailable_is_named_from_the_planning_checkpoint(tmp_path):
+    """5316/5317: eight criteria; the last, branch-and-commit-delivery, ends unavailable after its supplement."""
+    goal = _goal(8, "branch-and-commit-delivery")
+    report = _real_report(
+        tmp_path, goal, index=8, completed=7, reason="public_evidence_unavailable",
+        stop_class="evidence_unavailable", supplement_decision="unavailable", supplement_attempts=1,
+        detail="PublicEvidenceUnavailable: public-verification-ac1: a detached checkout cannot show the branch",
+    )
+    root = tmp_path / "lh-out"
+    for position, criterion in enumerate(goal["acceptance_criteria"][:7], 1):
+        _reviewed(_lane(root, f"lane-{position}"), criterion, 1)
+    failing_lane = _lane(root, "lane-8")
+    _unavailable_lane(failing_lane)
+    _planning(root, "goal-contract", {"value": goal, "origin": None})
+    _planning(root, "unavailable", {
+        "schema": "long-horizon/public-criterion-unavailable/v1", "criterion": goal["acceptance_criteria"][7],
+        "criterion_index": 8, "origin": {"native_root": str(failing_lane), "references": []},
+    })
+
+    payload = _diagnostics(tmp_path, report, root)
+
+    assert [item["id"] for item in payload["contract"]["criteria"]] == [item["id"] for item in goal["acceptance_criteria"]]
+    assert "plan-fulfilled" not in json.dumps(payload)
+    assert payload["public_review"]["failing_criterion"] == {"index": 8, "id": "branch-and-commit-delivery"}
+    assert [row["outcome"] for row in payload["criteria"]] == ["completed"] * 7 + ["failing"]
+    assert {(row["criterion_index"], row["criterion_inferred"]) for row in payload["supplement"]["stages"]} == {
+        (position, False) for position in range(1, 9)
+    }
+    failing_rows = [row for row in payload["supplement"]["stages"] if row["criterion_index"] == 8]
+    assert [row["criterion_id"] for row in failing_rows] == ["branch-and-commit-delivery"]
+
+
+@pytest.mark.parametrize("other_lane", [False, True], ids=["one-unnamed-lane", "two-unnamed-lanes"])
+def test_a_repair_exhausted_criterion_is_named_from_the_recorded_contract(tmp_path, other_lane):
+    """5321: nine criteria, 7 completed, criterion 4 ran out of artifact repairs; nothing durable names its lane."""
+    goal = _goal(9, "behavior-final")
+    report = _real_report(
+        tmp_path, goal, index=4, completed=7, reason="native_repair_exhausted", stop_class="artifact_invalid",
+        supplement_decision="not_evaluated", supplement_attempts=1,
+        detail="SideCallBudgetExhausted: Public verifier repair budget exhausted",
+    )
+    root = tmp_path / "lh-out"
+    contract_lane = _lane(root, "planner")
+    (contract_lane / "accepted-pact-goal-contract-0003.json").write_text(json.dumps({"value": goal}))
+    for position, criterion in enumerate(goal["acceptance_criteria"], 1):
+        if position not in (4, 9):
+            _reviewed(_lane(root, f"lane-{position}"), criterion, 2)
+    _unavailable_lane(_lane(root, "lane-4"), status="suspended")
+    if other_lane:
+        _unavailable_lane(_lane(root, "lane-9"), status="failed")
+
+    payload = _diagnostics(tmp_path, report, root)
+
+    assert len(payload["contract"]["criteria"]) == 9
+    assert payload["public_review"]["failing_criterion"] == {"index": 4, "id": "behavior-4"}
+    assert payload["public_review"]["degradation"]["stop_class"] == "artifact_invalid"
+    unnamed = [row for row in payload["supplement"]["stages"] if row["stage"] == "public-verification-ac1"
+               and row["status"] in ("suspended", "failed")]
+    if other_lane:
+        # Two lanes nothing names: neither is guessed.
+        assert {row["criterion_index"] for row in unnamed} == {None}
+    else:
+        assert [(row["criterion_index"], row["criterion_inferred"]) for row in unnamed] == [(4, True)]
