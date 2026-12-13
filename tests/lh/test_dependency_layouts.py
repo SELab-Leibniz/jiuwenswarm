@@ -1998,3 +1998,21 @@ def test_pnpm_reads_a_package_entries_with_its_own_bin_rule(tmp_path):
 
     assert decision.status == "supported", decision
     assert record["status"] == "ready", record
+
+
+# -- review round 17 -------------------------------------------------------------------------------
+
+
+def test_an_importer_field_written_as_null_reads_as_absent(tmp_path):
+    # pnpm never writes one, but YAML `optionalDependencies:` with nothing after it is null: no dependencies.
+    repo = build_pnpm_no_root(tmp_path / "repo")
+    lock = PNPM_LOCK.replace("  packages/core:\n    dependencies:\n", "  packages/core:\n    optionalDependencies:\n    dependencies:\n")
+    write(repo / "pnpm-lock.yaml", lock)
+    write(repo / STORE / "lock.yaml", lock)
+    git(repo, "commit", "-q", "-am", "an importer field written as null")
+
+    decision = unsupported_dependency_layout(repo, deadline=time.time() + 60)
+    record = capture(repo, tmp_path)
+
+    assert decision.status == "supported", decision
+    assert record["status"] == "ready", record
