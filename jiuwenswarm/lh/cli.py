@@ -95,6 +95,16 @@ def build_parser(prog: str = "jiuwenswarm --lh") -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--dependency-parity",
+        choices=("lock", "verifier"),
+        default="lock",
+        help=(
+            "Hosted suite only: 'verifier' hands the checks the dependency tree the task image "
+            "installed, byte for byte and in place, as the verifier runs the delivered patch; "
+            "'lock' (default) first proves the tree is the one the tracked lock describes"
+        ),
+    )
+    parser.add_argument(
         "--no-partial-review-feedback",
         action="store_true",
         help=(

@@ -43,6 +43,8 @@ from jiuwenswarm.channels.process_cli.protocol import (
 
 from .checkpoint_guard import sanitize_controller_memory_diagnostic
 from .dependency_environment import (
+    BASIS_IMAGE_TREE,
+    BASIS_TRACKED_LOCK,
     CAPTURE_SCHEMA,
     LAYOUT_LABELS,
     DependencyIntegrityError,
@@ -462,6 +464,11 @@ def _clock_payload(budget: DeadlineBudget) -> dict[str, Any]:
     }
 
 
+def _capture_basis(options: argparse.Namespace) -> str:
+    """The capture basis ``--dependency-parity`` selects: the image's tree, or the tracked lock (default)."""
+    return BASIS_IMAGE_TREE if getattr(options, "dependency_parity", "lock") == "verifier" else BASIS_TRACKED_LOCK
+
+
 def _capture_hosted_dependencies(
     options: argparse.Namespace, scratch_path: Path, budget: DeadlineBudget
 ) -> dict[str, object] | None:
@@ -486,6 +493,7 @@ def _capture_hosted_dependencies(
             scratch_path / "dependency-input",
             max_total_bytes=options.snapshot_max_total_bytes,
             deadline=budget.deadline_unix,
+            basis=_capture_basis(options),
         )
     except DependencyIntegrityError:
         # The arena could not be restored after a partial move.  Starting Core
@@ -528,6 +536,7 @@ def dependency_capture_observation(
         "npm": "npm-root",
         "npm-workspace": "npm-workspace",
         "pnpm-no-root-manifest": "pnpm-no-root-manifest",
+        "image-tree": "image-tree",
     }
     if bool(getattr(options, "no_dependency_materialization", False)) or getattr(options, "workflow", "") != "suite":
         status, reason_code = "disabled", None
@@ -548,7 +557,13 @@ def dependency_capture_observation(
         "preflight_status": preflight.status if preflight is not None else "not_run",
         "preflight_reason_code": _closed_code(preflight.reason_code) if preflight is not None else None,
         "capture_status": status,
-        "basis": "tracked-lock" if status == "ready" and isinstance(capture, dict) and capture.get("basis") == "tracked-lock" else None,
+        "basis": (
+            capture.get("basis")
+            if status == "ready"
+            and isinstance(capture, dict)
+            and capture.get("basis") in (BASIS_TRACKED_LOCK, BASIS_IMAGE_TREE)
+            else None
+        ),
         "layout": layout,
         "roots_count": len(roots) if isinstance(roots, list) else 0,
         "reason_code": reason_code,
@@ -673,7 +688,7 @@ def routing_decision(source: str, request: LHRequest, writer: OneShotWriter) -> 
     except Exception:  # noqa: BLE001 - any contract error keeps LH, which reports it
         return LayoutDecision("invalid_arguments", "argument_validation")
     deadline = min(budget.deadline_unix, _ordinary_deadline(budget) or budget.deadline_unix)
-    return unsupported_dependency_layout(target, deadline=deadline)
+    return unsupported_dependency_layout(target, deadline=deadline, basis=_capture_basis(options))
 
 
 def preflight_decision(source: str, lh_argv: list[str], *, entry: float | None = None) -> LayoutDecision:

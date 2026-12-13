@@ -690,6 +690,21 @@ def test_byte_cap_and_deadline_never_materialize(tmp_path):
     assert not (checkout / "node_modules").exists()
 
 
+def test_dependency_parity_selects_the_capture_basis_and_is_reported():
+    from jiuwenswarm.lh import run_json
+
+    assert run_json._capture_basis(parse_lh_arguments([])) == "tracked-lock"
+    assert run_json._capture_basis(parse_lh_arguments(["--dependency-parity", "lock"])) == "tracked-lock"
+    verifier = parse_lh_arguments(["--dependency-parity", "verifier"])
+    assert run_json._capture_basis(verifier) == "image-tree"
+    verifier.workflow, verifier.hosted_run_json = "suite", True
+    capture = {"status": "ready", "basis": "image-tree", "layout": "image-tree", "roots": ["a/node_modules", "b/node_modules"]}
+    observed = run_json.dependency_capture_observation(verifier, capture, None)
+    assert (observed["basis"], observed["layout"], observed["roots_count"]) == ("image-tree", "image-tree", 2)
+    with pytest.raises(BaseException):
+        parse_lh_arguments(["--dependency-parity", "anything"])
+
+
 def test_opt_out_is_accepted_by_the_run_json_lh_parser_and_disables_the_scope(tmp_path):
     options = parse_lh_arguments(["--no-dependency-materialization"])
     assert options.no_dependency_materialization is True
