@@ -173,7 +173,7 @@
       "source_sha256": "a2ada25efb4c34b53ce977cf30500ae8671e5bd2d6a07e20ea10a2bc94a74484"
     },
     "jiuwenswarm/lh/controller.py": {
-      "sha256": "f065aad05238837a1f5e1e75dfce4b30026950380792bcc59898954c9d4f6701",
+      "sha256": "3de5ed52cf3b6f408890684bd8e3a9a3f26041457d59a3b51f4394777a999fe3",
       "source": "src/long_horizon/controller.py",
       "source_sha256": "a2a623bbcc31fb6a9b36bf245bc7bee34d4ea6a2033c15a96786ef62082a3471"
     },

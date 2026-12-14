@@ -432,6 +432,13 @@ jiuwenswarm-process --lh --help
 
 从旧的 `python -m jiuwenswarm.long_horizon` 迁移时，用 `jiuwenswarm-process --lh --workflow suite --task task.md --cwd /path/to/repo` 启动新 Work。运行原始任务流程时将 `suite` 改为 `benchmark`。[Core 版本、来源和源码校验值](SOURCE.json)
 
+## 首次草稿的兼容性检查
+
+在 `Code` 配置的首次 P0 中，若能安全、快速地验证，Worker 会收到一条建议。修改共享代码前，
+选取一个应保持原有行为的公开调用或针对性测试，记录结果，修改后再运行一次。
+若结果有差异，按公开需求判断。需求明确要求改变的行为以新要求为准。
+这条建议不增加验收条件，不适用于原样传入的提示、失败恢复或未变更草稿重试。
+
 ## 未变更草稿重试（可选）
 
 `--retry-unchanged-draft` 默认关闭，仅对 `Code` 配置生效。开启后，若首次 P0 已完成并封存，

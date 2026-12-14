@@ -3487,7 +3487,11 @@ class LongHorizonBenchmark:
         prompt = (
             self._args.external_prompt_verbatim
             if not unchanged_draft_retry and self._args.external_prompt_verbatim is not None
-            else _p0_prompt(state, unchanged_draft_retry=unchanged_draft_retry)
+            else _p0_prompt(
+                state,
+                unchanged_draft_retry=unchanged_draft_retry,
+                check_compatibility=self._args.profile_name == "Code" and not recover,
+            )
         )
         prior = {"prior_failed_draft": self._stages(state)["p0"]} if recover else {}
         # Persist before admission. A crash after admission still takes the
@@ -6753,7 +6757,9 @@ def _acceptance_input(state: WorkSnapshot) -> dict[str, object]:
     }
 
 
-def _p0_prompt(state: WorkSnapshot, *, unchanged_draft_retry: bool = False) -> str:
+def _p0_prompt(
+    state: WorkSnapshot, *, unchanged_draft_retry: bool = False, check_compatibility: bool = False,
+) -> str:
     lead = (
         "Re-check the fixed benchmark task against the existing checkout before editing. This is one "
         "additional implementation draft after the previous completed turn left the tree exactly equal "
@@ -6763,6 +6769,13 @@ def _p0_prompt(state: WorkSnapshot, *, unchanged_draft_retry: bool = False) -> s
         if unchanged_draft_retry
         else "Implement the fixed benchmark task in this isolated checkout. This is the first implementation. "
     )
+    if check_compatibility and not unchanged_draft_retry:
+        lead += (
+            "Before editing shared code, if safe and quick, run one existing public caller or focused test "
+            "that exercises behavior the request leaves unchanged. Record the result and repeat the same "
+            "check after editing. Investigate unexpected differences against the public contract. Never "
+            "preserve a bug or behavior the request changes just to match the baseline. "
+        )
     return (
         lead
         + "The original requirement below is authoritative. No interactive user is available; document "

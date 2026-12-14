@@ -467,6 +467,8 @@ async def test_default_off_and_non_code_read_only_do_not_retry(
     labels = [row[0] for row in calls]
     assert not outcome.internal_failure, report["internal_failure"]
     assert labels.count("p0") == 1
+    first = next(row[2] for row in calls if row[0] == "p0")
+    assert ("Before editing shared code" in first) == (profile == "Code")
     assert "retry" not in labels
     assert marker_of(args, report, value) is None
 
@@ -656,6 +658,8 @@ async def test_suite_default_retry_produces_a_changed_candidate_and_keeps_origin
     labels = [row[0] for row in calls]
     assert not outcome.internal_failure, report["internal_failure"]
     assert labels == ["p0", "retry"]
+    assert "behavior the request leaves unchanged" in calls[0][2]
+    assert "Before editing shared code" not in calls[1][2]
     assert [
         row["purpose"] for row in report["budget"]["calls"]
         if row["purpose"] == "implementation"

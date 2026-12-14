@@ -673,6 +673,15 @@ jiuwenswarm-process --lh --help
 
 To migrate from `python -m jiuwenswarm.long_horizon`, start a new Work with `jiuwenswarm-process --lh --workflow suite --task task.md --cwd /path/to/repo`. Select `--workflow benchmark` for the original-task workflow. [Core version, origin and per-file hashes](SOURCE.json)
 
+## Compatibility check for the first draft
+
+For the initial `Code` draft (P0), the Worker prompt suggests a quick check when safe.
+Before editing shared code, run an existing public caller or focused test for behavior that
+should stay the same. Record the result and repeat the check after editing. Investigate
+differences against the public requirements, including any intended changes in behavior.
+This advice adds no acceptance condition. It does not apply to verbatim prompts, recovery
+from a failed draft or an unchanged-draft retry.
+
 ## Unchanged-draft retry (opt-in)
 
 `--retry-unchanged-draft` is off by default and applies only to the `Code`
