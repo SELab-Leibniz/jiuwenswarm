@@ -481,6 +481,27 @@ _PUBLIC_UNAVAILABLE_TEXT_LIMIT = 6000
 # same frozen input. A spent opportunity is read from the stage receipt
 # instead; every other skipped or interrupted opportunity stays retryable.
 _PUBLIC_CLOSED_SUPPLEMENT_DECISIONS = frozenset({"no_candidate", "ambiguous_candidate"})
+# How much of the model's own unavailable reason a waiver keeps for the diagnostics.
+_PUBLIC_WAIVED_REASON_LIMIT = 1000
+
+
+def _waivable(criterion: Any, error: BaseException) -> bool:
+    """Whether an original criterion without a public check is waived instead of parked.
+
+    Only a criterion the Goal Contract itself classified ``delivery_workflow``
+    qualifies, and only through the typed ``unavailable`` result of its own
+    generation or review. The kind is read from the contract the review was
+    handed, which was fixed before any candidate existed; no reply of this
+    stage can set or change it. Every other failure keeps its original path.
+    """
+    from jiuwenswarm.long_horizon.clarification.model import PublicEvidenceUnavailable
+
+    return (
+        getattr(criterion, "kind", "behavior") == "delivery_workflow"
+        and isinstance(error, PublicEvidenceUnavailable)
+        and getattr(error, "public_review_stop_class", None) == "evidence_unavailable"
+        and getattr(error, "public_review_phase", None) in _PUBLIC_PENDING_STAGE
+    )
 
 
 @dataclass(frozen=True)
@@ -527,6 +548,9 @@ class NativeStageRunner:
         self.public_concurrency = max(1, int(public_concurrency))
         self.public_review_started = False
         self.public_review_completed: set[str] = set()
+        # The delivery-workflow criteria the latest review waived, in contract
+        # order: ``{criterion_index, criterion_id, phase, reason}`` each.
+        self.public_review_waived: tuple[dict, ...] = ()
         self._public_lane_runners: list[Any] = []
         # Supplement decisions read back from durable unavailable-criterion
         # records. No live child owns them after a resume.
@@ -1774,6 +1798,14 @@ class NativeStageRunner:
         # have joined.
         unavailable: dict[int, BaseException] = {}
         parked: set[str] = set()
+        # Original delivery-workflow criteria whose own review proved that no
+        # public check can be written. They are waived: like a parked
+        # criterion they owe no further call and leave every other lane its
+        # work, but they never decide the terminal outcome and the review is
+        # complete without them. Their original failures are kept only for
+        # the one case where nothing else was reviewed.
+        waived: dict[int, BaseException] = {}
+        self.public_review_waived = ()
         # Criteria whose own native call failed to run, each with the number of
         # new reviewed checks this review had completed at that moment. A later
         # such failure is local only when another original criterion completed
@@ -1795,6 +1827,30 @@ class NativeStageRunner:
         def park(index: int, criterion: Any, error: BaseException) -> None:
             unavailable[index] = error
             parked.add(criterion.id)
+
+        def publish_waived() -> None:
+            rows = []
+            for number in sorted(waived):
+                error = waived[number]
+                reason = getattr(error, "reason", None)
+                rows.append(
+                    {
+                        "criterion_index": number,
+                        "criterion_id": criteria[number - 1].id,
+                        "phase": error.public_review_phase,
+                        "reason": reason[:_PUBLIC_WAIVED_REASON_LIMIT] if type(reason) is str else None,
+                    }
+                )
+            self.public_review_waived = tuple(rows)
+
+        def settle(index: int, criterion: Any, error: BaseException) -> None:
+            """Close an original criterion that has no public check: waive or park it."""
+            if not _waivable(criterion, error):
+                park(index, criterion, error)
+                return
+            waived[index] = error
+            parked.add(criterion.id)
+            publish_waived()
 
         async def evaluate(
             index: int, criterion: Any, *, existing_child: Any = None, allow_defer: bool,
@@ -1822,7 +1878,7 @@ class NativeStageRunner:
                 self.guard()
                 stored = self._stored_unavailable(inputs, criterion, index)
                 if stored is not None:
-                    park(index, criterion, self._restored_unavailable(stored, criterion))
+                    settle(index, criterion, self._restored_unavailable(stored, criterion))
                     return
 
             def optional_allowed() -> bool:
@@ -1905,9 +1961,9 @@ class NativeStageRunner:
                                 # their in-flight and queued originals.
                                 replay_closed = True
                                 for first_index, first in deferrals.items():
-                                    park(first_index, first.criterion, first.error)
+                                    settle(first_index, first.criterion, first.error)
                                 deferrals.clear()
-                                park(index, criterion, exc)
+                                settle(index, criterion, exc)
                                 return
                             deferrals[index] = _DeferredPublicCriterion(
                                 criterion=criterion,
@@ -1921,7 +1977,7 @@ class NativeStageRunner:
                         if proof is not None and roots.get(proof["origin"]["native_root"]) == index:
                             if proof["closed"]:
                                 self._save_unavailable(inputs, criterion, index, proof)
-                            park(index, criterion, exc)
+                            settle(index, criterion, exc)
                             return
                     if self._local_repair_exhaustion(exc, child):
                         # This criterion's own artifact repair turns are spent.
@@ -2045,15 +2101,18 @@ class NativeStageRunner:
             # after every other original criterion has genuinely completed
             # since the deferral. A parked sibling, no new sibling checkpoint,
             # or a local time/quota refusal keep the original stable failure.
+            # A waived sibling is settled: it owes no check and never blocks
+            # the replay.
             for index, record in list(deferrals.items()):
+                others = [offset for offset in range(count) if offset != index - 1 and offset + 1 not in waived]
                 if (
                     unavailable
-                    or len(finished) != count - 1
-                    or any(results[offset] is None for offset in range(count) if offset != index - 1)
+                    or len(finished) != len(others)
+                    or any(results[offset] is None for offset in others)
                     or record.epoch >= genuine_epoch
                     or not self._replay_allowed(record)
                 ):
-                    unavailable[index] = record.error
+                    settle(index, record.criterion, record.error)
                     continue
                 usage_before = tuple(dict(item) for item in getattr(record.child, "usage_details", ()))
                 try:
@@ -2067,22 +2126,44 @@ class NativeStageRunner:
                 except asyncio.CancelledError:
                     raise
                 except BaseException as replay_error:
+                    if _waivable(record.criterion, replay_error):
+                        # The replay spent the criterion's one supplement and its
+                        # own review still proves no public check: waived, and
+                        # recorded like any closed gap of this exact input.
+                        proof = self._local_unavailable(replay_error, record.child, record.criterion, prompt)
+                        if proof is not None and roots.get(proof["origin"]["native_root"]) == index:
+                            if proof["closed"]:
+                                self._save_unavailable(
+                                    self._public_inputs(prompt, full, full[index - 1]), record.criterion, index, proof,
+                                )
+                            settle(index, record.criterion, replay_error)
+                            continue
                     selected = self._selected_public_failure({index: replay_error})
                     raise selected if selected is not None else replay_error
 
             # The full contract stays incomplete while any original criterion
             # lacks a reviewed check. Every other criterion has had its lane by
-            # now; the original failures are selected exactly as before.
+            # now; the original failures are selected exactly as before. A
+            # waived criterion is not incomplete: it needs no reviewed check.
             if unavailable:
                 selected = self._selected_public_failure(dict(unavailable))
                 raise selected if selected is not None else unavailable[min(unavailable)]
+            if len(waived) == count:
+                # Nothing was reviewed. A waiver never makes an empty review
+                # complete: every original failure stands, as without waivers.
+                self.public_review_waived = ()
+                selected = self._selected_public_failure(dict(waived))
+                raise selected if selected is not None else waived[min(waived)]
+            reviewed = [index for index in range(1, count + 1) if index not in waived]
 
             # Only concurrent independent runners need this extra separation proof.
             # The historical serial path intentionally shares one native directory.
             if self.public_runner_factory is not None:
-                self._validate_public_separation(proofs)
+                self._validate_public_separation([proofs[index - 1] for index in reviewed])
             checks = []
             for index, value in enumerate(results, 1):
+                if index in waived:
+                    continue
                 if value is None:
                     raise PlanningCheckpointError("public criterion result is missing")
                 checks.extend(
@@ -2091,10 +2172,15 @@ class NativeStageRunner:
             result = self.verification(
                 schema="jiuwenswarm/pact-public-verification/v1",
                 status="ready",
-                reason="Every original criterion retains native generation and independent review provenance.",
+                reason=(
+                    "Every original criterion except the waived delivery-workflow criteria retains native "
+                    "generation and independent review provenance."
+                    if waived
+                    else "Every original criterion retains native generation and independent review provenance."
+                ),
                 checks=checks,
             )
-            result.validate_coverage({c.id for c in criteria})
+            result.validate_coverage({criteria[index - 1].id for index in reviewed})
             result.validate_generated_commands()
             totals = {
                 name: sum(u[name] if u else 0 for u in usages)

@@ -3897,8 +3897,20 @@ class LongHorizonBenchmark:
         return diagnostic
 
     def _public_review_diagnostics(self) -> dict[str, object] | None:
-        """Bounded, free-text-free attribution for the mandatory review."""
+        """Bounded, free-text-free attribution for the mandatory review.
+
+        A closed incomplete review reports itself. A complete review reports
+        only when it waived a delivery-workflow criterion; otherwise the
+        event keeps its prior shape.
+        """
         progress = self._invocation.public_review
+        state = self._invocation.state
+        if progress is None and self._args.workflow == "suite" and state is not None:
+            from .suite import waived_public_review
+
+            advisory = getattr(state, "advisory", None)
+            if isinstance(advisory, dict):
+                progress = waived_public_review(advisory.get("long_horizon_suite"))
         if progress is None or not progress.started:
             return None
         return review_diagnostics(progress)

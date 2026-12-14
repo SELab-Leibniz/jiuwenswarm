@@ -374,6 +374,9 @@ class Script:
     on_review_closing: Callable[[], None] | None = None
     # Position of the unobservable delivery criterion in the contract; None puts it last.
     unobservable_at: int | None = None
+    # The kind the Goal Contract gives the delivery criterion; None omits the
+    # field, as every contract did before the classification existed.
+    branch_kind: str | None = None
 
     @property
     def criteria(self) -> list[str]:
@@ -382,10 +385,14 @@ class Script:
         return names
 
     def contract(self) -> dict[str, Any]:
+        rows = [{"id": name, "text": self.project.criteria[name]} for name in self.criteria]
+        for row in rows:
+            if row["id"] == UNOBSERVABLE and self.branch_kind is not None:
+                row["kind"] = self.branch_kind
         return {
             "schema": "pact-runtime/goal-contract/v1",
             "goal": self.project.task.strip(),
-            "acceptance_criteria": [{"id": name, "text": self.project.criteria[name]} for name in self.criteria],
+            "acceptance_criteria": rows,
             "non_goals": [],
         }
 

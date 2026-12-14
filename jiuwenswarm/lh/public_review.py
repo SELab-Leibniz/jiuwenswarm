@@ -85,6 +85,8 @@ _PUBLIC_CRITERION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 # Every count that leaves through lh.finished is a bounded integer. Values
 # outside this range are malformed metadata, not very large truthful counts.
 _MAX_PUBLIC_COUNT = 1_000_000
+# A Goal Contract has at most 100 criteria, so no more can be waived.
+_MAX_WAIVED_CRITERIA = 100
 # Both walkers stop after 64 distinct nodes. The additive walk additionally
 # caps every reference it enqueues (children, cause and context) so a wide or
 # duplicate-heavy group is declined before its unseen suffix is copied.
@@ -379,6 +381,33 @@ def _identifier_values(value: Any) -> tuple[Any, ...]:
     return tuple(value)
 
 
+def _waived_identifiers(progress: Any) -> frozenset[str]:
+    """The well-formed ids a progress object lists as waived; empty for an older object."""
+    return frozenset(
+        value
+        for value in _identifier_values(getattr(progress, "waived_criteria", ()))
+        if type(value) is str and _PUBLIC_CRITERION_ID.fullmatch(value) is not None
+    )
+
+
+def _waived_positions(required_slots: tuple[str | None, ...], waived: frozenset[str]) -> list[int]:
+    """The original 1-based positions of the waived criteria in the ordered required set."""
+    return [position for position, slot in enumerate(required_slots, 1) if slot is not None and slot in waived]
+
+
+def _valid_waived_positions(value: Any, count: Any, required_count: int) -> list[int]:
+    """Untrusted waived ordinals: strictly increasing, in range and matching their count, else none."""
+    if not isinstance(value, list) or not 0 < len(value) <= _MAX_WAIVED_CRITERIA:
+        return []
+    if type(count) is not int or count != len(value) or any(type(item) is not int for item in value):
+        return []
+    if any(not 1 <= item <= required_count + len(value) for item in value):
+        return []
+    if any(first >= second for first, second in zip(value, value[1:])):
+        return []
+    return list(value)
+
+
 def _ordered_required_slots(value: Any) -> tuple[str | None, ...] | None:
     """Return original criterion positions, or ``None`` when order is unknown.
 
@@ -426,8 +455,9 @@ def sanitize_review_diagnostics(value: Any) -> dict[str, Any] | None:
         "supplement_attempts": _bounded_count(value.get("supplement_attempts")),
         "supplement_new_files": _bounded_count(value.get("supplement_new_files")),
     }
+    waived = _valid_waived_positions(value.get("waived_criteria"), value.get("waived_count"), required_count)
     index = value.get("criterion_index")
-    if type(index) is int and 1 <= index <= required_count:
+    if type(index) is int and 1 <= index <= required_count + len(waived) and index not in waived:
         result["criterion_index"] = index
     cause = _optional_enum(value.get("cause"), PUBLIC_REVIEW_CAUSES)
     if cause is not None:
@@ -438,6 +468,9 @@ def sanitize_review_diagnostics(value: Any) -> dict[str, Any] | None:
     decision = _optional_enum(value.get("supplement_decision"), PUBLIC_SUPPLEMENT_DECISIONS)
     if "criterion_index" in result and decision is not None:
         result["supplement_decision"] = decision
+    if waived:
+        result["waived_count"] = len(waived)
+        result["waived_criteria"] = waived
     return result
 
 
@@ -452,13 +485,22 @@ def review_diagnostics(progress: PublicReviewProgress) -> dict[str, Any]:
     the closed diagnostics contract needs the ordinal only and an id cannot be
     independently verified at the untrusted JSONL boundary. Malformed fields
     from an older plugin downgrade to unknown/zero rather than raising.
+
+    A waived criterion is not required: ``required_count`` counts the original
+    criteria minus the waived ones, ``completed_count`` counts among those, and
+    ``waived_count`` with ``waived_criteria`` (their original 1-based ordinals)
+    appear only when a criterion was waived. Every ordinal, including
+    ``criterion_index``, keeps its position in the original Goal Contract.
     """
     required_slots = _ordered_required_slots(progress.required_criteria)
+    waived: list[int] = []
     if required_slots:
         # Ordinals refer to the original ordered set, including invalid slots;
         # filtering them would silently renumber later criteria.
-        required_count = min(len(required_slots), _MAX_PUBLIC_COUNT)
-        verified_required = {slot for slot in required_slots if slot is not None}
+        waived_ids = _waived_identifiers(progress)
+        waived = _waived_positions(required_slots, waived_ids)
+        required_count = min(len(required_slots), _MAX_PUBLIC_COUNT) - len(waived)
+        verified_required = {slot for slot in required_slots if slot is not None and slot not in waived_ids}
         completed_count = min(
             len(
                 {
@@ -485,7 +527,7 @@ def review_diagnostics(progress: PublicReviewProgress) -> dict[str, Any]:
         "supplement_new_files": _bounded_count(progress.supplement_new_files),
     }
     index = progress.criterion_index
-    if type(index) is int and 1 <= index <= required_count:
+    if type(index) is int and 1 <= index <= required_count + len(waived) and index not in waived:
         result["criterion_index"] = index
     cause = _optional_enum(progress.cause, PUBLIC_REVIEW_CAUSES)
     if cause is not None:
@@ -496,6 +538,9 @@ def review_diagnostics(progress: PublicReviewProgress) -> dict[str, Any]:
     decision = _optional_enum(progress.supplement_decision, PUBLIC_SUPPLEMENT_DECISIONS)
     if "criterion_index" in result and decision is not None:
         result["supplement_decision"] = decision
+    if waived:
+        result["waived_count"] = len(waived)
+        result["waived_criteria"] = waived
     return result
 
 
@@ -505,18 +550,22 @@ def _receipt_counts(progress: Any) -> tuple[int, int]:
     A list is authoritative only for the original required set: completed
     members outside that set (or duplicates) do not inflate the count. When a
     list is unavailable, its explicitly supplied bounded count is preserved
-    instead of collapsing to zero; the two directions are independent.
+    instead of collapsing to zero; the two directions are independent. A
+    waived criterion of the required list is neither required nor completed;
+    an explicit count already excludes it.
     """
     required_values = _identifier_values(getattr(progress, "required_criteria", ()))
     completed_values = _identifier_values(getattr(progress, "completed_criteria", ()))
+    waived: frozenset[str] = frozenset()
     if required_values:
         required = tuple(
             value for value in required_values
             if type(value) is str and _PUBLIC_CRITERION_ID.fullmatch(value) is not None
         )
+        waived = _waived_identifiers(progress) & frozenset(required)
         # Count the original slots, including an invalid one, so a later valid
         # ordinal is not silently renumbered in the recovery receipt.
-        required_count = min(len(required_values), _MAX_PUBLIC_COUNT)
+        required_count = min(len(required_values), _MAX_PUBLIC_COUNT) - len(waived)
     else:
         explicit_required = getattr(progress, "required_count", None)
         required_count = (
@@ -527,7 +576,7 @@ def _receipt_counts(progress: Any) -> tuple[int, int]:
         completed = {
             value for value in completed_values
             if type(value) is str and _PUBLIC_CRITERION_ID.fullmatch(value) is not None
-            and (required is None or value in required)
+            and (required is None or value in required) and value not in waived
         }
         completed_count = min(len(completed), required_count)
     else:
@@ -602,6 +651,11 @@ class PublicReviewProgress:
     # in-process carriage, and no verification of anything: a criterion listed
     # here is unverified, exactly as ``completed_criteria`` says.
     unreviewed_criteria: tuple[Mapping[str, Any], ...] = ()
+    # The original criteria this review waived: delivery-workflow criteria
+    # whose own review proved that no public check can be written. They are
+    # part of ``required_criteria`` (which keeps the original ordinals) but
+    # are not counted as required; empty before this field existed.
+    waived_criteria: tuple[str, ...] = ()
 
     def message(self) -> str:
         return (
@@ -652,6 +706,16 @@ class PublicReviewProgress:
             and decision is not None
         ):
             result["supplement_decision"] = decision
+        # Absent for a review that waived nothing, as in a receipt written
+        # before waivers existed; a reader treats absence as none.
+        waived_ids = _waived_identifiers(self)
+        waived = [
+            value for value in _identifier_values(self.required_criteria)
+            if type(value) is str and value in waived_ids
+        ]
+        if waived:
+            result["waived_criteria"] = waived
+            result["waived_count"] = len(waived)
         return result
 
 

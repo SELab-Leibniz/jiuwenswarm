@@ -77,8 +77,60 @@ def parse_object(text: str) -> dict[str, Any]:
     return value
 
 
+_CRITERION_KINDS = ("behavior", "delivery_workflow")
+
+
+def _criterion_kinds(contract: dict[str, Any]) -> dict[str, str]:
+    """The kind of every criterion of an already validated Goal Contract; an omitted kind is behavior."""
+    kinds: dict[str, str] = {}
+    for row in contract["acceptance_criteria"]:
+        kind = row.get("kind", "behavior")
+        if type(kind) is not str or kind not in _CRITERION_KINDS:
+            raise RuntimeContractError("acceptance criterion kind must be behavior or delivery_workflow")
+        kinds[row["id"]] = kind
+    return kinds
+
+
+def _waived_criteria(verification: dict[str, Any], contract: dict[str, Any]) -> set[str]:
+    """The criteria a complete mandatory review waived, each proven a delivery-workflow criterion.
+
+    Only the Goal Contract's own classification can make a criterion
+    waivable; the list names each one by its 1-based position and id, in
+    contract order, and at least one criterion must remain reviewed. A
+    payload without the list (every payload written before waivers existed)
+    waives nothing.
+    """
+    rows = verification.get("waived_criteria")
+    if rows is None:
+        return set()
+    if verification.get("requires_complete_review") is not True or verification.get("status") != "ready":
+        raise RuntimeContractError("only a complete mandatory public review can waive a criterion")
+    criteria = contract["acceptance_criteria"]
+    if not isinstance(rows, list) or not rows or len(rows) >= len(criteria):
+        raise RuntimeContractError("invalid waived public criteria")
+    waived: set[str] = set()
+    previous = 0
+    for row in rows:
+        index = row.get("criterion_index") if isinstance(row, dict) else None
+        if type(index) is not int or not previous < index <= len(criteria):
+            raise RuntimeContractError("invalid waived public criteria")
+        criterion = criteria[index - 1]
+        if row.get("criterion_id") != criterion["id"] or criterion.get("kind") != "delivery_workflow":
+            raise RuntimeContractError("only a delivery_workflow criterion of the Goal Contract can be waived")
+        waived.add(criterion["id"])
+        previous = index
+    return waived
+
+
 def validate_pair(value: dict[str, Any]) -> dict[str, Any]:
     contract = validate_goal_contract(value["goal_contract"])
+    # Core's normalization keeps id and text only; the Goal Contract's own
+    # classification is carried beside them, and only when it is not the
+    # default, so a contract of behavior criteria keeps its exact bytes.
+    kinds = _criterion_kinds(value["goal_contract"])
+    for row in contract["acceptance_criteria"]:
+        if kinds[row["id"]] == "delivery_workflow":
+            row["kind"] = "delivery_workflow"
     plan = validate_initial_plan(
         value["initial_plan"], acceptance_criterion_ids=tuple(row["id"] for row in goal_contract_criteria(contract))
     )
@@ -90,6 +142,7 @@ def validate_pair(value: dict[str, Any]) -> dict[str, Any]:
         verification = value["public_verification"]
         if not isinstance(verification, dict) or verification.get("status") not in ("ready", "unavailable"):
             raise RuntimeContractError("invalid public verification proposal")
+        waived = _waived_criteria(verification, contract)
         checks = verification.get("checks", [])
         if not isinstance(checks, list) or len(checks) > 100:
             raise RuntimeContractError("invalid public verification checks")
@@ -116,7 +169,7 @@ def validate_pair(value: dict[str, Any]) -> dict[str, Any]:
                     raise RuntimeContractError("invalid or vacuous generated public check")
                 names.add(name)
                 covered.update(targets)
-            if covered != {row["id"] for row in goal_contract_criteria(contract)}:
+            if covered != {row["id"] for row in goal_contract_criteria(contract)} - waived:
                 raise RuntimeContractError("public checks must cover exactly the structured contract criteria")
         result["public_verification"] = verification
     return result
@@ -172,6 +225,41 @@ def _incomplete_public_review(value: dict[str, Any]) -> PublicReviewProgress | N
 def incomplete_public_review(value: Any) -> PublicReviewProgress | None:
     """Return a recoverable reason for incomplete full-public data, if any."""
     return _incomplete_public_review(value) if isinstance(value, dict) else None
+
+
+def waived_public_review(value: Any) -> PublicReviewProgress | None:
+    """The progress of a bound complete review that waived a criterion, else ``None``.
+
+    A complete review otherwise leaves no ``lh.finished.public_review`` block;
+    one that waived a delivery-workflow criterion reports it there. The bound
+    suite was validated when it was bound, so its waivers are the Goal
+    Contract's own delivery-workflow criteria.
+    """
+    if not isinstance(value, dict):
+        return None
+    verification, contract = value.get("public_verification"), value.get("goal_contract")
+    if (
+        not isinstance(verification, dict)
+        or verification.get("requires_complete_review") is not True
+        or verification.get("status") != "ready"
+        or not isinstance(verification.get("waived_criteria"), list)
+        or not isinstance(contract, dict)
+        or not isinstance(contract.get("acceptance_criteria"), list)
+    ):
+        return None
+    ids = tuple(row.get("id") for row in contract["acceptance_criteria"] if isinstance(row, dict))
+    if not ids or not all(type(item) is str for item in ids):
+        return None
+    named = [row.get("criterion_id") for row in verification["waived_criteria"] if isinstance(row, dict)]
+    waived = tuple(item for item in ids if item in named)
+    if not waived:
+        return None
+    return PublicReviewProgress(
+        started=True,
+        completed_criteria=tuple(item for item in ids if item not in waived),
+        required_criteria=ids,
+        waived_criteria=waived,
+    )
 
 
 def _raise_incomplete_public_review(plugin: Any, value: dict[str, Any]) -> None:

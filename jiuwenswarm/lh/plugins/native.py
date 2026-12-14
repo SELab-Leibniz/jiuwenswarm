@@ -441,6 +441,7 @@ class NativeClarification(SideCalls):
         metrics = metrics if isinstance(metrics, dict) else {}
         attempts = metrics.get("attempts")
         new_files = metrics.get("new_files")
+        waived = tuple(row["criterion_id"] for row in self._waived_public_criteria(runner, criteria))
         return replace(
             base,
             started=entered or bool(completed),
@@ -448,8 +449,47 @@ class NativeClarification(SideCalls):
             supplement_attempts=attempts if type(attempts) is int and attempts >= 0 else 0,
             supplement_new_files=new_files if type(new_files) is int and new_files >= 0 else 0,
             completed_count=len(completed),
-            required_count=len(criteria),
+            # A waived criterion owes no reviewed check, so it is not required.
+            required_count=len(criteria) - len(waived),
+            waived_criteria=waived,
         )
+
+    @staticmethod
+    def _waived_public_criteria(runner: Any, criteria: tuple) -> tuple[dict[str, Any], ...]:
+        """The delivery-workflow criteria the runner waived in this review; never raise.
+
+        A row counts only when it names an original criterion by its 1-based
+        position and id and the Goal Contract classified that criterion
+        ``delivery_workflow``. Anything else is dropped, so a malformed row can
+        only leave its criterion required, never excuse another one.
+        """
+        rows = getattr(runner, "public_review_waived", ())
+        if not isinstance(rows, tuple):
+            return ()
+        found: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            index, criterion_id = row.get("criterion_index"), row.get("criterion_id")
+            if type(index) is not int or not 1 <= index <= len(criteria) or index in seen:
+                continue
+            criterion = criteria[index - 1]
+            if getattr(criterion, "id", None) != criterion_id:
+                continue
+            if getattr(criterion, "kind", "behavior") != "delivery_workflow":
+                continue
+            seen.add(index)
+            phase, reason = row.get("phase"), row.get("reason")
+            found.append(
+                {
+                    "criterion_index": index,
+                    "criterion_id": criterion_id,
+                    "phase": phase if type(phase) is str and phase in {"generation", "review"} else "unknown",
+                    "reason": reason[:1000] if type(reason) is str else None,
+                }
+            )
+        return tuple(sorted(found, key=lambda item: item["criterion_index"]))
 
     @staticmethod
     def _worker_failure_cause(exc: BaseException) -> str | None:
@@ -584,6 +624,8 @@ class NativeClarification(SideCalls):
             "completed_count": progress.completed_count if progress.completed_count is not None else len(progress.completed_criteria),
             "required_count": progress.required_count if progress.required_count is not None else len(progress.required_criteria),
         }
+        if progress.waived_criteria:
+            degradation["waived_count"] = len(progress.waived_criteria)
         if cause is not None:
             degradation["cause"] = cause
         if decision is not None:
@@ -879,17 +921,26 @@ class NativeClarification(SideCalls):
                         verification, _usage = await runner.generate_public_verification(
                             prompt, acceptance_criteria=criteria
                         )
-                verification.validate_coverage({criterion.id for criterion in criteria})
+                # Only the mandatory full review waives: a delivery-workflow
+                # criterion without a public check owes none, so the review is
+                # complete once every other criterion has its reviewed check.
+                waived = self._waived_public_criteria(runner, criteria) if complete_review_required else ()
+                waived_ids = {row["criterion_id"] for row in waived}
+                required = tuple(criterion.id for criterion in criteria if criterion.id not in waived_ids)
+                verification.validate_coverage(set(required))
                 payload = verification.model_dump(mode="json", by_alias=True)
                 if complete_review_required:
                     set_public_review(
                         replace(
                             base,
                             started=True,
-                            completed_criteria=tuple(criterion.id for criterion in criteria),
+                            completed_criteria=required,
+                            waived_criteria=tuple(row["criterion_id"] for row in waived),
                         )
                     )
                     payload["requires_complete_review"] = True
+                if waived:
+                    payload["waived_criteria"] = [dict(row) for row in waived]
                 return payload
             except asyncio.CancelledError:
                 if complete_review_required:
