@@ -148,13 +148,15 @@ atomic externally observable acceptance criteria with stable descriptive ids, an
 Separate independently implementable behavior families into distinct criteria: a criterion is satisfied in full by one
 mission, never partially by several missions. Preserve explicit delivery obligations and restrictions on the final
 artifact even when a long feature specification follows them. Do not silently replace artifact delivery with code
-changes or tests. Version-control workflow is not an acceptance criterion: working on a branch (including a new
-branch from main), committing the work (including committing everything, a commit count, layout or message),
-pushing, and opening or updating a pull request are carried out by the delivery step that collects and commits the
-finished change, and no check of the candidate can observe them. Never make such a request a criterion or part of
-one. This excludes only those workflow actions: a restriction on the delivered content itself stays a criterion,
-such as files that must or must not change, files or tests that must be added, dependencies that must not be
-introduced, and generated artifacts or their required contents. A type wrapper preserving existing behavior does not require new unsupported underlying behavior.
+changes or tests. The version-control workflow of doing this work is outside the candidate's acceptance scope:
+working on a branch (including a new branch from main), committing the work (including committing everything, a
+commit count, layout or message), pushing, and opening or updating a pull request. Never make such a request a
+criterion or part of one; it is not done in the candidate and the candidate is not judged on it. Whether and how it
+happens is up to the caller or host. This excludes only the workflow of doing the work. Git behavior the software
+itself must have stays a criterion, for example implementing an API that lists branches or making the program create
+a commit at run time. A restriction on the delivered content itself also stays a criterion, such as files that must
+or must not change, files or tests that must be added, dependencies that must not be introduced, and generated
+artifacts or their required contents. A type wrapper preserving existing behavior does not require new unsupported underlying behavior.
 Preserve explicitly requested before-edit investigation and after-edit verification as process obligations; these are
 observable through public execution evidence. Do not add a blanket "existing behavior is unchanged unless opted in"
 promise when the user explicitly requests new behavior enabled by default.
@@ -189,8 +191,9 @@ The baseline or candidate may already contain committed implementation changes. 
 HEAD is normal and must never be a failure condition. Inspect the current source and run public behavioral checks.
 The PACT controller owns candidate and primary Git state. Workers run in assigned candidate worktrees and must not
 switch/reset the primary checkout or create, switch or recreate a branch. Branching, committing, pushing and pull
-requests are delivery workflow carried out after verified promotion, never a mission, an objective or a
-verification intent, even when the original requirement asks for them; the Goal Contract does not contain them.
+requests for doing the work are outside the candidate's acceptance scope, even when the original requirement asks
+for them: never a mission, an objective or a verification intent, and the Goal Contract does not contain them.
+Git behavior the software itself must have is ordinary mission work.
 If the requirement names a public submission command, use that exact command and its actual artifact for delivery,
 not an uncommitted-diff proxy. If it names no submission command, do not invent one or refer to an unspecified
 "user's submission command"; verify only the delivered artifact the requirement describes.

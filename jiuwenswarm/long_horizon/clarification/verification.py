@@ -756,8 +756,9 @@ positive and negative boundary, and observable outcome must have an actual asser
 rationale that the command does not implement. Do not emit placeholder checks or source-keyword searches in place of
 runtime behavior. Use the supplied verification runtime capabilities for Git evidence. Check the committed candidate
 and its reachable history against the supplied frozen baseline. Never require a named branch, ref or particular commit
-layout: branching, committing, pushing and pull requests are delivery workflow completed after the checks, and no
-criterion asks for them. A detached verification checkout is expected. Establish earlier actions using
+layout for the work itself: the version-control workflow of doing the work (branching, committing, pushing, pull
+requests) is outside the acceptance scope and no criterion asks for it. A criterion about Git behavior the software
+must have is checked like any other behavior. A detached verification checkout is expected. Establish earlier actions using
 the relevant public records, including older reachable revisions when an entry was edited or summarized later.
 For question coverage, distinguish unresolved decisions from features the user already specified. Read a full
 question thread in context, including references and wrapped lines. Ground each required question in an open point.

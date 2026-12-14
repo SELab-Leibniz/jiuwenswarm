@@ -436,9 +436,9 @@ class GenericPlugin(SideCalls):
                     "[SUITE_GOAL_CONTRACT]\nReturn ONLY a JSON Goal Contract with schema pact-runtime/goal-contract/v1, "
                     "goal, acceptance_criteria (objects with id and text), and non_goals (strings). Derive it only from "
                     "the original task and validated clarification. Do not add requirements or infer user answers. "
-                    "Branching, committing, pushing and pull requests the task asks for are carried out by the "
-                    "delivery step: never make them a criterion; restrictions on the delivered content stay "
-                    "criteria.\n\n"
+                    "Branching, committing, pushing and pull requests the task asks for as part of doing the work "
+                    "are outside the acceptance scope: never make them a criterion. Git behavior the software must "
+                    "have, and restrictions on the delivered content, stay criteria.\n\n"
                     + original_task
                     + "\n\nValidated clarification:\n"
                     + result.text,

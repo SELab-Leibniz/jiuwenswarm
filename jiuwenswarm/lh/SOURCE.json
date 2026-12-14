@@ -90,7 +90,7 @@
     "Project bounded public-review diagnostics (original 1-based criterion index, phase, stop class, completion counts and supplement metrics) into lh.finished; legacy outcome keys and direct --lh stdout stay unchanged. A global timeout clears inherited lane attribution before stamping unknown.",
     "Deliberate local adaptation of the bundled pact_core/benchmark/budget.py from the original `pact-core==0.2.0.dev0+bytes1.deadline1.turns1.checklifecycle1` wheel (named in pact_core.wheel and pinned by pact_core.sha256): the optional public-evidence supplement projects a bounded sequence (its investigation/synthesis plus the criterion's already-known mandatory independent review calls) under the durable ledger lock, and keeps review/candidate capacity for later calls. The source_files digest is the shipped local content; the pact_core.sha256 wheel digest remains the original upstream artifact 190ea348e1897c76159a65dd6e604cfb1e63a9fca5dd0776c092420b5675611f and does not validate adapted installed bytes. The original upstream budget.py digest was b635b2c41b14cd2ec5760905aef43a55ed84e3cbdcf9b5dc972456795513fd76.",
     "With a finite or opaque shared role-call limit, the native public-review group skips optional public-evidence supplements while another original criterion is unfinished. A fresh per-call validated completion set gates both generation and review before any consumption marker or call; scoped guards are restored per group, and the direct multi-criterion path applies the same pending check. Explicitly uncapped, single/last-criterion and no-admission calls keep the existing optional opportunity, and mandatory repairs and both independent reviews are unchanged.",
-    "Leave version-control workflow (working on a branch, committing, pushing, pull requests) to the delivery step: the Goal Contract, Initial Plan, public check, task brief, reviewer addendum and generic Goal Contract instructions never make it a criterion, mission or check; restrictions on the delivered content stay criteria."
+    "Keep the version-control workflow of doing the work (working on a branch, committing, pushing, pull requests) outside the candidate's acceptance scope: the Goal Contract, Initial Plan, public check, task brief, reviewer addendum and generic Goal Contract instructions never make it a criterion, mission or check and promise nobody performs it; Git behavior the software must have and restrictions on the delivered content stay criteria."
   ],
   "companion_wheels": {
     "pathspec": {
@@ -284,7 +284,7 @@
       "source_sha256": "25772ebabb6c2203423a253f4290836bb6cd5ea81e58c96b1de4be91dd177d0c"
     },
     "jiuwenswarm/lh/plugins/generic.py": {
-      "sha256": "20fa6bcf556973c9ac12dd7587e54a913f5a3643704b3fdfc23f9189eff869ca",
+      "sha256": "05d13c32f0129448827a4f707f3d2720d225d14c177e8d12b581338cac1f49f3",
       "source": "src/long_horizon/plugins/generic.py",
       "source_sha256": "daf99f95e4757619cd54609f68e664270ead043b2e8f86b1021c22b790285539"
     },
@@ -416,7 +416,7 @@
       "source_sha256": "75159a820e82dd918c3c694ebe6639c425accc8854cbe2d5e17a6b8afcf4c0af"
     },
     "jiuwenswarm/lh/suite.py": {
-      "sha256": "c1a9171a89a101f6cc9a9487caeb4e4b66925268923ad9b20dba97b06d9ef7b9",
+      "sha256": "8fbf6f000750036dda10d60f69a50ccb3b75e743dfca7d9fd5e1d10f2c9e5177",
       "source": "src/long_horizon/suite.py",
       "source_sha256": "bbcc073b2a38499294d076c0153a1c05c0614b5d15e481ae10ab8de9e60d9f7b"
     },
@@ -505,7 +505,7 @@
       "source_sha256": "b557a3289dc4ddbf6080f7c5aca2ac7103ceab25cdb330a7a3d15f05408bfc59"
     },
     "jiuwenswarm/long_horizon/clarification/prompts.py": {
-      "sha256": "49dbc2cbff09a806c7c2396a915e31527cb24e8207477f6bbc2fcacf0ad00888",
+      "sha256": "d0c0a9aa6f49f15c9cfe4fe08f67c729002aaaf02005a484e420d05e5cfe149c",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/prompts.py",
       "source_sha256": "d5f65d1566c164b36922ef2b048436f10ef20d75b3809699e3aedaa462cd9a87"
     },
@@ -540,7 +540,7 @@
       "source_sha256": "ad417502cd6f5cbbf5807d6f5ad9b59f85aea074cfa4c0eb1993ed99bddcc282"
     },
     "jiuwenswarm/long_horizon/clarification/verification.py": {
-      "sha256": "d1a205ee4b3de8cce056e3f455d66fd7b6f6913cd14969858ad9ce38b0d65152",
+      "sha256": "c918245769ecc17ad5ea1ca5331c148162a901bd53f16d84285fde4236a0652c",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/verification.py",
       "source_sha256": "2bd8632944cdecef9f40e81557008951a101f019348473bebdeabdeca0fed7c7"
     },
