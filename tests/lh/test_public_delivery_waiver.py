@@ -753,3 +753,53 @@ async def test_hosted_run_without_the_kind_still_stops_on_the_delivery_criterion
     assert (review["completed_count"], review["required_count"], review["criterion_index"]) == (3, 4, 4)
     assert "waived_count" not in review
 
+
+# -- criterion ids as long as the contract allows ----------------------------------------------------
+
+
+@pytest.mark.parametrize("length", [64, 65, 120])
+def test_a_waived_criterion_with_a_long_valid_id_is_counted_apart(length):
+    key = "a" * length
+    waived = PublicReviewProgress(
+        started=True, required_criteria=("normal", key), completed_criteria=("normal",), waived_criteria=(key,),
+    )
+    block = review_diagnostics(waived)
+    assert (block["completed_count"], block["required_count"]) == (1, 1)
+    assert (block["waived_count"], block["waived_criteria"]) == (1, [2])
+    assert key not in repr(block)
+    assert sanitize_review_diagnostics(block) == block
+    receipt = waived.receipt()
+    assert (receipt["completed_count"], receipt["required_count"]) == (1, 1)
+    assert (receipt["waived_criteria"], receipt["waived_count"]) == ([key], 1)
+    # Not waived and completed: an ordinary 2/2 without waiver fields.
+    reviewed = review_diagnostics(PublicReviewProgress(
+        started=True, required_criteria=("normal", key), completed_criteria=("normal", key),
+    ))
+    assert (reviewed["completed_count"], reviewed["required_count"]) == (2, 2)
+    assert "waived_count" not in reviewed
+
+
+@pytest.mark.parametrize("key", ["a" * 121, "a b", "a/b", "-a", ""], ids=["121-chars", "space", "slash", "dash", "empty"])
+def test_an_invalid_id_is_never_waived_and_keeps_its_required_slot(key):
+    progress = PublicReviewProgress(
+        started=True, required_criteria=("normal", key), completed_criteria=("normal",), waived_criteria=(key,),
+    )
+    block = review_diagnostics(progress)
+    assert (block["completed_count"], block["required_count"]) == (1, 2)
+    assert "waived_count" not in block and "waived_criteria" not in block
+    receipt = progress.receipt()
+    assert (receipt["completed_count"], receipt["required_count"]) == (1, 2)
+    assert "waived_criteria" not in receipt
+
+
+def test_a_review_with_a_120_character_delivery_id_reports_its_waiver(tmp_path, git_repo_factory):
+    async def main():
+        long_behavior, long_delivery = "b" * 120, "d" * 120
+        rows = [(long_behavior, "The helper is exported.", None), (long_delivery, DELIVERY_TEXT, "delivery_workflow")]
+        arm, _ = await semantic(tmp_path, git_repo_factory, rows, {long_delivery})
+        payload = await bounded_review(arm)
+        assert [row["criterion_id"] for row in payload["waived_criteria"]] == [long_delivery]
+        block = review_diagnostics(current_public_review())
+        assert (block["completed_count"], block["required_count"], block["waived_criteria"]) == (1, 1, [2])
+
+    asyncio.run(main())
