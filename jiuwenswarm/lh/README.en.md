@@ -488,6 +488,14 @@ second draft was saved but not yet sealed, resume seals it and closes the marker
 without replaying the external call. With the default off, frozen input bytes
 are unchanged, including for old Works.
 
+## Expected values in public checks
+
+When generating or reviewing checks, consult the original request and existing code,
+tests and documentation. If several representations are valid, assert what they share.
+For example, allow different orderings when the request specifies only which elements
+to return and the repository has no ordering convention. Keep exact checks for
+explicit values, ordering and boundaries.
+
 ## Public checks the shell cannot read
 
 Every registered public check is a command line. Core's check runner starts it
