@@ -177,12 +177,10 @@ def _criteria_of(contract: Any) -> list[dict]:
 def _contract(report: dict, records: _Records, required: list[str]) -> list[dict[str, Any]]:
     """The Goal Contract criteria the review ran on.
 
-    The bound suite's contract when there is one. An incomplete mandatory
-    review never binds the suite: its contract is then the one the model
-    produced (a planning checkpoint or an accepted native record) whose ids
-    are the review's required criteria, else the last produced. The Work's
-    own contract is used only when its ids are the required ones: it is
-    otherwise the outer one-criterion plan contract, not the Goal Contract.
+    Prefer the bound suite. For an incomplete review with a recovery
+    receipt, use contract text only when all IDs match in the recorded
+    order. A stale or reordered contract would mislabel the failing index.
+    Without required IDs, retain the previous recorded-contract fallback.
     """
     long_horizon = report.get("long_horizon") if isinstance(report.get("long_horizon"), dict) else {}
     suite = long_horizon.get("suite") if isinstance(long_horizon.get("suite"), dict) else {}
@@ -195,7 +193,7 @@ def _contract(report: dict, records: _Records, required: list[str]) -> list[dict
     chosen = suite.get("goal_contract") if isinstance(suite.get("goal_contract"), dict) else None
     if chosen is None and required:
         chosen = next((item for item in [*records.contracts, inputs.get("contract")] if ids(item) == required), None)
-    if chosen is None and records.contracts:
+    if chosen is None and not required and records.contracts:
         chosen = records.contracts[-1]
     found: list[dict[str, Any]] = []
     for index, item in enumerate(_criteria_of(chosen), 1):

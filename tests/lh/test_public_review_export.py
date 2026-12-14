@@ -391,3 +391,30 @@ def test_a_run_without_an_internal_failure_has_none(tmp_path):
     export_public_review(target, _report(tmp_path), _output(tmp_path), None, None)
 
     assert json.loads((target / DIAGNOSTICS_FILE).read_text())["internal_failure"] is None
+
+
+@pytest.mark.parametrize("stale", ["different", "reversed", "different_length"])
+def test_unrelated_goal_contract_cannot_relabel_an_incomplete_review(tmp_path, stale):
+    goal = _goal(3, "current-last")
+    report = _real_report(tmp_path, goal, index=3, completed=2)
+    old = _goal(2 if stale == "different_length" else 3, "old-last")
+    if stale == "reversed":
+        old["acceptance_criteria"] = list(reversed(goal["acceptance_criteria"]))
+    root = tmp_path / "lh-out"
+    _planning(root, "stale", {"value": old, "origin": None})
+
+    payload = _diagnostics(tmp_path, report, root)
+    assert payload["public_review"]["failing_criterion"] == {"index": 3, "id": "current-last"}
+    assert [row["id"] for row in payload["contract"]["criteria"]] == ["behavior-1", "behavior-2", "current-last"]
+    assert all(row["text"] is None for row in payload["contract"]["criteria"])
+    assert [row["outcome"] for row in payload["criteria"]] == ["completed", "completed", "failing"]
+
+
+def test_matching_contract_keeps_its_text_when_another_checkpoint_is_stale(tmp_path):
+    goal = _goal(3, "current-last")
+    report = _real_report(tmp_path, goal, index=3, completed=2)
+    root = tmp_path / "lh-out"
+    _planning(root, "first", {"value": goal, "origin": None})
+    _planning(root, "second", {"value": _goal(3, "stale-last"), "origin": None})
+    payload = _diagnostics(tmp_path, report, root)
+    assert payload["contract"]["criteria"][-1] == {"index": 3, **goal["acceptance_criteria"][-1]}
