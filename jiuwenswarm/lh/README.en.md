@@ -231,10 +231,15 @@ the lanes have joined the review closes with the original failure.
 
 The Goal Contract gives every criterion a `kind` (`behavior` or
 `delivery_workflow`; omitted means `behavior`). Only a criterion the contract
-itself classifies `delivery_workflow` (a requested version-control delivery
-action: a branch, a commit, a push, a pull request or a commit message) is
-waived when its own review ends with a structured `unavailable` result: it is
-not parked and not a failure, the full contract is complete once every other
+itself classifies `delivery_workflow` is waived when its own review ends with
+a structured `unavailable` result. That kind is only for a version-control
+action the user asks to be taken while delivering the work and that no public
+check of the candidate can observe (a branch from main, committing this change,
+a push, a pull request); such an action is outside what the candidate is
+accepted on, and LH does not perform it. Git functionality the product itself
+must implement (creating a commit at runtime, querying branches, generating a
+commit message) and constraints on the artifact's files are `behavior`. A
+waived criterion is not parked and not a failure, the full contract is complete once every other
 criterion has a reviewed check, and P1 and the repair rounds run as usual. A
 delivery criterion that gets a reviewed check is reviewed as usual.
 `required_count` excludes waived criteria, which are reported as `waived_count`

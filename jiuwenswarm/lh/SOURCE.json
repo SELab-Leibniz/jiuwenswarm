@@ -504,7 +504,7 @@
       "source_sha256": "b557a3289dc4ddbf6080f7c5aca2ac7103ceab25cdb330a7a3d15f05408bfc59"
     },
     "jiuwenswarm/long_horizon/clarification/prompts.py": {
-      "sha256": "bf5f55c7745785950da45c8059a46473dd494370def96e4de4704e85a1218b5a",
+      "sha256": "bd993bd3fc6b0b291574e648714f2fdfcbd078d9cba533385c0b1e7db8242841",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/prompts.py",
       "source_sha256": "d5f65d1566c164b36922ef2b048436f10ef20d75b3809699e3aedaa462cd9a87"
     },
@@ -529,7 +529,7 @@
       "source_sha256": "3806bcb5c975a7e84a30ee18b90f76161b5501810da10d2086acfe4ffc827f10"
     },
     "jiuwenswarm/long_horizon/clarification/types.py": {
-      "sha256": "dac725d1f40e96a2460deb997d9d72c62dcb8373727f252125f41df9d3e994b5",
+      "sha256": "e8d509f67940c8e4a7f1ae49198a2dccd2a6501b938cf84a1174c9070913dfaf",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/types.py",
       "source_sha256": "2487d32520971315ee3ed6bbc27abbc7d888eeed833367980da0bf45366efb10"
     },

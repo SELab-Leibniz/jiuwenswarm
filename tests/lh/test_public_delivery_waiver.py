@@ -129,15 +129,47 @@ def test_kind_defaults_to_behavior_and_only_a_delivery_kind_is_written():
         types.PactAcceptanceCriterion.model_validate({"id": "ac1", "text": "t", "kind": "unverifiable"})
 
 
-def test_goal_contract_instructions_add_the_classification_and_keep_the_delivery_obligation():
+BASELINE_DELIVERY_SENTENCES = (
+    "Preserve explicit delivery obligations and restrictions on the final\n"
+    "artifact even when a long feature specification follows them. Do not silently replace artifact delivery with code\n"
+    "changes or tests."
+)
+# Wording that would promise that someone performs the delivery action.
+PROMISES = (
+    "carried out by the delivery step", "carried out after acceptance", "after acceptance", "delivery step will",
+    "the controller commits", "the harness commits", "will be committed", "will be pushed", "is performed by",
+    "will create the branch", "handled by the delivery",
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [prompts.pact_goal_contract_instructions(),
+     types.PactAcceptanceCriterion.model_fields["kind"].description],
+    ids=["goal-contract-instructions", "kind-field-description"],
+)
+def test_both_classification_texts_draw_the_git_feature_boundary_and_promise_nothing(text):
+    assert types.CRITERION_KIND_RULE in text
+    for phrase in (
+        "Use delivery_workflow only for a version-control action the user asks to be taken while delivering this work",
+        "which no public check of the candidate can observe",
+        "Git functionality the task asks the product itself to implement is behavior",
+        "creating a commit at runtime", "listing or querying branches", "generating a commit message", "parsing refs",
+        "a file that must be added, must not be modified, or no new dependency",
+    ):
+        assert phrase in text
+    lowered = text.lower()
+    assert not [phrase for phrase in PROMISES if phrase in lowered]
+
+
+def test_goal_contract_instructions_keep_the_delivery_obligation_verbatim():
     text = prompts.pact_goal_contract_instructions()
-    # The existing semantics are kept verbatim: delivery obligations stay criteria.
-    assert "Preserve explicit delivery obligations and restrictions on the final\nartifact" in text
-    assert "delivery_workflow only for a version-control action" in text
-    assert "restrictions on the content or files of the final artifact" in text
+    # Plan 1 drops delivery requirements from the contract; this plan keeps them as criteria.
+    assert BASELINE_DELIVERY_SENTENCES in text
     schema = types.PactGoalContract.model_json_schema()
     kind = schema["$defs"]["PactAcceptanceCriterion"]["properties"]["kind"]
     assert kind["enum"] == ["behavior", "delivery_workflow"] and kind["default"] == "behavior"
+    assert kind["description"] == types.CRITERION_KIND_RULE
     assert "kind" not in schema["$defs"]["PactAcceptanceCriterion"]["required"]
 
 
@@ -409,6 +441,115 @@ def test_deferred_delivery_criterion_gets_its_replay_then_is_waived_or_reviewed(
     asyncio.run(main())
 
 
+# -- the boundary, with the wording of real criteria ------------------------------------------------
+#
+# The kind is what the Goal Contract generation wrote, following CRITERION_KIND_RULE (here written as a
+# scripted contract would). The waiver reads that kind and nothing else: neither the text nor a reply.
+
+DELIVERY_TEXT = "Work on a new branch from main and commit everything when you are done."
+GIT_FEATURES = {
+    "runtime-commit": "Implement a function that creates a commit at runtime.",
+    "list-branches": "Add an API that lists branches.",
+    "commit-message": "Generate a commit message from the staged diff.",
+}
+FILE_CONSTRAINTS = {
+    "keep-legacy": "The file src/legacy.py must not be modified.",
+    "add-changelog": "The file docs/CHANGELOG.md must be added.",
+}
+
+
+def contract_rows(rows: list[tuple[str, str, str | None]]) -> tuple:
+    """Criteria as a Goal Contract states them: (id, text, kind as written, None when omitted)."""
+    return tuple(
+        types.PactAcceptanceCriterion.model_validate(
+            {"id": name, "text": text, **({"kind": kind} if kind is not None else {})}, strict=True,
+        )
+        for name, text, kind in rows
+    )
+
+
+async def semantic(tmp_path, git_repo_factory, rows, gaps) -> tuple[Arm, EventWorker]:
+    worker = EventWorker(tmp_path, gaps={name: "generation" for name in gaps})
+    arm = await Arm(tmp_path, git_repo_factory, count=len(rows), limit=None, worker=worker).prepare()
+    arm.criteria = contract_rows(rows)
+    return arm, worker
+
+
+@pytest.mark.parametrize("feature", sorted(GIT_FEATURES))
+@pytest.mark.parametrize("kind", [None, "behavior"], ids=["kind-omitted", "kind-behavior"])
+def test_git_functionality_of_the_product_is_behavior_and_still_blocks(tmp_path, git_repo_factory, feature, kind):
+    async def main():
+        rows = [
+            *((name, text, kind) for name, text in GIT_FEATURES.items()),
+            ("branch-delivery", DELIVERY_TEXT, "delivery_workflow"),
+        ]
+        arm, _ = await semantic(tmp_path, git_repo_factory, rows, {feature, "branch-delivery"})
+        # How the contract states them: a behavior kind is never written, a delivery kind always is.
+        assert [criterion.model_dump(mode="json") for criterion in arm.criteria] == [
+            *({"id": name, "text": text} for name, text in GIT_FEATURES.items()),
+            {"id": "branch-delivery", "text": DELIVERY_TEXT, "kind": "delivery_workflow"},
+        ]
+        failure = await failed_review(arm)
+        position = list(GIT_FEATURES).index(feature) + 1
+        assert public_failure_metadata(failure) == ("generation", "evidence_unavailable", position)
+        assert [row["criterion_id"] for row in arm.runner.public_review_waived] == ["branch-delivery"]
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("constraint", sorted(FILE_CONSTRAINTS))
+def test_a_constraint_on_the_artifact_files_is_behavior_and_still_blocks(tmp_path, git_repo_factory, constraint):
+    async def main():
+        rows = [*((name, text, None) for name, text in FILE_CONSTRAINTS.items()),
+                ("branch-delivery", DELIVERY_TEXT, "delivery_workflow")]
+        arm, _ = await semantic(tmp_path, git_repo_factory, rows, {constraint})
+        failure = await failed_review(arm)
+        assert public_failure_metadata(failure) == (
+            "generation", "evidence_unavailable", list(FILE_CONSTRAINTS).index(constraint) + 1,
+        )
+        assert arm.runner.public_review_waived == ()
+
+    asyncio.run(main())
+
+
+def test_the_branch_and_commit_request_of_the_task_is_waived(tmp_path, git_repo_factory):
+    async def main():
+        rows = [("runtime-commit", GIT_FEATURES["runtime-commit"], None),
+                ("keep-legacy", FILE_CONSTRAINTS["keep-legacy"], None),
+                ("branch-delivery", DELIVERY_TEXT, "delivery_workflow")]
+        arm, _ = await semantic(tmp_path, git_repo_factory, rows, {"branch-delivery"})
+        value, _ = await asyncio.wait_for(arm.run(), 20)
+        assert {check.target_ac_ids[0] for check in value.checks} == {"runtime-commit", "keep-legacy"}
+        assert [row["criterion_id"] for row in arm.runner.public_review_waived] == ["branch-delivery"]
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    ("text", "kind", "waived"),
+    [
+        (DELIVERY_TEXT, None, False),
+        (DELIVERY_TEXT, "behavior", False),
+        # The boundary lives in the classification: the waiver itself never reads the text.
+        (GIT_FEATURES["runtime-commit"], "delivery_workflow", True),
+    ],
+    ids=["delivery-text-kind-omitted", "delivery-text-kind-behavior", "git-text-kind-delivery"],
+)
+def test_only_the_written_kind_decides_the_waiver(tmp_path, git_repo_factory, text, kind, waived):
+    async def main():
+        rows = [("export", "The helper is exported.", None), ("subject", text, kind)]
+        arm, _ = await semantic(tmp_path, git_repo_factory, rows, {"subject"})
+        if waived:
+            value, _ = await asyncio.wait_for(arm.run(), 20)
+            assert value.status == "ready"
+            assert [row["criterion_id"] for row in arm.runner.public_review_waived] == ["subject"]
+        else:
+            failure = await failed_review(arm)
+            assert public_failure_metadata(failure) == ("generation", "evidence_unavailable", 2)
+
+    asyncio.run(main())
+
+
 def failures_event(monkeypatch, count: int) -> asyncio.Event:
     """Set once PlanningCalls has published ``count`` public criterion calls as failed."""
     from jiuwenswarm.lh.planning_calls import PlanningCalls
@@ -611,3 +752,4 @@ async def test_hosted_run_without_the_kind_still_stops_on_the_delivery_criterion
     review = run.finished["public_review"]
     assert (review["completed_count"], review["required_count"], review["criterion_index"]) == (3, 4, 4)
     assert "waived_count" not in review
+

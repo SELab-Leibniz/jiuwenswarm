@@ -14,7 +14,9 @@
 DeepSWE 每道题题面末尾都有「IMPORTANT: Please work on this in a new branch from main and commit everything when you are
 done.」。Goal Contract 指令要求保留交付义务，这句话因此总成为最后一条标准（`branch-and-commit-delivery`、
 `new-branch-from-main` 等）。验证检出是 detached 的，只有候选自己的历史，没有主工作区的分支引用，这条标准原理上
-无法用公开检查证明。托管场景里分支和提交由交付方完成：harness 按 `git status` 收集补丁并提交，评分器只看补丁。
+无法用公开检查证明。这类「完成本次工作时的版本控制流程动作」不在候选的验收范围内：LH 的交付只导出候选、记录选择并把文件
+应用到调用方工作区（run_json 里唯一的 `git commit` 是在 arena 里建 S0 基线），不建分支、不提交交付、不推送、不开 PR。
+这些动作是否发生、由谁完成，由调用方或宿主自行处理，本方案不作承诺。
 
 ## 证据
 
@@ -24,10 +26,12 @@ Jenkins `deepswe_subset` #49（14 题 × 10 次）：因公开评审停下的 11
 ## 规则
 
 R1. **分类在候选之前确定。** `PactAcceptanceCriterion` 新增可选字段
-    `kind: "behavior" | "delivery_workflow"`，默认 `behavior`，由 Goal Contract 生成时给出。只有请求的版本控制交付动作
-    （建分支或命名分支、提交、推送、开 PR、commit message）可以标为 `delivery_workflow`；对产物内容或文件的限制（不得修改
-    某文件、必须新增某文件）是 `behavior`。指令只增加分类说明，并要求交付动作单独成条、不与行为合并；「保留交付义务」
-    的原有文字和语义不变。默认值从不序列化，因此只含 behavior 的契约与旧契约逐字节相同，prompt、公开检查身份和检查点
+    `kind: "behavior" | "delivery_workflow"`，默认 `behavior`，由 Goal Contract 生成时给出。分类规则只有一份
+    （`types.CRITERION_KIND_RULE`），`kind` 字段描述与 Goal Contract 指令逐字共用：`delivery_workflow` 只用于用户要求在
+    交付本次工作时采取、且无法被候选的公开检查观测的版本控制动作（从 main 建分支、提交本次改动、推送、开 PR）。任务要求
+    产品自身实现的 Git 功能一律是 `behavior`，例如运行时创建提交、列出或查询分支、生成提交消息、解析 ref；对产物文件的
+    约束（必须新增、不得修改、不得引入依赖）也是 `behavior`。指令只在原有段落后插入这一行分类说明，并要求交付动作单独
+    成条、不与行为合并；「保留交付义务」的原有文字和语义逐字不变（方案 1 改的正是这一处，两组实验只差这一点）。默认值从不序列化，因此只含 behavior 的契约与旧契约逐字节相同，prompt、公开检查身份和检查点
     键都不变。
 
 R2. **只有契约的分类能豁免。** 评审阶段读的是交给评审的 Goal Contract 里的 `kind`。公开检查的回复（`PublicVerification`，
@@ -83,3 +87,4 @@ R5. **绑定边界复核。** `suite.validate_pair` 把契约的 `kind`（只在
 3. 完整评审至少包含一条经复审的标准。
 4. behavior 标准和旧契约的评审结果、终态选择与修改前相同。
 5. 序号始终指原 Goal Contract 中的位置。
+6. 豁免只表示「这条标准无法用公开检查观测、不在候选验收范围内」，不表示任何交付动作会被执行。

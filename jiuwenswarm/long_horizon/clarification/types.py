@@ -297,6 +297,17 @@ class ClarificationSelectorDecision(BaseModel):
 
 
 AcceptanceCriterionKind = Literal["behavior", "delivery_workflow"]
+# The one classification rule, shared verbatim by the kind field and the Goal
+# Contract instructions. A delivery_workflow criterion is outside what a check
+# of the candidate can observe; nothing here promises that anyone performs it.
+CRITERION_KIND_RULE = (
+    "Use delivery_workflow only for a version-control action the user asks to be taken while delivering this "
+    "work, which no public check of the candidate can observe: creating a branch from main, committing this "
+    "change, pushing, or opening a pull request. Git functionality the task asks the product itself to implement "
+    "is behavior, for example creating a commit at runtime, listing or querying branches, generating a commit "
+    "message, or parsing refs. A constraint on the files of the final artifact (a file that must be added, must "
+    "not be modified, or no new dependency) is behavior too, as is every other criterion."
+)
 
 
 class PactAcceptanceCriterion(BaseModel):
@@ -313,14 +324,7 @@ class PactAcceptanceCriterion(BaseModel):
 
     id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$", max_length=120)
     text: str = Field(min_length=1, max_length=2000)
-    kind: AcceptanceCriterionKind = Field(
-        default="behavior",
-        description=(
-            "delivery_workflow only for a requested version-control action that delivers the work: creating "
-            "or naming a branch, committing, pushing, opening a pull request, or a commit message. Every other "
-            "criterion, including any restriction on the content or files of the final artifact, is behavior."
-        ),
-    )
+    kind: AcceptanceCriterionKind = Field(default="behavior", description=CRITERION_KIND_RULE)
 
     @model_serializer(mode="wrap")
     def _omit_default_kind(self, handler):
