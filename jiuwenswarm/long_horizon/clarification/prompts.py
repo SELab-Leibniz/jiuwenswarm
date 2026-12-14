@@ -148,7 +148,12 @@ atomic externally observable acceptance criteria with stable descriptive ids, an
 Separate independently implementable behavior families into distinct criteria: a criterion is satisfied in full by one
 mission, never partially by several missions. Preserve explicit delivery obligations and restrictions on the final
 artifact even when a long feature specification follows them. Do not silently replace artifact delivery with code
-changes or tests. A type wrapper preserving existing behavior does not require new unsupported underlying behavior.
+changes or tests. Give each criterion a kind: delivery_workflow only for a version-control action the user requests to
+deliver the work (creating or naming a branch, committing, pushing, opening a pull request, or a commit message), and
+behavior for every other criterion, including restrictions on the content or files of the final artifact such as a
+file that must not change or must be added. An omitted kind means behavior. Keep a delivery_workflow action in its own
+criterion, never combined with behavior. A type wrapper preserving existing behavior does not require new unsupported
+underlying behavior.
 Preserve explicitly requested before-edit investigation and after-edit verification as process obligations; these are
 observable through public execution evidence. Do not add a blanket "existing behavior is unchanged unless opted in"
 promise when the user explicitly requests new behavior enabled by default.

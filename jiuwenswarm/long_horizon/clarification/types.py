@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
 
 from .verification import PublicVerification
 
@@ -296,13 +296,38 @@ class ClarificationSelectorDecision(BaseModel):
     reviews: list[SelectorCandidateReview] = Field(min_length=1, max_length=18)
 
 
+AcceptanceCriterionKind = Literal["behavior", "delivery_workflow"]
+
+
 class PactAcceptanceCriterion(BaseModel):
-    """One stable, user-authoritative PACT completion obligation."""
+    """One stable, user-authoritative PACT completion obligation.
+
+    ``kind`` is fixed when the Goal Contract is generated, before any
+    candidate exists, and nothing later rewrites it. A criterion without it
+    (every contract written before the field existed) is ``behavior``. The
+    default is never serialized, so a contract of behavior criteria keeps the
+    exact bytes, prompts and checkpoint identities it had before.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$", max_length=120)
     text: str = Field(min_length=1, max_length=2000)
+    kind: AcceptanceCriterionKind = Field(
+        default="behavior",
+        description=(
+            "delivery_workflow only for a requested version-control action that delivers the work: creating "
+            "or naming a branch, committing, pushing, opening a pull request, or a commit message. Every other "
+            "criterion, including any restriction on the content or files of the final artifact, is behavior."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_default_kind(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("kind") == "behavior":
+            del data["kind"]
+        return data
 
 
 class PactGoalContract(BaseModel):
