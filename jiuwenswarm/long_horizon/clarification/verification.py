@@ -738,7 +738,7 @@ documentation in the frozen repository with the read-only tools. The commands wi
 candidate revision, not this snapshot: never embed snapshot paths, session paths or implementation-specific answers.
 The candidate is a CLEAN COMMITTED checkout: git diff HEAD and git diff are normally empty even for a correct change.
 Treat a source-workspace path as a requirement even when copied through an alias. Use only capabilities supplied
-by the active verification runtime. Branch membership needs authoritative refs from that workspace.
+by the active verification runtime.
 Run from the supplied current directory; do not cd to an original workspace path or inherited REPO/WORKSPACE variable.
 Python probes must import this candidate's package (use an inline heredoc or explicitly prepend cwd to sys.path),
 not an installed or primary-checkout copy. Verify the actual import source when the package could be ambiguous.
@@ -755,8 +755,9 @@ This call targets one criterion. List its distinct obligations internally before
 positive and negative boundary, and observable outcome must have an actual assertion. Do not promise coverage in a
 rationale that the command does not implement. Do not emit placeholder checks or source-keyword searches in place of
 runtime behavior. Use the supplied verification runtime capabilities for Git evidence. Check the committed candidate
-and its reachable history against the supplied frozen baseline. Require a named branch or particular commit layout
-only when the task specifies one. A detached verification checkout is expected. Establish earlier actions using
+and its reachable history against the supplied frozen baseline. Never require a named branch, ref or particular commit
+layout: branching, committing, pushing and pull requests are delivery workflow completed after the checks, and no
+criterion asks for them. A detached verification checkout is expected. Establish earlier actions using
 the relevant public records, including older reachable revisions when an entry was edited or summarized later.
 For question coverage, distinguish unresolved decisions from features the user already specified. Read a full
 question thread in context, including references and wrapped lines. Ground each required question in an open point.

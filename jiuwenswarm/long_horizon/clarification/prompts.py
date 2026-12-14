@@ -148,7 +148,13 @@ atomic externally observable acceptance criteria with stable descriptive ids, an
 Separate independently implementable behavior families into distinct criteria: a criterion is satisfied in full by one
 mission, never partially by several missions. Preserve explicit delivery obligations and restrictions on the final
 artifact even when a long feature specification follows them. Do not silently replace artifact delivery with code
-changes or tests. A type wrapper preserving existing behavior does not require new unsupported underlying behavior.
+changes or tests. Version-control workflow is not an acceptance criterion: working on a branch (including a new
+branch from main), committing the work (including committing everything, a commit count, layout or message),
+pushing, and opening or updating a pull request are carried out by the delivery step that collects and commits the
+finished change, and no check of the candidate can observe them. Never make such a request a criterion or part of
+one. This excludes only those workflow actions: a restriction on the delivered content itself stays a criterion,
+such as files that must or must not change, files or tests that must be added, dependencies that must not be
+introduced, and generated artifacts or their required contents. A type wrapper preserving existing behavior does not require new unsupported underlying behavior.
 Preserve explicitly requested before-edit investigation and after-edit verification as process obligations; these are
 observable through public execution evidence. Do not add a blanket "existing behavior is unchanged unless opted in"
 promise when the user explicitly requests new behavior enabled by default.
@@ -182,12 +188,12 @@ implementation details as investigation work in objectives, with the public beha
 The baseline or candidate may already contain committed implementation changes. A clean git status or empty git diff
 HEAD is normal and must never be a failure condition. Inspect the current source and run public behavioral checks.
 The PACT controller owns candidate and primary Git state. Workers run in assigned candidate worktrees and must not
-switch/reset the primary checkout or recreate an already established source branch. A source branch obligation is
-verified through read-only primary provenance and candidate ancestry; the primary agent performs the final delivery
-commit after verified promotion. Keep this division of responsibility explicit in any delivery mission.
+switch/reset the primary checkout or create, switch or recreate a branch. Branching, committing, pushing and pull
+requests are delivery workflow carried out after verified promotion, never a mission, an objective or a
+verification intent, even when the original requirement asks for them; the Goal Contract does not contain them.
 If the requirement names a public submission command, use that exact command and its actual artifact for delivery,
 not an uncommitted-diff proxy. If it names no submission command, do not invent one or refer to an unspecified
-"user's submission command"; verify only the delivery explicitly requested, such as a committed source branch.
+"user's submission command"; verify only the delivered artifact the requirement describes.
 verification_intent describes public evidence to collect, never hidden
 grader commands. Do not emit runtime-owned state or extra fields. Return exactly the closed
 pact-runtime/initial-plan/v1 shape: an object with the keys schema, constraints and missions, where
