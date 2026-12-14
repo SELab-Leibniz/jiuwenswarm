@@ -45,6 +45,7 @@ from .public_review import (
     storage_capacity_progress,
     with_reason,
 )
+from .research_export import emit as emit_research
 from .review_limits import ReviewLimitedDriver
 from .reviewer_execution import NonDegradableIntegrityError, release_recovered_views
 from .side_calls import (
@@ -1105,6 +1106,7 @@ class GuidedAdapter:
                 **({"integrity_recovery": integrity_recovery} if integrity_recovery is not None else {}),
             },
         )
+        emit_research("replan", state.candidate, status, plan)
         if _model_window_closed(self.controller):
             # The planner itself may have consumed the last admitted seconds.
             # Recheck before the Worker call instead of spending an expired turn.

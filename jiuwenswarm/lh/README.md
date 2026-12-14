@@ -203,6 +203,23 @@ benchmark、unhosted 和直接 `--lh` 不受影响。
 `--lh-diagnostics-dir <目录>` 在运行结束时向该目录原子写入 `lh-public-review.json`（不超过 1 MB）：Goal Contract 的各条标准、
 公开评审如何结束及模型给出的 unavailable 理由、每条标准的结局与公开检查数、supplement 补读的相对路径；不含 prompt、证据、文件内容、
 命令输出或补丁。写入失败不影响运行，只体现在 `lh.finished.diagnostics` 中；不传时行为不变。
+在 LH 的 `--run-json` 入口显式传入 `--debug`（同义参数 `--lh-debug`）后，才会在诊断目录下增量保存
+`lh-research/`。Jenkins 的 `JIUWENSWARM_EXTRA_ARGS` 可在原参数后追加
+`--lh-diagnostics-dir /logs/agent --debug`。单独使用目录参数仍只生成上面的轻量摘要。
+单独开启研究日志时默认目录为 `/logs/agent`。普通模式的终端调试开关保持原有行为。
+
+从子构建下载 `lh-research/manifest.json` 并按清单中的相对路径和 SHA-256 核对文件。
+`candidates/index.json` 按保存顺序记录 P0、P1、修复和最终候选的树、检查点以及补丁哈希。
+相同补丁共用一个文件，每次验证按当时的检查点独立记录。公开检查没有执行时结果为 `not_run`。
+`verification/check-outputs.jsonl.gz` 中的输出按运行序号与检查结果关联。评审、归因拒绝、反例、
+选稿、阶段耗时和异常仅根据实际记录导出。角色用量以控制器的预算回执为准。
+
+研究目录须在调用方工作区之外，每次运行使用独立目录。文件按阶段原子替换，清单最后更新。
+提前终止时清单可能停在 `running`。总上限 50 MiB，单份补丁上限 8 MiB，单条输出流超过 64 KiB
+时回退到回执尾部。清单记录截断、脱敏和写入错误。日志排除会话、环境字典和源码快照，
+命中敏感信息规则或包含二进制内容的补丁会跳过。补丁和检查命令可能包含项目代码，仅限受控的研究归档。
+诊断异常不参与验收或选稿。独立 verifier 的得分由外部评测报告提供。
+
 `--dependency-parity verifier`（只在 hosted suite 下生效）把任务镜像原地安装的依赖树逐字节交给检查，与 verifier 运行补丁时使用的树一致：
 不看布局与 lock，只要求每个外层 `node_modules` 是真实目录、其下没有入库文件、其中的每个文件和链接都被入库规则忽略（目录本身不必，
 `git status` 不会列出它，例如 `**/node_modules/**`）；指向工作区内（包括 arena 所拷贝的调用方

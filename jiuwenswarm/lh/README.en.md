@@ -617,6 +617,27 @@ exits nonzero.
   read. No prompt, evidence, file content, command output or patch is included. A
   failed write never affects the run and shows only in `lh.finished.diagnostics`;
   without the option nothing changes.
+- Hosted LH accepts `--debug` or `--lh-debug` with `--run-json` to enable the
+  incremental research archive. Append `--lh-diagnostics-dir /logs/agent --debug`
+  to Jenkins `JIUWENSWARM_EXTRA_ARGS`. The directory option alone still writes
+  just the lightweight summary. Debug alone defaults to `/logs/agent`. Ordinary
+  terminal debugging keeps its existing behavior.
+  Use a fresh log directory outside the caller workspace. Download
+  `lh-research/manifest.json` from each child build, then verify the listed file
+  sizes and SHA-256 digests. Each file is replaced atomically before publishing
+  the next manifest. An interrupted run can still show `running`.
+  `candidates/index.json` maps each saved stage, tree and checkpoint to a patch.
+  Identical patches share a file. Check results stay bound to their checkpoint
+  and link to `verification/check-outputs.jsonl.gz` by run number. Unexecuted
+  checks show `not_run`. Reviews, feedback, routing refusals, counterexamples,
+  selection, exceptions and role costs reflect the available records.
+  External verifier scores come from the benchmark.
+  The archive is limited to 50 MiB, each patch to 8 MiB. Streams over 64 KiB
+  fall back to the receipt tail. The manifest tracks truncation, redactions and
+  write failures. Private sessions, environment maps and source snapshots are
+  excluded. Sensitive or binary patches are skipped. Keep these artifacts private
+  because patches and check commands may contain project code. Export errors
+  have no authority over selection or acceptance.
 - `--dependency-parity verifier` (hosted suite only) hands the checks the
   dependency tree the task image installed, byte for byte and in place, as the
   verifier runs the delivered patch against it: whatever the layout or lock, each

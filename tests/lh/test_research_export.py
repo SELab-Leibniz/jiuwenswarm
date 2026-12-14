@@ -1,0 +1,254 @@
+"""Exercise the same hosted paths with and without research evidence."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from jiuwenswarm.lh import research_export as research
+from jiuwenswarm.lh.run_json import LHArgumentError, parse_lh_arguments
+from partial_review_support import COMPLETE, REGRESSED, SUFFIX_REPAIRED, Script, ScriptedNative, run_hosted
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def verify_manifest(root):
+    manifest = read(root / "manifest.json")
+    assert manifest["write_errors"] == 0
+    paths = {x.relative_to(root).as_posix() for x in root.rglob("*") if x.is_file()}
+    assert paths == set(manifest["files"]) | {"manifest.json"}
+    for name, row in manifest["files"].items():
+        data = (root / name).read_bytes()
+        assert len(data) == row["bytes"]
+        assert hashlib.sha256(data).hexdigest() == row["sha256"]
+    assert sum((root / p).stat().st_size for p in paths) <= research.MAX_BYTES
+    return manifest
+
+
+@pytest.mark.asyncio
+async def test_hosted_partial_repair(tmp_path):
+    logs = tmp_path / "logs"
+    root = logs / "lh-research"
+    run = await run_hosted(
+        tmp_path, Script(later_drafts=(SUFFIX_REPAIRED,)),
+        "--lh-diagnostics-dir", str(logs), "--debug", "--max-role-calls", "48",
+    )
+    assert run.delivered_words() == SUFFIX_REPAIRED
+    assert run.finished["research"]["written"] and (logs / "lh-public-review.json").is_file()
+    assert verify_manifest(root)["status"] == "finished"
+    candidates = read(root / "candidates/index.json")
+    assert [row["stage"] for row in candidates] == ["p0", "repair-001", "final"]
+    assert candidates[-1]["patch"] == candidates[1]["patch"]
+    for row in candidates:
+        assert hashlib.sha256((root / row["patch"]).read_bytes()).hexdigest() == row["sha256"]
+    assert candidates[-1]["tree"] == run.report["candidate"]["tree"]
+    assert read(root / "verification/p1-results.json") == {"status": "not_run"}
+    assert read(root / "verification/p0-results.json")["runs"][0]["checks"]
+    assert read(root / "verification/baseline-results.json")["runs"]
+    assert read(root / "feedback/partial-review-feedback.json")["stop"] == "all_reviewed_checks_passed"
+    assert read(root / "feedback/failure-routing.json")[0]["asked"]
+    assert read(root / "goal-contract.json")["acceptance_criteria"]
+    assert read(root / "verification/public-checks.json")
+    assert read(root / "selection.json")["stop_reason"] == run.report["stop_reason"]
+    with gzip.open(root / "verification/check-outputs.jsonl.gz") as stream:
+        outputs = [json.loads(line) for line in stream]
+    assert {"p0", "repair-001"} <= {row["stage"] for row in outputs}
+    assert any(row["stderr"]["text"] for row in outputs)
+    assert run.finished["research"]["bytes"] == sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+
+
+class BehavioralScript(Script):
+    @property
+    def criteria(self):
+        return list(self.reviewed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_research_keeps_the_same_accepted_repair(tmp_path, monkeypatch, enabled):
+    logs = tmp_path / "logs"
+    options = ["--lh-diagnostics-dir", str(logs)]
+    if enabled:
+        options.append("--lh-debug")
+    previous = ScriptedNative._side_call
+    verdicts = []
+
+    def reply(self, kwargs, prompt):
+        if "[SUITE_PLANNER]" in prompt:
+            return self._reply(kwargs, json.dumps(self.script.plan()))
+        if "exactly one JSON object containing verdict" in prompt:
+            verdicts.append("complete")
+            return self._reply(kwargs, json.dumps({"verdict": "complete", "reason": "Verified."}))
+        return previous(self, kwargs, prompt)
+
+    monkeypatch.setattr(ScriptedNative, "_side_call", reply)
+    run = await run_hosted(
+        tmp_path, BehavioralScript(later_drafts=(COMPLETE,)),
+        "--max-stalled-turns", "2", "--max-role-calls", "48", *options,
+    )
+    assert verdicts and run.report["internal_accepted"] is True
+    assert run.report["stop_reason"] == "accepted"
+    assert run.delivered_words() == COMPLETE
+    assert (logs / "lh-public-review.json").is_file()
+    root = logs / "lh-research"
+    if not enabled:
+        assert "research" not in run.finished and not root.exists()
+        return
+    assert verify_manifest(root)["status"] == "finished"
+    index = read(root / "candidates/index.json")
+    assert [row["stage"] for row in index] == ["p0", "p1", "repair-001", "final"]
+    assert index[2]["checkpoint"] != index[1]["checkpoint"]
+    assert index[2]["patch"] == index[1]["patch"]
+    assert read(root / "verification/repair-001-results.json")["runs"][0]["checkpoint"] == index[2]["checkpoint"]
+    assert index[-1]["patch"] == index[1]["patch"]
+    assert read(root / "verification/p0-results.json") == {"status": "not_run"}
+    assert read(root / "verification/p1-results.json")["runs"][0]["status"] == "passed"
+    assert read(root / "review/acceptance.json")["accepted"]
+    assert read(root / "errors/publication.json")["publication"]["selected_tree"] == index[-1]["tree"]
+    # Independently replay both archived patches from the exact same base.
+    for row in index[:2]:
+        replay = tmp_path / row["stage"]
+        subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(run.repository), str(replay)], check=True)
+        subprocess.run(["git", "apply", str(root / row["patch"])], cwd=replay, check=True)
+        assert (replay / run.project.draft_path).read_text() == (
+            COMPLETE if row["stage"] == "p1" else Script().first_draft
+        )
+
+
+def test_debug_requires_an_exact_switch_and_never_a_directory_alone(tmp_path):
+    assert not parse_lh_arguments([]).lh_debug
+    assert not parse_lh_arguments(["--lh-diagnostics-dir", str(tmp_path)]).lh_debug
+    assert all(parse_lh_arguments([flag]).lh_debug for flag in ("--lh-debug", "--debug"))
+    with pytest.raises(LHArgumentError):
+        parse_lh_arguments(["--lh-deb"])
+    with research.recording(False, tmp_path / "logs", tmp_path / "repo"):
+        research.emit("error", ValueError(), "disabled")
+    assert not (tmp_path / "logs").exists()
+
+
+def test_sensitive_patch_private_fields_and_untrusted_paths_are_excluded(tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+    secret = "private-test-value-83"
+    monkeypatch.setenv("SERVICE_API_KEY", secret)
+    candidate = SimpleNamespace(checkpoint="aa", tree="bb")
+    patch = tmp_path / "patch"
+    patch.write_text("diff --git a/.env b/.env\n+do-not-copy\n")
+    with research.recording(True, logs, tmp_path / "repo") as log:
+        root = log.root
+        research.emit("candidate", candidate, patch)
+        patch.write_text("+new " + secret)
+        research.emit("candidate", candidate, patch)
+        research.emit("planning", "example", {
+            "schema": "pact-runtime/goal-contract/v1", "goal": secret,
+            "session": "hidden-session", "env": {"value": "hidden-env"}, "messages": ["hidden-message"],
+            "headers": {"x": "hidden-header"}, "nested": ["Authorization: Bearer hidden-token"],
+        })
+        assert not any((root / "candidates").glob("*.patch"))
+        assert verify_manifest(root)["redactions"] >= 3
+        outside = tmp_path / "private"
+        outside.mkdir()
+        (root / "errors").symlink_to(outside, target_is_directory=True)
+        research.emit("error", RuntimeError("no"), "test")
+        assert not list(outside.iterdir())
+        assert read(root / "manifest.json")["write_errors"] == 1
+    for p in root.rglob("*"):
+        if p.is_file():
+            text = p.read_bytes()
+            assert all(x not in text for x in (secret.encode(), b"hidden-", b"do-not-copy"))
+    with research.recording(True, logs, tmp_path / "repo") as log:
+        assert log is None
+    with research.recording(True, tmp_path / "repo/logs", tmp_path / "repo") as log:
+        assert log is None
+    assert not (tmp_path / "repo").exists()
+
+
+def test_quota_is_hard_and_failure_preserves_earlier_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(research, "MAX_BYTES", 3 * 1024 * 1024)
+    patch = tmp_path / "input"
+    ref = SimpleNamespace(tree="1", checkpoint="2")
+    with pytest.raises(RuntimeError, match="example"):
+        with research.recording(True, tmp_path / "logs", tmp_path / "repo") as log:
+            root = log.root
+            for n in range(3):
+                patch.write_text("+" + str(n) + "x" * (600 * 1024))
+                research.emit("candidate", ref, patch)
+            assert verify_manifest(root)["truncated"]
+            raise RuntimeError("example")
+    assert verify_manifest(root)["status"] == "interrupted"
+    assert (root / "candidates/repair-001.patch").exists()
+    assert not (root / "candidates/repair-002.patch").exists()
+    error = read(root / "errors/exceptions.jsonl")
+    assert error["type"] == "RuntimeError" and error["frames"]
+    assert not list(root.rglob(".*"))
+
+
+def test_abrupt_process_exit_preserves_already_sealed_artifacts(tmp_path):
+    script = """
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from jiuwenswarm.lh.research_export import recording, emit
+base = Path(sys.argv[1])
+patch = base / "patch"
+patch.write_text("+evidence")
+with recording(True, base / "logs", base / "repo"):
+    ref = SimpleNamespace(checkpoint="origin", tree="tree")
+    emit("phase", "p0_started", SimpleNamespace(revision=2, candidate=ref, advisory={}), {})
+    emit("candidate", ref, patch)
+    os._exit(17)
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", script, str(tmp_path)])
+    assert result.returncode == 17
+    root = tmp_path / "logs/lh-research"
+    assert verify_manifest(root)["status"] == "running"
+    assert (root / "candidates/p0.patch").read_text() == "+evidence"
+    assert not (root / "selection.json").exists()
+
+
+
+def test_routes_retain_individual_refusals_without_sessions(tmp_path):
+    from jiuwenswarm.lh import failure_routing
+
+    answers = [
+        {"check": "other", "route": "author_defect", "requirement": "x", "observation": "y"},
+        {"check": "one", "route": "author_defect", "requirement": "unrelated", "observation": "y"},
+        {"check": "one", "route": "unrecognized"},
+    ]
+    question = [{"check": "one", "criterion_id": "a", "criterion": "the public requirement"}]
+    routes, refused = failure_routing.decisions(
+        "<pact-public-failure-routing>" + json.dumps(answers) + "</pact-public-failure-routing>", question
+    )
+    row = failure_routing.record(
+        status="answered", asked=question, routes=routes, refusals=refused, prompt_sha256="0" * 64,
+        session="private-caller-session",
+    )
+    state = SimpleNamespace(advisory={}, revision=1, candidate=SimpleNamespace(tree="ab"))
+    with research.recording(True, tmp_path / "logs", tmp_path / "repo") as log:
+        research.emit("phase", "p0_saved", state, {"partial_review_feedback": {"routing": [row]}})
+        recorded = read(log.root / "feedback/failure-routing.json")[0]
+        assert "session" not in recorded
+        assert [r["reason"] for r in recorded["refusals"]] == [
+            "unknown_check", "requirement_not_grounded", "malformed",
+        ]
+
+
+def test_large_and_mismatched_output_only_retains_receipt_tail(tmp_path):
+    source = tmp_path / "file"
+    with research.recording(True, tmp_path / "logs", tmp_path / "repo") as log:
+        source.write_text("unrelated")
+        assert log._stream(source, "sealed") == {"text": "sealed", "truncated": True}
+        source.write_text("x" * research._STREAM_LIMIT + "sealed")
+        assert log._stream(source, "sealed") == {"text": "sealed", "truncated": True}
+        source.write_text("small sealed")
+        assert log._stream(source, "sealed") == {"text": "small sealed", "truncated": False}

@@ -120,6 +120,7 @@ from .public_review import (
     public_review_failure,
     review_diagnostics,
 )
+from .research_export import emit as emit_research
 from .review_admissions import (
     MAX_WORKER_REPAIR_ROUNDS,
     WORKER_REPAIR_SCHEMA,
@@ -791,12 +792,14 @@ class LongHorizonBenchmark:
             write_json_atomic(output / "turn-window-stop.json", refused.receipt())
             frozen = self._cli_frozen
         except CandidateTooLarge as exc:
+            emit_research("error", exc, "candidate")
             # A refused candidate is retained as evidence; the previous
             # checkpoint is still exportable and the controller stays alive.
             self._invocation.stop_reason = "candidate_too_large"
             logger.warning("candidate capture refused before checkpoint: %s", exc)
             frozen = self._cli_frozen
         except ControllerMemoryPressure as exc:
+            emit_research("error", exc, "memory_pressure")
             # Publish retained evidence and let the existing fallback delivery
             # path apply an already sealed candidate instead of waiting for OOM.
             self._invocation.failure = {
@@ -814,6 +817,7 @@ class LongHorizonBenchmark:
                 (self._invocation.failure, diagnostic) if diagnostic is not None else None
             )
         except Exception as exc:
+            emit_research("error", exc, "controller")
             detail = (str(exc) or type(exc).__name__)[:2000]
             if isinstance(exc, NonDegradableIntegrityError):
                 self._integrity_hard_failure = True
@@ -5594,6 +5598,7 @@ class LongHorizonBenchmark:
             advisory["benchmark"] = benchmark
         state = runtime.update_advisory(state.work_id, expected_revision=state.revision, advisory=advisory)
         self._invocation.state = state
+        emit_research("phase", phase, state, updates)
         return state
 
     def _worktree_root(self) -> Path | None:
@@ -6026,6 +6031,7 @@ class LongHorizonBenchmark:
             payload["archive_fallback"] = archive_basis
         if self._post_delivery_host_checks:
             payload["post_delivery_host_public_checks"] = self._post_delivery_host_checks
+        emit_research("selection", payload, export.receipt if export is not None else None)
         try:
             return publish_selection(
                 output,
@@ -6035,7 +6041,8 @@ class LongHorizonBenchmark:
             )
         except NonDegradableIntegrityError:
             raise
-        except Exception:
+        except Exception as exc:
+            emit_research("error", exc, "publish_selection")
             logger.exception("failed to publish benchmark selection")
             return None
 
