@@ -5,7 +5,6 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -15,7 +14,7 @@ import pytest
 
 from jiuwenswarm.lh import research_export as research
 from jiuwenswarm.lh.run_json import LHArgumentError, parse_lh_arguments
-from partial_review_support import COMPLETE, REGRESSED, SUFFIX_REPAIRED, Script, ScriptedNative, run_hosted
+from partial_review_support import COMPLETE, SUFFIX_REPAIRED, Script, ScriptedNative, run_hosted
 
 
 def read(path):
@@ -54,6 +53,7 @@ async def test_hosted_partial_repair(tmp_path):
     assert candidates[-1]["tree"] == run.report["candidate"]["tree"]
     assert read(root / "verification/p1-results.json") == {"status": "not_run"}
     assert read(root / "verification/p0-results.json")["runs"][0]["checks"]
+    assert read(root / "feedback/partial-review-feedback.json")["first_draft"]["counts"]["environment"] == 0
     assert read(root / "verification/baseline-results.json")["runs"]
     assert read(root / "feedback/partial-review-feedback.json")["stop"] == "all_reviewed_checks_passed"
     assert read(root / "feedback/failure-routing.json")[0]["asked"]
@@ -114,6 +114,9 @@ async def test_research_keeps_the_same_accepted_repair(tmp_path, monkeypatch, en
     assert read(root / "verification/p0-results.json") == {"status": "not_run"}
     assert read(root / "verification/p1-results.json")["runs"][0]["status"] == "passed"
     assert read(root / "review/acceptance.json")["accepted"]
+    selection = read(root / "selection.json")
+    assert selection["selected_verification"]["checkpoint"] == index[-1]["checkpoint"]
+    assert selection["selected_verification"]["tree"] == index[-1]["tree"]
     assert read(root / "errors/publication.json")["publication"]["selected_tree"] == index[-1]["tree"]
     # Independently replay both archived patches from the exact same base.
     for row in index[:2]:
@@ -252,3 +255,53 @@ def test_large_and_mismatched_output_only_retains_receipt_tail(tmp_path):
         assert log._stream(source, "sealed") == {"text": "sealed", "truncated": True}
         source.write_text("small sealed")
         assert log._stream(source, "sealed") == {"text": "small sealed", "truncated": False}
+
+
+def test_diagnostics_apply_credential_rules_to_patch_and_compressed_output(monkeypatch, tmp_path):
+    secret = "private-caller-auth-value-for-the-test"
+    monkeypatch.setenv("SAMPLE_AUTH", secret)
+    tokens = [secret, "glpat-" + "f" * 20, "xoxb-" + "z" * 20, "pk-" + "y" * 20]
+    patch = tmp_path / "patch"
+    ref = SimpleNamespace(tree="abc", checkpoint="bbb")
+    with research.recording(True, tmp_path / "logs", tmp_path / "repo") as log:
+        for token in tokens:
+            patch.write_text("+text " + token)
+            research.emit("candidate", ref, patch)
+        research.emit("baseline", {
+            "status": "completed", "rows": {
+                token: {"name": str(i), "command": "echo " + token, "stdout_tail": token, "stderr_tail": ""}
+                for i, token in enumerate(tokens)
+            },
+        })
+        root = log.root
+        assert all(row.get("reason") == "sensitive_or_binary" for row in read(root / "candidates/index.json"))
+        with gzip.open(root / "verification/check-outputs.jsonl.gz") as stream:
+            output = stream.read()
+        assert len(output.splitlines()) == len(tokens)
+        results = (root / "verification/baseline-results.json").read_bytes()
+        assert all(token.encode() not in results + output for token in tokens)
+        verify_manifest(root)
+
+
+@pytest.mark.asyncio
+async def test_contract_exception_keeps_the_controller_result_and_safe_frames(tmp_path, git_repo_factory, monkeypatch):
+    from jiuwenswarm.lh.controller import LongHorizonBenchmark
+    from jiuwenswarm.pact_core.runtime import RuntimeContractError
+    from test_suite_flow import plugin, trial
+
+    controller = LongHorizonBenchmark(trial(tmp_path, git_repo_factory), plugin=plugin([]))
+
+    async def fail(runtime, output):
+        raise RuntimeContractError("example contract rejection")
+
+    monkeypatch.setattr(controller, "_execute_with_finish_boundary", fail)
+    with research.recording(True, tmp_path / "logs", tmp_path / "repo") as log:
+        outcome = await controller.run()
+        assert outcome.internal_failure and outcome.runtime_error_category == "pact_contract"
+        assert outcome.stop_reason == "runtime_error"
+        error = read(log.root / "errors/exceptions.jsonl")
+        assert error["stage"] == "controller"
+        assert error["frames"][-1]["function"] == "fail"
+        assert all(set(item) == {"function", "file", "line"} for item in error["frames"])
+        assert read(log.root / "selection.json")["stop_reason"] == outcome.stop_reason
+        verify_manifest(log.root)

@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
+from .verification_diagnosis import secret_values
+
 _MIB = 1024 * 1024
 MAX_BYTES = 50 * _MIB
 _OUTPUT_LIMIT = 8 * _MIB
@@ -35,7 +37,8 @@ _PRIVATE = re.compile(
     r"private_key|api[_-]?key|access_token|refresh_token|credential[s]?|snapshot|file_contents?)$"
 )
 _SECRET = re.compile(
-    r"(?i)-----BEGIN [^\r\n]*PRIVATE KEY-----|(?:sk-[a-z0-9_-]{14,}|gh[pousr]_[a-z0-9_]{16,}"
+    r"(?i)-----BEGIN [^\r\n]*PRIVATE KEY-----|(?:(?:sk|pk|ghp|glpat|xox[baprs])[-_][a-z0-9_-]{12,}"
+    r"|gh[pousr]_[a-z0-9_]{16,}"
     r"|github_pat_[a-z0-9_]+|AKIA[A-Z0-9]{16})|(?:https?|ssh)://[^/\s]+@|"
     r"\b(?:bearer|basic)\s+[a-z0-9+/_=-]{8,}|"
     r"(?:authorization|cookie|password|passwd|credential|secret|token|api[-_]?key)"
@@ -43,7 +46,7 @@ _SECRET = re.compile(
 )
 _PRIVATE_PATCH = re.compile(
     rb"(?im)^(?:diff --git |--- |\+\+\+ ).*(?:/\.env(?:[.\s]|$)|/\.netrc|/\.ssh/|/id_rsa|"
-    rb"/\.npmrc|/\.pypirc|/credentials(?:[.\s]|$)|\.(?:pem|p12|key)(?:\s|$))|^GIT binary patch"
+    rb"/\.npmrc|/\.pypirc|/\.codex/sessions/|/\.claude/projects/|/credentials(?:[.\s]|$)|\.(?:pem|p12|key)(?:\s|$))|^GIT binary patch"
 )
 
 
@@ -91,10 +94,11 @@ class ResearchLog:
         self.planned: dict[str, dict] = {}
         self.previous: dict[str, str] = {}
         self.final_size = 0
-        self.secrets = tuple(
+        # Cover the check runner's credential names and compact names such as APIKEY.
+        self.secrets = tuple(set(secret_values()).union(
             val for key, val in os.environ.items()
-            if 6 <= len(val) <= 8192 and re.search(r"(?i)secret|password|passwd|token|key|credential|cookie", key)
-        )
+            if len(val) >= 4 and re.search(r"(?i)secret|password|passwd|token|key|credential|cookie", key)
+        ))
 
     def _sensitive(self, text: str) -> bool:
         return bool(_SECRET.search(text)) or any(value in text for value in self.secrets)
@@ -390,6 +394,17 @@ class ResearchLog:
                           "baseline_commit", "source_head_commit", "original_task_sha256", "generation_status")
         for key in ("candidate", "core_candidate"):
             selection[key] = _pick(report.get(key) or {}, "tree", "checkpoint")
+        public = report.get("public_verification") or {}
+        # Only the selection's own receipt binds evidence to the chosen checkpoint.
+        # A preceding run on an identical tree may belong to a different save.
+        selection["selected_verification"] = None
+        if public:
+            selection["selected_verification"] = {
+                **_pick(public.get("candidate") or {}, "tree", "checkpoint"),
+                **_pick(public, "status", "exit_code"),
+                "sha256": report.get("public_verification_sha256"),
+            }
+        selection["latest_check_error"] = report.get("latest_check_error")
         horizon = report.get("long_horizon") or {}
         selection.update(_pick(horizon, "phase", "workflow", "first_review", "resolution_round_count"))
         selection["clarification_attempts"] = [
@@ -404,7 +419,7 @@ class ResearchLog:
             self._candidate("final", receipt.candidate, receipt.patch, receipt.artifact_hashes.get("candidate.patch"))
         self._line("review/candidate-comparisons.jsonl", {
             "action": "export", **_pick(selection, "candidate", "core_candidate", "export_status",
-                                          "stop_reason", "export_diagnostics"),
+                                          "stop_reason", "export_diagnostics", "selected_verification"),
         })
         suite = horizon.get("suite") or {}
         self.planning("contract", suite.get("goal_contract"))
