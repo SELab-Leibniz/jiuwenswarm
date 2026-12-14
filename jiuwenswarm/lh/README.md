@@ -170,6 +170,9 @@ partial 候选的 `verified_workspace_tree` 仍为 `null`，也不会被标记�
 P1 → 审查与修复循环 → 验收与交付，由 PACT Core 管理公开检查与接纳。各阶段
 模型调用通过 `jiuwenswarm-process --run-json -` 进入原生机器接口
 （`jiuwenswarm.long_horizon.worker.JiuwenWorker`）。
+题面要求的版本控制流程（在新分支上工作、提交、推送、开 PR）由交付环节完成，不写成 Goal Contract 的验收标准，
+也不作为计划任务或公开检查的目标；对交付内容本身的限制（必须或不得修改的文件、必须新增的文件或测试、不得引入的依赖）
+仍是验收标准。见 [交付流程不作为验收标准](../../docs/lh/delivery-workflow-not-criteria.md)。
 
 bounded 和 legacy 两条路径都会把可复现的公开命令交给 P1。由公开复审准备好的检查同时列出 ID
 和目标准则。若 Core 已暂停同名检查，或当前命令与该准则已审过的方法不同，P1 会省略这条方法。
