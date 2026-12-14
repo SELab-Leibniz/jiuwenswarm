@@ -781,6 +781,15 @@ find no value in the empty control. These controls exercise the reader; evaluate
 Construct a fixture that satisfies the public preconditions for each named variant. Check for documented exceptions
 that would select a different behavior with the same inputs. A working control for one variant cannot establish
 that a different variant's prerequisites are satisfied.
+Assert exactly what the requirement states, and only that. When neither the requirement nor the repository's
+existing public code, tests or documentation fixes a detail of an observable result -- its unit or scale, numeric or
+time representation, key or path format, ordering, spacing, wording, or how an empty or unknown value is
+represented -- do not pick one form and assert it as if it were required, and do not introduce a conversion or a
+finer-grained form the requirement does not ask for. A choice the clarification or plan made for such a detail is an
+implementation lead, not a requirement. Assert what every permitted form shares (the same value after the permitted
+normalization, membership in the permitted set, a stated relation) or leave that detail unasserted, and say so in
+the rationale. A convention the repository already applies to the same kind of value is public evidence and may be
+asserted. Explicitly stated behavior, values, names and negative boundaries stay exact.
 When checking agreement with a nonempty set of public records, exercise the applicable claims against candidate
 behavior. Track the number of comparisons and fail on uncovered required claims, including zero comparisons.
 An unrelated control, registered feature or aggregate count cannot stand in for those comparisons. If the public
@@ -841,6 +850,10 @@ Look especially for unsupported control declarations, contradictory defaults, id
 unresolved schema references, implementation-detail assertions and checks that pass without exercising the target.
 For a comparison over public records, trace the branch where relevant inputs exist but none match.
 Reject success on that branch unless zero matches is itself the requested behavior.
+Trace every exact expected value in the draft (a literal, unit, format, key, ordering or message) to the requirement
+or public repository evidence; a clarification or plan choice alone does not fix it. Where neither fixes it, the
+draft chose a form the requirement leaves open: relax that assertion to what every permitted form shares instead of
+deleting the check, and keep every value the requirement does state exact.
 For a record extractor, independently inspect the public example or schema used for the control and trace the
 draft's extraction on both controls.
 Repair a draft that drops a populated value or borrows content from a neighboring record. In the rationale identify
