@@ -95,13 +95,11 @@ def pair_of(arm: Arm) -> SimpleNamespace:
 
 
 async def bounded_review(arm: Arm):
-    return await asyncio.wait_for(
-        arm.plugin._bounded_public_verification(
+    async with asyncio.timeout(20):
+        return await arm.plugin._bounded_public_verification(
             arm.runner, arm.context, arm.admission, SimpleNamespace(rendered=PROMPT), SimpleNamespace(delta=""),
             pair_of(arm),
-        ),
-        20,
-    )
+        )
 
 
 # -- the Goal Contract classification ----------------------------------------------------------------
