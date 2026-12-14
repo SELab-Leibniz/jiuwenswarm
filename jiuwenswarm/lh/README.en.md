@@ -175,12 +175,16 @@ refusal releases its own handle and leaves that marker untouched.
 The default `suite` workflow freezes S0, runs P0, investigates the original
 requirements on S0, constructs a Goal Contract and Initial Plan, runs P1, and
 enters PACT's review, repair, acceptance and delivery loop. The `benchmark`
-workflow remains available as an explicit alternative. Version-control workflow
-the task asks for (working on a new branch, committing, pushing, opening a pull
-request) is left to the delivery step: it is not a Goal Contract criterion, a
-plan mission or a public check target, while restrictions on the delivered
-content (files that must or must not change, files or tests to add, dependencies
-not to introduce) remain criteria.
+workflow remains available as an explicit alternative. The version-control
+workflow the task asks for in doing the work (working on a new branch,
+committing, pushing, opening a pull request) is outside the candidate's
+acceptance scope: it is not a Goal Contract criterion, a plan mission or a public
+check target, it is not done in the candidate and the candidate is not judged on
+it. LH does not perform it; whether it happens is up to the caller or host. Git
+behavior the software itself must have (for example an API that lists branches,
+or creating a commit at run time) and restrictions on the delivered content
+(files that must or must not change, files or tests to add, dependencies not to
+introduce) remain criteria.
 
 Both bounded and legacy P1 requests include reproducible public commands.
 Methods prepared by public review include their check ID and target criteria.
