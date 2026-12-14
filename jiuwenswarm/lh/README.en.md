@@ -198,6 +198,11 @@ availability recorded separately. Native transport keeps bounded in-memory
 events and complete safe event records, and isolates read-only stage state,
 logs and caches from the frozen source view.
 
+Writable benchmark Workers follow explicit requirements. When a value has
+several plausible meanings, the guidance suggests using an existing public
+API for the same concept and an input that distinguishes those meanings.
+Workers report unresolved ambiguity without adding a requirement.
+
 Native public verification may make one targeted evidence supplement per
 criterion phase. It can read only public files already discovered by a
 successful grep in that same phase, still present in the frozen snapshot and

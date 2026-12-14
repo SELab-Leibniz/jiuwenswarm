@@ -926,6 +926,21 @@ class BenchmarkPromptGuidanceTests(unittest.TestCase):
                 self.assertNotIn(stale, guidance)
 
 
+def test_expected_value_guidance_only_reaches_writable_benchmark_roles() -> None:
+    matrix = BenchmarkPromptGuidanceTests()
+    for cell in (*matrix.FROZEN, *matrix.FROZEN_WRITABLE_BASELINE):
+        text = matrix.prompt(*cell)
+        expected = int(cell in matrix.FROZEN_WRITABLE_BASELINE)
+        for clause in (
+            "Follow explicit task requirements",
+            "an existing public API for the same concept",
+            "an input where the interpretations differ",
+            "derive the expected value independently of the new code",
+            "report the ambiguity without imposing a new requirement",
+        ):
+            assert text.count(clause) == expected, (cell, clause)
+
+
 class ToolNormalizationTests(unittest.TestCase):
     def native(self, kind: str, payload: dict, sequence=0) -> dict:
         return dict(type="event", event_type="chat." + kind, sequence=sequence,

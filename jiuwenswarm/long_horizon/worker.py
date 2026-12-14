@@ -78,6 +78,10 @@ _PUBLIC_REGRESSION_CHECK_GUIDANCE = (
     "external dependency or tool as unavailable or not run, not as a layout error. For any other "
     "failure, including a product or compile failure or one whose cause is unclear, keep the check "
     "and report the failure; do not copy existing tests, weaken a check or mark it skipped.\n"
+    "Follow explicit task requirements. If a value has several plausible meanings, look for "
+    "an existing public API for the same concept. Choose an input where the interpretations differ "
+    "and derive the expected value independently of the new code. If public evidence cannot settle "
+    "the choice, report the ambiguity without imposing a new requirement.\n"
 )
 _CREDENTIAL_KEY = re.compile(
     r"(?:^|_)(?:api_key|apikey|secret|secret_key|password|passwd|access_token|"
