@@ -54,6 +54,12 @@ _CHECK_ID = re.compile(r"ac(\d+)-check\d+\Z")
 # The sections, most important first; an oversized file drops them from the end.
 _SECTIONS = ("contract", "internal_failure", "public_review", "criteria", "supplement", "partial_review_feedback")
 _MAX_FAILURE_DETAIL = 2000
+_CRITERION_KINDS = frozenset({"behavior", "delivery_workflow"})
+
+
+def _kind(value: Any) -> str:
+    """A criterion's Goal Contract kind; an omitted or unknown one reads as behavior."""
+    return value if type(value) is str and value in _CRITERION_KINDS else "behavior"
 
 
 def _label(value: Any) -> str | None:
@@ -205,11 +211,12 @@ def _contract(report: dict, records: _Records, required: list[str]) -> list[dict
             "index": index,
             "id": item.get("id")[:120] if type(item.get("id")) is str else None,
             "text": item.get("text")[:_MAX_CRITERION_TEXT] if type(item.get("text")) is str else None,
+            "kind": _kind(item.get("kind")),
         })
     if not found:
         # No contract text was recorded: the review's own ids still name the criteria.
-        found = [{"index": index, "id": value[:120], "text": None} for index, value in enumerate(required, 1)
-                 if index <= _MAX_CRITERIA]
+        found = [{"index": index, "id": value[:120], "text": None, "kind": None}
+                 for index, value in enumerate(required, 1) if index <= _MAX_CRITERIA]
     return found
 
 
@@ -263,8 +270,29 @@ def _identifiers(value: Any) -> list[str]:
     return [item for item in value if type(item) is str] if isinstance(value, list) else []
 
 
+def _waived(verification: dict, recovery: dict, criteria: list[dict]) -> list[int]:
+    """The ordinals of the criteria the review waived.
+
+    A complete review lists them in the bound suite's public verification; an
+    incomplete one names them by id in its recovery receipt. Neither lists
+    anything when the run predates waivers or waived nothing.
+    """
+    indexes = {item["index"] for item in criteria}
+    found: set[int] = set()
+    rows = verification.get("waived_criteria") if verification.get("status") == "ready" else None
+    if isinstance(rows, list):
+        for row in rows:
+            index = _count(row.get("criterion_index")) if isinstance(row, dict) else None
+            if index in indexes:
+                found.add(index)
+    else:
+        by_id = {item["id"]: item["index"] for item in criteria if item["id"] is not None}
+        found = {by_id[value] for value in _identifiers(recovery.get("waived_criteria")) if value in by_id}
+    return sorted(found)
+
+
 def _public_review(
-    verification: dict, recovery: dict, criteria: list[dict], public_review: dict | None,
+    verification: dict, recovery: dict, criteria: list[dict], public_review: dict | None, waived: list[int],
 ) -> dict[str, Any]:
     """How the review ended: the bound suite's degradation, else the incomplete review's receipt."""
     degradation = verification.get("degradation") if isinstance(verification.get("degradation"), dict) else {}
@@ -292,6 +320,9 @@ def _public_review(
         "failing_criterion": failing,
         # The model's own reason for reporting the criterion unavailable.
         "unavailable_reason": detail[:_MAX_REASON] if type(detail) is str and detail else None,
+        # Delivery-workflow criteria without a public check: not required, not failing.
+        "waived_count": len(waived),
+        "waived_criteria": waived,
     }
 
 
@@ -319,6 +350,7 @@ def _lane_indexes(records: _Records, criteria: list[dict], failing: int | None) 
 
 def _criteria(
     verification: dict, recovery: dict, criteria: list[dict], records: _Records, failing: int | None,
+    waived: list[int],
 ) -> list[dict]:
     from_checks: dict[int, int] = {}
     checks = verification.get("checks") if verification.get("status") == "ready" else None
@@ -342,8 +374,16 @@ def _criteria(
         if count is None and item["text"] is not None:
             count = by_text.get(item["text"])
         done = count is not None or (item["id"] is not None and item["id"] in completed)
-        outcome = "completed" if done else "failing" if item["index"] == failing else "incomplete"
-        rows.append({"index": item["index"], "id": item["id"], "outcome": outcome, "public_checks": count})
+        outcome = (
+            "completed" if done
+            else "waived" if item["index"] in waived
+            else "failing" if item["index"] == failing
+            else "incomplete"
+        )
+        rows.append({
+            "index": item["index"], "id": item["id"], "kind": item["kind"], "outcome": outcome,
+            "public_checks": count,
+        })
     return rows
 
 
@@ -389,7 +429,8 @@ def build_public_review_diagnostics(
     verification = _suite_verification(report)
     recovery = _recovery(report)
     criteria = _contract(report, records, _identifiers(recovery.get("required_criteria")))
-    review = _public_review(verification, recovery, criteria, public_review)
+    waived = _waived(verification, recovery, criteria)
+    review = _public_review(verification, recovery, criteria, public_review, waived)
     failing = review["degradation"]["criterion_index"]
     lanes = _lane_indexes(records, criteria, failing)
     return {
@@ -398,7 +439,7 @@ def build_public_review_diagnostics(
         "contract": {"criteria": criteria},
         "internal_failure": _internal_failure(report),
         "public_review": review,
-        "criteria": _criteria(verification, recovery, criteria, records, failing),
+        "criteria": _criteria(verification, recovery, criteria, records, failing, waived),
         "supplement": _supplement(records, lanes, criteria),
         "partial_review_feedback": partial_review_feedback if isinstance(partial_review_feedback, dict) else None,
     }

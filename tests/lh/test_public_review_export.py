@@ -115,11 +115,13 @@ def test_the_diagnostics_name_the_failing_criterion_and_why(tmp_path):
     assert "suite was run after the edit" in review["unavailable_reason"]
     assert review["degradation"]["supplement_decision"] == "unavailable"
     assert review["lh_finished"] == closed
+    # A contract without kinds (every contract before they existed) is all behavior.
     assert payload["criteria"] == [
-        {"index": 1, "id": "option-depends", "outcome": "completed", "public_checks": 2},
-        {"index": 2, "id": "usage-shows-dependency", "outcome": "completed", "public_checks": 1},
-        {"index": 3, "id": "tests-run-after-change", "outcome": "failing", "public_checks": None},
+        {"index": 1, "id": "option-depends", "kind": "behavior", "outcome": "completed", "public_checks": 2},
+        {"index": 2, "id": "usage-shows-dependency", "kind": "behavior", "outcome": "completed", "public_checks": 1},
+        {"index": 3, "id": "tests-run-after-change", "kind": "behavior", "outcome": "failing", "public_checks": None},
     ]
+    assert (review["waived_count"], review["waived_criteria"]) == (0, [])
     # Every stage receipt names its criterion; the one lane left unnamed is the failing criterion's.
     assert sorted({(row["criterion_index"], row["criterion_inferred"]) for row in payload["supplement"]["stages"]}) == [
         (1, False), (2, False), (3, True),
@@ -391,3 +393,65 @@ def test_a_run_without_an_internal_failure_has_none(tmp_path):
     export_public_review(target, _report(tmp_path), _output(tmp_path), None, None)
 
     assert json.loads((target / DIAGNOSTICS_FILE).read_text())["internal_failure"] is None
+
+
+# -- delivery-workflow criteria the review waived ---------------------------------------------------
+
+DELIVERY = {"id": "branch-and-commit-delivery", "text": "Work on a new branch from main and commit everything.",
+            "kind": "delivery_workflow"}
+
+
+def test_a_complete_review_shows_each_kind_and_the_waived_delivery_criterion(tmp_path):
+    criteria = [*CRITERIA[:2], DELIVERY]
+    checks = [{"id": "ac1-check1"}, {"id": "ac2-check1"}]
+    report = tmp_path / "selection.json"
+    report.write_text(json.dumps({"long_horizon": {"suite": {
+        "goal_contract": {"schema": "pact-runtime/goal-contract/v1", "goal": "g", "acceptance_criteria": criteria},
+        "public_verification": {
+            "status": "ready", "requires_complete_review": True, "checks": checks,
+            "waived_criteria": [{"criterion_index": 3, "criterion_id": DELIVERY["id"], "phase": "generation",
+                                 "reason": "a detached checkout cannot show the branch"}],
+        },
+    }}}))
+
+    payload = _diagnostics(tmp_path, report, None)
+
+    assert [item["kind"] for item in payload["contract"]["criteria"]] == ["behavior", "behavior", "delivery_workflow"]
+    assert [(row["kind"], row["outcome"], row["public_checks"]) for row in payload["criteria"]] == [
+        ("behavior", "completed", 1), ("behavior", "completed", 1), ("delivery_workflow", "waived", None),
+    ]
+    review = payload["public_review"]
+    assert (review["status"], review["waived_count"], review["waived_criteria"]) == ("ready", 1, [3])
+    assert review["failing_criterion"] is None
+
+
+def test_an_incomplete_review_names_its_waived_criterion_from_the_recovery_receipt(tmp_path):
+    goal = _goal(4, "branch-and-commit-delivery")
+    goal["acceptance_criteria"][3]["kind"] = "delivery_workflow"
+    report = _real_report(
+        tmp_path, goal, index=2, completed=2, reason="public_evidence_unavailable",
+        stop_class="evidence_unavailable", waived_criteria=["branch-and-commit-delivery"], waived_count=1,
+    )
+    root = tmp_path / "lh-out"
+    root.mkdir()
+    _planning(root, "goal-contract", {"value": goal, "origin": None})
+
+    payload = _diagnostics(tmp_path, report, root)
+
+    assert [row["outcome"] for row in payload["criteria"]] == ["completed", "failing", "completed", "waived"]
+    assert payload["criteria"][3]["kind"] == "delivery_workflow"
+    assert (payload["public_review"]["waived_count"], payload["public_review"]["waived_criteria"]) == (1, [4])
+    assert payload["public_review"]["failing_criterion"] == {"index": 2, "id": "behavior-2"}
+
+
+def test_a_waiver_row_naming_no_criterion_of_the_contract_is_ignored(tmp_path):
+    report = _report(
+        tmp_path, status="ready", degradation=None,
+        checks=[{"id": "ac1-check1"}, {"id": "ac2-check1"}, {"id": "ac3-check1"}],
+        waived_criteria=[{"criterion_index": 9}, "x", {"criterion_index": True}],
+    )
+
+    payload = _diagnostics(tmp_path, report, None)
+
+    assert payload["public_review"]["waived_criteria"] == []
+    assert [row["outcome"] for row in payload["criteria"]] == ["completed"] * 3
