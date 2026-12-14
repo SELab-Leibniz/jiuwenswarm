@@ -32,6 +32,10 @@ suite 支持以下流程：
   失败立即结束整组，已有的各条原始执行失败一起参与终态选择，结果不取决于哪条先发生。超时、预算耗尽、停止、
   完整性与存储失败也照旧立即结束整组。只要还有 criterion 缺少已复审检查，完整契约就不算完成，各通道结束后
   复审以原始失败关闭。
+- Goal Contract 生成时给每条标准一个 `kind`（`behavior` 或 `delivery_workflow`，缺省为 `behavior`）。只有契约自己标为 `delivery_workflow` 的版本控制交付动作（建分支、提交、推送、开 PR、commit message），
+  在自己的复审中以结构化的 `unavailable` 结束时被豁免（waived）：不挂起、不计入失败，其余 criterion 都有已复审检查时
+  完整契约即算完成，照常进入 P1 和修复轮；拿到已复审检查的交付标准照常评审。`required_count` 不含被豁免的标准，
+  另报 `waived_count` 与原始序号 `waived_criteria`。见 `docs/lh/delivery-workflow-waiver-design.md`。
 - 强制公开复审未能完成并关闭时，`lh.finished` 的 `public_review` 块只携带原始 1-based criterion 序号、
   generation/review/aggregate/unknown 阶段、封闭的停止子类、已完成/必需数量和补证指标；不输出
   `criterion_id`，也不包含模型理由、路径、命令、文件内容、凭据或逐步推理。

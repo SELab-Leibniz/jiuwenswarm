@@ -229,6 +229,18 @@ the outcome does not depend on which of them happened first. While any
 criterion lacks a reviewed check the full contract stays incomplete, and once
 the lanes have joined the review closes with the original failure.
 
+The Goal Contract gives every criterion a `kind` (`behavior` or
+`delivery_workflow`; omitted means `behavior`). Only a criterion the contract
+itself classifies `delivery_workflow` (a requested version-control delivery
+action: a branch, a commit, a push, a pull request or a commit message) is
+waived when its own review ends with a structured `unavailable` result: it is
+not parked and not a failure, the full contract is complete once every other
+criterion has a reviewed check, and P1 and the repair rounds run as usual. A
+delivery criterion that gets a reviewed check is reviewed as usual.
+`required_count` excludes waived criteria, which are reported as `waived_count`
+and their original ordinals `waived_criteria`; see
+`docs/lh/delivery-workflow-waiver-design.md`.
+
 On a hosted run-JSON legacy suite using the implicit default clarification ratio,
 native mandatory public review may continue past the clarification soft deadline
 on the same in-flight task only when a new validated, public-source-bound
