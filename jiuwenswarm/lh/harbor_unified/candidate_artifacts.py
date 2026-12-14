@@ -32,6 +32,7 @@ from ..checkpoint_guard import (
     save_admission_open,
     wait_for_save_admission,
 )
+from ..research_export import observer
 from ..snapshot_resources import SnapshotResources
 from .global_sequence import GlobalSequence
 from .safe_failure import package_source_files, safe_failure, write_metadata
@@ -118,6 +119,8 @@ class CandidateArchive:
         self.deadline = deadline_unix
         self.limits = SnapshotResources(max_total_bytes)
         self.by_checkpoint = {}
+        # Audit saves can run on a plain I/O thread outside the asyncio context.
+        self._research = observer()
         self.sequence = 0
         self.trusted = (*package_source_files(), WorkRuntime.save_candidate.__code__.co_filename)
         self.storage_failure = None
@@ -191,6 +194,7 @@ class CandidateArchive:
                 or sealed.tree != candidate.tree
             ):
                 raise ValueError("candidate_seal_not_exportable")
+            self._research("candidate", candidate, sealed.patch)
             # A sealed checkpoint is the reusable unit. Two commits can share a
             # tree while their candidate/verification identity differs, so a tree
             # alone must never reuse an older export receipt.
@@ -263,6 +267,7 @@ class EvidenceWorkRuntime(WorkRuntime):
     def __init__(self, workspace: Path, *, worktree_root: Path | None, archive: CandidateArchive):
         super().__init__(workspace, worktree_root=worktree_root)
         self.candidate_archive = archive
+        self._research = observer()
         self.acceptance_timings: AcceptanceTimings | None = None
         self.on_verification: Callable[[WorkSnapshot], None] | None = None
         # Seconds an unstarted save may still spend waiting for memory
@@ -287,6 +292,15 @@ class EvidenceWorkRuntime(WorkRuntime):
             )
         return super().accept_candidate(work_id, expected_revision=expected_revision, reviewer=reviewer,
                                         timeout_seconds=timeout_seconds, deadline=deadline)
+
+    def _evaluate(self, work_id, revision, action, reviewer, timeout, *, context="", deadline=None,
+                  verification_evidence=None):
+        state = super()._evaluate(
+            work_id, revision, action, reviewer, timeout, context=context, deadline=deadline,
+            verification_evidence=verification_evidence,
+        )
+        self._research("evaluate", action, state, verification_evidence is not None)
+        return state
 
     def _config(self, store, state, op, *, full, timeout, deadline=None):
         config = super()._config(store, state, op, full=full, timeout=timeout, deadline=deadline)

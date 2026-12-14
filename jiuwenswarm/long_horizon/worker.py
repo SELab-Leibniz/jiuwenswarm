@@ -9,6 +9,7 @@ continuations retain the first call's deadline and native state directory.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import math
@@ -26,7 +27,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import yaml
@@ -2780,6 +2781,7 @@ class JiuwenWorker:
                  memory_poll_seconds: float = MEMORY_WATCHDOG_INTERVAL_SECONDS,
                  native_python: Path | str | None = None,
                  benchmark_write_guard: bool = False) -> None:
+        self.usage_observer: Callable[[dict[str, Any]], None] | None = None
         self.binary = Path(binary).expanduser().resolve()
         self.config_template = Path(config_template).expanduser().resolve()
         self.native_python = Path(native_python).expanduser() if native_python is not None else None
@@ -4541,6 +4543,16 @@ class JiuwenWorker:
         _json_write(output_dir / "final-response.json", {"text": result.final_text, **final_provenance}, redactor)
         _json_write(output_dir / "usage.json", result.usage, redactor)
         _json_write(output_dir / "metadata.json", metadata, redactor)
+        if self.usage_observer is not None:
+            # Record a completed receipt without giving the observer a mutable
+            # result, prompt, session identity, native state or workspace.
+            with contextlib.suppress(Exception):
+                self.usage_observer({
+                    "stage": stage, "status": result.status, "exit_code": actual_exit,
+                    "started_at": admitted_unix, "finished_at": time.time(),
+                    "observed_duration_seconds": time.monotonic() - admitted_monotonic,
+                    "terminal_received": terminal is not None, "usage": dict(result.usage),
+                })
         if interrupted:
             raise asyncio.CancelledError
         if failure:

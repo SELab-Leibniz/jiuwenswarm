@@ -85,6 +85,7 @@ from . import verification_diagnosis as diagnosis
 from .budget_boundary import BudgetedAdapter
 from .dependency_environment import DependencyIntegrityError, dependency_scope_for
 from .method_routing import method_diagnosis
+from .research_export import emit as emit_research
 from .reviewer_execution import NonDegradableIntegrityError, release_recovered_views
 from .worker_evidence import worker_evidence_guidance
 
@@ -1443,6 +1444,7 @@ class _Stage:
             )
         except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             observed = {"status": "unavailable", "reason": f"baseline_run_failed: {type(exc).__name__}"}
+        emit_research("baseline", observed)
         self._baseline_status = observed.get("status")
         for definition in selected:
             name = definition["name"]
