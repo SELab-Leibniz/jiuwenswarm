@@ -10,6 +10,17 @@ from pathlib import Path
 from jiuwenswarm import pact_core
 
 
+def test_bundled_lh_sources_match_their_manifest() -> None:
+    root = Path(__file__).resolve().parents[2]
+    manifest = json.loads(files("jiuwenswarm.lh").joinpath("SOURCE.json").read_text(encoding="utf-8"))
+    assert manifest["files"]
+    changed = [
+        name for name, row in manifest["files"].items()
+        if hashlib.sha256((root / name).read_bytes()).hexdigest() != row["sha256"]
+    ]
+    assert not changed
+
+
 def test_pact_core_sources_and_resources() -> None:
     manifest = json.loads(files("jiuwenswarm.lh").joinpath("SOURCE.json").read_text(encoding="utf-8"))
     source = manifest["pact_core"]

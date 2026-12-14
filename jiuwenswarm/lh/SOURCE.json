@@ -497,7 +497,7 @@
       "source_sha256": "5ed82bc991289844cfeb32a966582a5098dac289fc369bdc6ee749c919145af9"
     },
     "jiuwenswarm/long_horizon/clarification/model.py": {
-      "sha256": "991d617c3d857d569f7659ef891f5a4f04dff92d736e92f0bffff625c4e77f5d",
+      "sha256": "ab8698fadb426d449d58563ada0b6d240fc906fc84f4978220c71f6951239242",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/model.py",
       "source_sha256": "142d86aad72cd7e3438e2d36174c3fda5c412592691afb4f15f4c134cb61c897"
     },
@@ -577,7 +577,7 @@
       "source_sha256": "a648edfd49a7d86f55d715faa7d08086c61efe7ee87d4fee69ee8e13b8984e4d"
     },
     "jiuwenswarm/long_horizon/native_transport_retry.py": {
-      "sha256": "c40ff93ebde2e7a1e2140411a8ad93ce31871b1d633b631dd07b620ca892e598"
+      "sha256": "bfadee2210f848c571c02dfca9cffa25f462e7a6e4788b3eac5048ddb8e5a218"
     },
     "jiuwenswarm/long_horizon/pact/__init__.py": {
       "sha256": "9b9c8ba28b352de3b64e8e35232a9cf83f0e68f517e03ce0bcd1216944bc7b47",
@@ -590,7 +590,7 @@
       "source_sha256": "fe1de61758f998261080633e4a9332194615910cd095d82888d271b89de39dcc"
     },
     "jiuwenswarm/long_horizon/pact/benchmark_native.py": {
-      "sha256": "30e4a9b6287fcb73f94080020cf472e71a6f735428ac598ccbc7d2f907c99a56",
+      "sha256": "4cfe367a5edbfc8de4e29029c098c96fafbf8ffdc80e2d037784df047c64c786",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/pact/benchmark_native.py",
       "source_sha256": "cf72439bc123130c942ac2a9957ba99d47d8e3f490b0f2453eb629f5e87cd8c1"
     },
@@ -630,7 +630,7 @@
       "source_sha256": "75f4730b608e584d37e708f81349ea2777216b4440441494a333f518d2ec2a9e"
     },
     "jiuwenswarm/long_horizon/worker.py": {
-      "sha256": "5a6700c32154db3e14df5b06c43ae5d3582c3bb054684ffd8d6bc54809048fac",
+      "sha256": "e095e34a64c93f3faf67507d47469e6d879d7ab7fcbfdea8fc005fbc58f6687e",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/worker.py",
       "source_sha256": "514a8a6d9404304974d281b4adb311be0d8b229b68862a1829b8f7a44ad06cf8"
     },
