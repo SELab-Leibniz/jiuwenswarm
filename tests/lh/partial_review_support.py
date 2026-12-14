@@ -377,6 +377,11 @@ class Script:
     # The kind the Goal Contract gives the delivery criterion; None omits the
     # field, as every contract did before the classification existed.
     branch_kind: str | None = None
+    # Answer the planner side call ([SUITE_PLANNER]) with the contract's plan, as
+    # its protocol asks; by default it gets the generic reply below.
+    planner_replies_plan: bool = False
+    # The acceptance verdict (complete, continue or failed) the scripted reviewer returns.
+    acceptance_verdict: str = "continue"
 
     @property
     def criteria(self) -> list[str]:
@@ -468,6 +473,8 @@ class ScriptedNative:
         # the private output root of each of those calls.
         self.routing_prompts: list[str] = []
         self.routing_roots: list[str] = []
+        # Every other side call, in order: (kind, prompt).
+        self.side_prompts: list[tuple[str, str]] = []
 
     def _reply(self, kwargs: dict, final: str, *, read: list[str] | None = None):
         """One native reply; ``read`` names the public files its tool records searched and read."""
@@ -718,7 +725,16 @@ class ScriptedNative:
             location = {"file_path": located, "symbol": "", "role": "primary", "reason": "Existing helper"}
             return self._reply(kwargs, json.dumps({"locations": [location]}))
         if "exactly one JSON object containing verdict" in prompt:
-            return self._reply(kwargs, json.dumps({"verdict": "continue", "reason": "Not confirmed complete."}))
+            self.side_prompts.append(("verdict", prompt))
+            verdict = self.script.acceptance_verdict
+            reason = "Confirmed complete." if verdict == "complete" else "Not confirmed complete."
+            return self._reply(kwargs, json.dumps({"verdict": verdict, "reason": reason}))
+        if "[SUITE_PLANNER]" in prompt:
+            self.side_prompts.append(("planner", prompt))
+            if self.script.planner_replies_plan:
+                return self._reply(kwargs, json.dumps(self.script.plan()))
+        else:
+            self.side_prompts.append(("other", prompt))
         return self._reply(kwargs, "Inspected the candidate; no further advice.")
 
     def _proposal(self, kwargs):

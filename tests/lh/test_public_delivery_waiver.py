@@ -803,3 +803,59 @@ def test_a_review_with_a_120_character_delivery_id_reports_its_waiver(tmp_path, 
         assert (block["completed_count"], block["required_count"], block["waived_criteria"]) == (1, 1, [2])
 
     asyncio.run(main())
+
+
+# -- bounded hosted controls with a scripted model that follows the side-call protocols --------------
+#
+# The default fixture answers the planner with prose and the acceptance verdict with "continue", and
+# writes nothing after its last scripted draft, so an uncapped hosted job repeats one candidate until
+# its deadline. These controls answer the planner with a plan and bound every run.
+
+
+def _patch_digests(root) -> set[str]:
+    import hashlib
+
+    return {hashlib.sha256(path.read_bytes()).hexdigest() for path in (root / "output").rglob("candidate.patch")}
+
+
+@pytest.mark.asyncio
+async def test_hosted_waiver_with_a_complete_verdict_is_accepted_and_delivered(tmp_path):
+    """A scripted reviewer that answers complete: the waived criterion is no gap that keeps the Work open."""
+    from partial_review_support import COMPLETE, Script, run_hosted
+
+    run = await run_hosted(
+        tmp_path,
+        Script(branch_kind="delivery_workflow", later_drafts=(COMPLETE,), planner_replies_plan=True,
+               acceptance_verdict="complete"),
+        *BOUNDED,
+    )
+
+    assert run.finished["outcome"]["stop_reason"] == "accepted"
+    assert run.report["internal_accepted"] is True and run.report["delivered"] is True
+    assert run.delivered_words() == COMPLETE
+    assert len(run.worker.author_prompts) <= 3
+    assert [kind for kind, _ in run.worker.side_prompts].count("verdict") >= 1
+    # The empty S0 patch, the first draft and the repaired draft; nothing else.
+    assert len(_patch_digests(tmp_path)) == 3
+    assert run.finished["public_review"]["waived_criteria"] == [4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("planner_replies_plan", "status"), [(False, "invalid_plan_retained_initial"),
+                                                               (True, "replanned")])
+async def test_hosted_repair_rounds_after_a_waiver_stop_on_the_stall_limit(tmp_path, planner_replies_plan, status):
+    """A verdict that never completes and a draft that never changes end on the stall limit, not in a loop."""
+    from partial_review_support import COMPLETE, Script, run_hosted
+
+    run = await run_hosted(
+        tmp_path,
+        Script(branch_kind="delivery_workflow", later_drafts=(COMPLETE,), planner_replies_plan=planner_replies_plan),
+        "--max-stalled-turns", "3", "--max-role-calls", "60",
+    )
+
+    assert run.finished["outcome"]["stop_reason"] == "implementation_stalled"
+    assert len(run.worker.author_prompts) == 4
+    planning = [json.loads(path.read_text()) for path in (tmp_path / "output" / "planning").glob("*.json")]
+    assert [row["status"] for row in planning] == [status] * 2
+    assert [kind for kind, _ in run.worker.side_prompts].count("planner") == 2
+    assert len(_patch_digests(tmp_path)) == 3
