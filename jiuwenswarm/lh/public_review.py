@@ -81,7 +81,8 @@ PUBLIC_SUPPLEMENT_DECISIONS = frozenset(
     }
 )
 PUBLIC_REVIEW_DIAGNOSTICS_SCHEMA = "jiuwenswarm/public-review-diagnostics/v1"
-_PUBLIC_CRITERION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+# Must stay equal to PactAcceptanceCriterion.id (its pattern and max_length=120).
+_PUBLIC_CRITERION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}\Z")
 # Every count that leaves through lh.finished is a bounded integer. Values
 # outside this range are malformed metadata, not very large truthful counts.
 _MAX_PUBLIC_COUNT = 1_000_000
