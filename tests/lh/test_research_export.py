@@ -292,7 +292,10 @@ async def test_contract_exception_keeps_the_controller_result_and_safe_frames(tm
     controller = LongHorizonBenchmark(trial(tmp_path, git_repo_factory), plugin=plugin([]))
 
     async def fail(runtime, output):
-        raise RuntimeContractError("example contract rejection")
+        try:
+            raise FileNotFoundError("frozen source missing")
+        except FileNotFoundError as cause:
+            raise RuntimeContractError("example contract rejection") from cause
 
     monkeypatch.setattr(controller, "_execute_with_finish_boundary", fail)
     with research.recording(True, tmp_path / "logs", tmp_path / "repo") as log:
@@ -301,7 +304,29 @@ async def test_contract_exception_keeps_the_controller_result_and_safe_frames(tm
         assert outcome.stop_reason == "runtime_error"
         error = read(log.root / "errors/exceptions.jsonl")
         assert error["stage"] == "controller"
+        assert error["detail"] == "example contract rejection"
+        assert error["causes"][0]["detail"] == "frozen source missing"
+        assert error["causes"][0]["type"] == "FileNotFoundError"
+        assert error["causes"][0]["frames"][-1]["function"] == "fail"
         assert error["frames"][-1]["function"] == "fail"
         assert all(set(item) == {"function", "file", "line"} for item in error["frames"])
         assert read(log.root / "selection.json")["stop_reason"] == outcome.stop_reason
         verify_manifest(log.root)
+
+
+def test_chained_errors_are_bounded_and_redacted_without_recording_chat(tmp_path, monkeypatch):
+    monkeypatch.setenv("SERVICE_API_KEY", "credential-for-assertion")
+    with research.recording(True, tmp_path / "logs", tmp_path / "repo") as log:
+        outer = RuntimeError("checkpoint rejected")
+        inner = ValueError("credential-for-assertion")
+        outer.__cause__ = inner
+        inner.__cause__ = outer
+        research.emit("error", outer, "controller")
+        entry = read(log.root / "errors/exceptions.jsonl")
+        assert len(entry["causes"]) == 1
+        assert entry["causes"][0]["detail"] == "[redacted]"
+        assert entry["detail"] == "checkpoint rejected"
+        research.emit("planning", "goal", {
+            "schema": "pact-runtime/goal-contract/v1", "message": "private", "messages": ["private"],
+        })
+        assert "private" not in (log.root / "goal-contract.json").read_text()

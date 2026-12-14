@@ -381,10 +381,25 @@ class ResearchLog:
         self._checks(label, {**identity, "status": evidence.status, "action": action}, rows, logs)
 
     def error(self, exc: BaseException, stage: str) -> None:
+        # Wrappers often replace a precise integrity error with a generic contract
+        # error. Preserve the explicit chain without capturing locals or source.
+        seen: set[int] = set()
+        chain = []
+        current: BaseException | None = exc
+        while current is not None and id(current) not in seen and len(chain) < 8:
+            seen.add(id(current))
+            frames = [
+                {"file": Path(f.f_code.co_filename).name, "function": f.f_code.co_name, "line": line}
+                for f, line in traceback.walk_tb(current.__traceback__)
+            ]
+            chain.append({"type": type(current).__name__, "detail": str(current)[:4096], "frames": frames[-64:]})
+            if current.__cause__ is not None or current.__suppress_context__:
+                current = current.__cause__
+            else:
+                current = current.__context__
         self._line("errors/exceptions.jsonl", {
-            "stage": stage, "phase": self.stage, "type": type(exc).__name__, "message": str(exc)[:4096],
-            "frames": [{"file": Path(f.f_code.co_filename).name, "function": f.f_code.co_name, "line": line}
-                       for f, line in traceback.walk_tb(exc.__traceback__)][:64],
+            "stage": stage, "phase": self.stage, **chain[0], "causes": chain[1:],
+            "chain_truncated": current is not None,
         })
         self._timeline("exception", where=stage, type=type(exc).__name__)
 
