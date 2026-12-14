@@ -32,6 +32,8 @@ from ..public_review import (
     recoverable_public_review_error,
     set_public_review,
 )
+from ..public_runtime import PublicCheckRuntime
+from ..research_export import emit
 from ..reviewer_execution import NonDegradableIntegrityError
 from ..side_calls import SideCallIntegrityError, SideCalls
 from ..snapshot_resources import SnapshotResources, native_stage_record
@@ -227,6 +229,7 @@ class NativeClarification(SideCalls):
             Path(__file__),
             Path(inspect.getfile(type(runner))),
             Path(inspect.getfile(PlanningCheckpoint)),
+            Path(inspect.getfile(PublicCheckRuntime)),
             Path(inspect.getfile(view_identity)),
             *(Path(module.__file__) for module in native_modules),
         )
@@ -372,6 +375,8 @@ class NativeClarification(SideCalls):
         if wants_verification:
             cap = PublicRepairCap(context.admission, self.artifacts.exhausted, attempts=PUBLIC_VERIFICATION_ATTEMPTS)
             context = replace(context, admission=cap)
+            if getattr(self._side_args, "hosted_run_json", False) and self.requires_complete_public_review:
+                context = replace(context, public_runtime=PublicCheckRuntime.capture())
         runner = await self.planning_runner(context, original_task)
         self._active_clarification = asyncio.current_task()
         try:
@@ -803,6 +808,12 @@ class NativeClarification(SideCalls):
             + CONFIRMED_BEHAVIOR_CHECK
             + regression_review_hint(getattr(self._side_args, "external_regression_context", ""))
         )
+        # Bind the same observation to both public checkpoint keys, including
+        # the progress watchdog. It is separate from verified launcher evidence.
+        runtime = getattr(context, "public_runtime", None)
+        if runtime is not None:
+            prompt += runtime.guidance()
+            emit("public_runtime", runtime)
         # A parallel native full review is all-or-nothing. It may degrade to an
         # explicit unavailable result only for a serial/optional verifier.
         complete_review_required = (

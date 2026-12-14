@@ -18,6 +18,8 @@ from typing import Any, Literal, Protocol
 from jiuwenswarm.pact_core.adapters.base import AgentAdapter
 from jiuwenswarm.pact_core.runtime import RuntimeContractError
 
+from .public_runtime import PublicCheckRuntime
+
 
 @dataclass(frozen=True, slots=True)
 class Capabilities:
@@ -274,6 +276,7 @@ class ClarificationContext:
     # continuation. Pre-public stages keep using ``deadline``/``admission``.
     planning_window: PlanningWindow | None = None
     clock: Callable[[], float] = time.time
+    public_runtime: PublicCheckRuntime | None = None
 
 
 class Plugin(Protocol):

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
+from .public_runtime import PublicCheckRuntime
 from .verification_diagnosis import secret_values
 
 _MIB = 1024 * 1024
@@ -98,6 +99,7 @@ class ResearchLog:
         self.paths: dict[str, str] = {}
         self.results: dict[str, list] = {}
         self.result_bytes = 0
+        self.runtime: PublicCheckRuntime | None = None
         self.planned: dict[str, dict] = {}
         self.previous: dict[str, str] = {}
         self.final_size = 0
@@ -256,6 +258,10 @@ class ResearchLog:
             label = f"repair-{self.repairs:03d}"
         self._candidate(label, ref, patch)
 
+    def public_runtime(self, runtime: PublicCheckRuntime) -> None:
+        self.runtime = runtime
+        self._json("verification/runtime.json", runtime.summary())
+
     def planning(self, stage: str, payload: Any) -> None:
         if not isinstance(payload, dict):
             return
@@ -336,6 +342,8 @@ class ResearchLog:
                 # Route records use the exact executed command, before redaction
                 # or display limits. A masked command must never look replayable.
                 result["command_sha256"] = command_digest(command)
+                if self.runtime is not None:
+                    result["runtime_mentions"] = self.runtime.mentions((command,))
                 result["command_redacted"] = self._sensitive(command)
                 result["command_truncated"] = not result["command_redacted"] and len(command) > _STREAM_LIMIT
             results.append(self._clean(result))

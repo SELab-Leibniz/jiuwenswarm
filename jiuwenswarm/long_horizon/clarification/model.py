@@ -492,7 +492,8 @@ class JiuwenClarificationModel(ClarificationModelRunner):
     def __init__(self, *, worker: Any, snapshot: WorkspaceSnapshot, output_dir: Path,
                  timeout_seconds: float = 7200.0, runtime_evidence: str = "",
                  checkpoint_identity: dict | None = None, checkpoint_root: Path | None = None,
-                 side_call_admission: Any = None, consumption_root: Path | None = None) -> None:
+                 side_call_admission: Any = None, consumption_root: Path | None = None,
+                 public_check_review_hint: Callable[[tuple[str, ...]], str] | None = None) -> None:
         self.worker = worker
         self.side_call_admission = side_call_admission
         self.snapshot = snapshot
@@ -504,6 +505,7 @@ class JiuwenClarificationModel(ClarificationModelRunner):
         self._native_calls: list[dict] = []
         self._turns: dict[int, dict] = {}
         self.runtime_evidence = runtime_evidence
+        self._public_check_review_hint = public_check_review_hint
         self._checkpoint_identity = checkpoint_identity if checkpoint_identity is not None else {
             "scope": "invocation-only", "nonce": uuid4().hex,
         }
@@ -2799,7 +2801,10 @@ class JiuwenClarificationModel(ClarificationModelRunner):
                     response_format=PublicVerification, instructions=PUBLIC_VERIFICATION_INSTRUCTIONS,
                     require_investigation=True, validate=validate, public_phase="generation")
                 usages.append(usage)
-                reviewed, usage = await self._structured(f"public-verification-review-ac{index}", criterion_prompt
+                hint = ""
+                if self._public_check_review_hint is not None:
+                    hint = self._public_check_review_hint(tuple(check.command for check in proposal.checks))
+                reviewed, usage = await self._structured(f"public-verification-review-ac{index}", criterion_prompt + hint
                     + "\n\nUntrusted proposed public checks to audit against frozen source:\n"
                     + proposal.model_dump_json(by_alias=True), response_format=PublicVerification,
                     instructions=PUBLIC_VERIFICATION_REVIEW_INSTRUCTIONS, require_investigation=True, validate=validate,

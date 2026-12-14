@@ -722,6 +722,24 @@ second draft was saved but not yet sealed, resume seals it and closes the marker
 without replaying the external call. With the default off, frozen input bytes
 are unchanged, including for old Works.
 
+## Choosing a runtime for public checks
+
+Hosted native suites that generate their own checks share one lookup of selected
+tool names on the launch PATH across all criteria and independent reviews.
+Relative and empty PATH entries are skipped and the lookup marked partial. The lookup runs no
+programs and contacts no services. Reviewers trace startup through the first
+assertion and check for optional missing runners and service dependencies.
+An explicit user command, a project-local tool or a guarded fallback can still
+be valid. The review must preserve the required API behavior and provider
+semantics. A setup failure never counts as a pass.
+
+With research logging enabled, `verification/runtime.json` records lookup status
+and the tool names found and missing. Each executed check's `runtime_mentions`
+lists missing names mentioned in the command and flags possible service
+references. Guarded branches and literal test data can also trigger these hints.
+The prompt and public checkpoint identity include the same observations with
+or without debug logging.
+
 ## Public checks the shell cannot read
 
 Every registered public check is a command line. Core's check runner starts it

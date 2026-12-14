@@ -106,12 +106,14 @@ class JiuwenPlugin(NativeClarification):
         remaining = context.deadline - time.time()
         if remaining <= 0:
             raise self.artifacts.exhausted("clarification has no remaining admitted trial time")
+        runtime = getattr(context, "public_runtime", None)
         return JiuwenClarificationModel(
             worker=self._worker,
             snapshot=context.snapshot,
             output_dir=context.session_dir / "native-attempts" / uuid4().hex,
             side_call_admission=context.admission,
             timeout_seconds=remaining,
+            public_check_review_hint=runtime.review_hint if runtime else None,
             checkpoint_identity={"scope": "own-work-stages/v1", "work_scope": str(context.session_dir.absolute())},
             # A fresh invocation UUID must not re-consume the same Work/stage/
             # criterion opportunity. Keep consumption under the stable Work
