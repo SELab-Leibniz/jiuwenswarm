@@ -329,12 +329,22 @@ class ResearchLog:
         for index, row in enumerate(rows, 1):
             result = _pick(row, "name", "source", "command", "fingerprint", "status", "exit_code",
                            "duration_seconds", "stdout_tail", "stderr_tail")
-            results.append(result)
+            command = result.get("command")
+            if isinstance(command, str) and command:
+                from .failure_routing import command_digest
+
+                # Route records use the exact executed command, before redaction
+                # or display limits. A masked command must never look replayable.
+                result["command_sha256"] = command_digest(command)
+                result["command_redacted"] = self._sensitive(command)
+                result["command_truncated"] = not result["command_redacted"] and len(command) > _STREAM_LIMIT
+            results.append(self._clean(result))
             name = row.get("name")
             streams = {}
             for stream in ("stdout", "stderr"):
                 path = logs.get(name, {}).get(stream, {}).get("path")
                 streams[stream] = self._stream(Path(path) if path else None, row.get(stream + "_tail") or "")
+                streams[stream]["redacted"] = self._sensitive(streams[stream]["text"])
             self._line("verification/check-outputs.jsonl.gz", {
                 "run": self.run_id, "stage": stage, "index": index, "name": name, **streams,
             })

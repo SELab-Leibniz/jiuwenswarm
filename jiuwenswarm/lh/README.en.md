@@ -631,6 +631,9 @@ exits nonzero.
   and link to `verification/check-outputs.jsonl.gz` by run number. Unexecuted
   checks show `not_run`. Reviews, feedback, routing refusals, counterexamples,
   selection, exceptions and role costs reflect the available records.
+  Check results use the same `command_sha256` as failure routing. Check
+  `command_redacted` and `command_truncated` before replay. Each output stream
+  reports `redacted` separately from `truncated`.
   `review/role-costs.jsonl` contains the controller ledger. Each native usage
   receipt adds a record to `review/native-usage.jsonl` with the stage, timing,
   exit status and reported token counts. Missing counts remain unknown.

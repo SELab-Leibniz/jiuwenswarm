@@ -273,6 +273,32 @@ def test_large_and_mismatched_output_only_retains_receipt_tail(tmp_path):
         assert log._stream(source, "sealed") == {"text": "small sealed", "truncated": False}
 
 
+def test_private_check_commands_are_still_linkable_to_routing(tmp_path):
+    from jiuwenswarm.lh.failure_routing import command_digest
+
+    command = "mock({password: 'fixture-value-42'})"
+    row = {"name": "one", "command": command, "exit_code": 1, "stderr_tail": "cookie: fixture-value-42"}
+    with research.recording(True, tmp_path / "logs", tmp_path / "repo") as log:
+        for value in (command, command, "npm test"):
+            research.emit("baseline", {"rows": {"one": {**row, "command": value}}})
+        root = log.root
+        runs = read(root / "verification/baseline-results.json")["runs"]
+        checks = [r["checks"][0] for r in runs]
+        assert [c["command_sha256"] for c in checks] == [
+            command_digest(command), command_digest(command), command_digest("npm test"),
+        ]
+        assert [c["command_redacted"] for c in checks] == [True, True, False]
+        assert [c["command"] for c in checks] == ["[redacted]", "[redacted]", "npm test"]
+        with gzip.open(root / "verification/check-outputs.jsonl.gz") as stream:
+            output = [json.loads(line) for line in stream]
+        assert [item["run"] for item in output] == [r["run"] for r in runs]
+        assert all(o["stderr"]["redacted"] and not o["stdout"]["redacted"] for o in output)
+        assert all(o["stderr"]["text"] == "[redacted]" for o in output)
+        assert "fixture-value-42" not in json.dumps([output, checks])
+        assert row["command"] == command
+        verify_manifest(root)
+
+
 def test_diagnostics_apply_credential_rules_to_patch_and_compressed_output(monkeypatch, tmp_path):
     secret = "private-caller-auth-value-for-the-test"
     monkeypatch.setenv("SAMPLE_AUTH", secret)

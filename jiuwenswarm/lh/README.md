@@ -212,7 +212,10 @@ benchmark、unhosted 和直接 `--lh` 不受影响。
 `candidates/index.json` 按保存顺序记录 P0、P1、修复和最终候选的树、检查点以及补丁哈希。
 相同补丁共用一个文件，每次验证按当时的检查点独立记录。公开检查没有执行时结果为 `not_run`。
 `verification/check-outputs.jsonl.gz` 中的输出按运行序号与检查结果关联。评审、归因拒绝、反例、
-选稿、阶段耗时和异常仅根据实际记录导出。控制器预算回执保存在 `review/role-costs.jsonl`。
+选稿、阶段耗时和异常仅根据实际记录导出。
+逐次检查结果的 `command_sha256` 与归因记录使用相同算法。命令或输出经过脱敏时，
+对应的 `command_redacted` 或 `redacted` 为真。仅在命令完整且未脱敏时重放。
+控制器预算回执保存在 `review/role-costs.jsonl`。
 原生 worker 写入用量回执后，`review/native-usage.jsonl` 逐次记录阶段、起止时间、退出状态和上报的
 token 计数。缺失的计数保持未知。核算时将其与时间线的总量对照，避免与角色预算重复相加。
 
