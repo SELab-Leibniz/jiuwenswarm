@@ -631,6 +631,10 @@ exits nonzero.
   and link to `verification/check-outputs.jsonl.gz` by run number. Unexecuted
   checks show `not_run`. Reviews, feedback, routing refusals, counterexamples,
   selection, exceptions and role costs reflect the available records.
+  `review/role-costs.jsonl` contains the controller ledger. Each native usage
+  receipt adds a record to `review/native-usage.jsonl` with the stage, timing,
+  exit status and reported token counts. Missing counts remain unknown.
+  Compare these counts with the timeline total without adding the ledger again.
   External verifier scores come from the benchmark.
   The archive is limited to 50 MiB, each patch to 8 MiB. Streams over 64 KiB
   fall back to the receipt tail. The manifest tracks truncation, redactions and

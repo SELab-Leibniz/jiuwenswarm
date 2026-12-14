@@ -54,6 +54,13 @@ def _pick(data: dict, *keys: str) -> dict:
     return {key: data[key] for key in keys if key in data}
 
 
+def _usage_counts(usage: Any) -> dict[str, int] | None:
+    if not isinstance(usage, dict):
+        return None
+    names = ("input_tokens", "output_tokens", "cache_tokens", "total_tokens", "model_calls")
+    return {k: usage[k] for k in names if type(usage.get(k)) is int and usage[k] >= 0} or None
+
+
 def _bytes(value: Any) -> bytes:
     return (json.dumps(value, separators=(",", ":"), allow_nan=False, ensure_ascii=True) + "\n").encode()
 
@@ -380,6 +387,16 @@ class ResearchLog:
                          "stderr_tail": evidence.stderr_tail})
         self._checks(label, {**identity, "status": evidence.status, "action": action}, rows, logs)
 
+    def native_usage(self, receipt: dict) -> None:
+        # Overlapping calls are recorded in completion order, with their own
+        # stage and timing. The controller ledger can lack native token counts.
+        self._line("review/native-usage.jsonl", {
+            "phase_at_finish": self.stage,
+            **_pick(receipt, "stage", "status", "exit_code", "started_at", "finished_at",
+                    "observed_duration_seconds", "terminal_received"),
+            "usage": _usage_counts(receipt.get("usage")),
+        })
+
     def error(self, exc: BaseException, stage: str) -> None:
         # Wrappers often replace a precise integrity error with a generic contract
         # error. Preserve the explicit chain without capturing locals or source.
@@ -457,8 +474,15 @@ class ResearchLog:
         ))
         if payload.get("dependency_capture"):
             self._json("dependency.json", payload["dependency_capture"])
-        self._timeline("finish", elapsed=payload["elapsed_seconds"], usage=usage)
+        self._timeline("finish", elapsed=payload["elapsed_seconds"], usage=_usage_counts(usage))
         self.status = "finished"
+
+
+def native_usage_observer() -> Callable[[dict], None] | None:
+    log = _CURRENT.get()
+    if log is None:
+        return None
+    return lambda row: _emit(log, "native_usage", row)
 
 
 def observer() -> Callable[..., None]:

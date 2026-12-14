@@ -330,3 +330,69 @@ def test_chained_errors_are_bounded_and_redacted_without_recording_chat(tmp_path
             "schema": "pact-runtime/goal-contract/v1", "message": "private", "messages": ["private"],
         })
         assert "private" not in (log.root / "goal-contract.json").read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("debug,failed", [(False, False), (True, False), (True, True)])
+async def test_native_receipts_preserve_usage_without_session_data(tmp_path, monkeypatch, debug, failed):
+    from jiuwenswarm.lh import cli
+    from jiuwenswarm.long_horizon.worker import WorkerExecutionError
+
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    binary = tmp_path / "native"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "request = json.load(sys.stdin)\n"
+        f"code = {int(failed)}\n"
+        "print(json.dumps(dict(schema_version='0.1', type='result', sequence=0,\n"
+        "    request_id=request['request_id'], session_id='private-session',\n"
+        "    status='failed' if code else 'completed', exit_code=code, output='private-output',\n"
+        "    error={'code': 'TEST', 'message': 'fake failure'} if code else None,\n"
+        "    usage={'input_tokens': 11, 'output_tokens': 7, 'private_metric': 999})))\n"
+        "sys.exit(code)\n"
+    )
+    binary.chmod(0o700)
+    template = tmp_path / "config.yaml"
+    template.write_text("models:\n  default:\n    api_key: ${TEST_MODEL_API_KEY}\n")
+    monkeypatch.setattr(cli, "arguments_from_namespace", lambda _: SimpleNamespace(turn_timeout_seconds=10))
+    options = SimpleNamespace(worker_bin=binary, config_template=template, native_transport_recovery=False)
+    logs = tmp_path / "logs"
+    with research.recording(debug, logs, caller) as log:
+        worker = cli.load_plugin(options)._worker
+        if debug:
+            log.stage = "p0_started"
+        call = worker.run(
+            stage="benchmark-worker", prompt="private-prompt", workspace=caller, output_dir=tmp_path / "call",
+        )
+        if failed:
+            with pytest.raises(WorkerExecutionError) as exc:
+                await call
+            result = exc.value.result
+        else:
+            result = await call
+        assert result.usage["input_tokens"] == 11 and result.usage["private_metric"] == 999
+        assert result.session_id == "private-session" and result.exit_code == int(failed)
+        if not debug:
+            assert log is None and not logs.exists()
+            return
+        receipt = log.root / "review/native-usage.jsonl"
+        row = read(receipt)
+        assert row["phase_at_finish"] == "p0_started" and row["stage"] == "benchmark-worker"
+        assert row["status"] == ("failed" if failed else "completed")
+        assert row["terminal_received"] and row["exit_code"] == int(failed)
+        assert row["usage"] == {"input_tokens": 11, "output_tokens": 7}
+        assert row["observed_duration_seconds"] >= 0
+        assert "private" not in receipt.read_text()
+        assert verify_manifest(log.root)["status"] == "running"
+
+
+def test_native_usage_does_not_invent_unknown_counts(tmp_path):
+    with research.recording(True, tmp_path / "logs", tmp_path / "caller") as log:
+        research.emit("native_usage", {
+            "stage": "example", "usage": {"total_tokens": True, "input_tokens": -1, "other": 17},
+            "prompt": "private",
+        })
+        row = read(log.root / "review/native-usage.jsonl")
+        assert row["usage"] is None and "prompt" not in row
