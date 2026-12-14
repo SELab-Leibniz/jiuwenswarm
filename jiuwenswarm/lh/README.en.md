@@ -488,6 +488,13 @@ second draft was saved but not yet sealed, resume seals it and closes the marker
 without replaying the external call. With the default off, frozen input bytes
 are unchanged, including for old Works.
 
+## Public checks for normalized text
+
+Check that a second rewrite preserves the output only when the tool accepts its own
+normalized text as input. Require equal output across optional whitespace variants
+only if the public contract specifies a canonical form. Otherwise check the stated
+invariant. Preserve literals, significant indentation and required layout.
+
 ## Public checks the shell cannot read
 
 Every registered public check is a command line. Core's check runner starts it

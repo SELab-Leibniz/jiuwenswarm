@@ -781,6 +781,14 @@ find no value in the empty control. These controls exercise the reader; evaluate
 Construct a fixture that satisfies the public preconditions for each named variant. Check for documented exceptions
 that would select a different behavior with the same inputs. A working control for one variant cannot establish
 that a different variant's prerequisites are satisfied.
+Only when a criterion concerns text the candidate rewrites into a normalized form that it accepts again as input (a
+code, query, markup or data formatter, or a normalizing serializer), check that rewriting its own output again
+leaves it unchanged, including any already-formatted example or fixture the repository keeps for that feature. For
+inputs that differ only in optional whitespace, compare the outputs for equality only when the requirement or the
+tool's documented contract calls for one canonical form; otherwise assert the invariant it does state, such as the
+same parsed result or tokens. Never vary whitespace inside string or other literals, in indentation-sensitive
+syntax, or in a layout the requirement says to preserve. Skip both checks for any other criterion; they add no
+requirement of their own.
 When checking agreement with a nonempty set of public records, exercise the applicable claims against candidate
 behavior. Track the number of comparisons and fail on uncovered required claims, including zero comparisons.
 An unrelated control, registered feature or aggregate count cannot stand in for those comparisons. If the public
@@ -841,6 +849,10 @@ Look especially for unsupported control declarations, contradictory defaults, id
 unresolved schema references, implementation-detail assertions and checks that pass without exercising the target.
 For a comparison over public records, trace the branch where relevant inputs exist but none match.
 Reject success on that branch unless zero matches is itself the requested behavior.
+For a criterion about text the candidate rewrites into a normalized form it accepts again, check that the draft
+reruns the rewrite on its own output, and that whitespace variants are compared for equality only where one
+canonical form is required and otherwise checked against the stated invariant, never inside literals,
+indentation-sensitive syntax or preserved layout. Do not add either check to any other criterion.
 For a record extractor, independently inspect the public example or schema used for the control and trace the
 draft's extraction on both controls.
 Repair a draft that drops a populated value or borrows content from a neighboring record. In the rationale identify
