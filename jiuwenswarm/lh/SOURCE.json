@@ -89,7 +89,8 @@
     "Add one typed public-evidence supplement per criterion phase inside the native model; it reuses the original investigation/synthesis sessions, stage receipt, deadline and admission, and never expands the frozen discovered candidate set. A failed optional turn remains failed-attempt audit data with its usage, while completed-turn provenance stays strict.",
     "Project bounded public-review diagnostics (original 1-based criterion index, phase, stop class, completion counts and supplement metrics) into lh.finished; legacy outcome keys and direct --lh stdout stay unchanged. A global timeout clears inherited lane attribution before stamping unknown.",
     "Deliberate local adaptation of the bundled pact_core/benchmark/budget.py from the original `pact-core==0.2.0.dev0+bytes1.deadline1.turns1.checklifecycle1` wheel (named in pact_core.wheel and pinned by pact_core.sha256): the optional public-evidence supplement projects a bounded sequence (its investigation/synthesis plus the criterion's already-known mandatory independent review calls) under the durable ledger lock, and keeps review/candidate capacity for later calls. The source_files digest is the shipped local content; the pact_core.sha256 wheel digest remains the original upstream artifact 190ea348e1897c76159a65dd6e604cfb1e63a9fca5dd0776c092420b5675611f and does not validate adapted installed bytes. The original upstream budget.py digest was b635b2c41b14cd2ec5760905aef43a55ed84e3cbdcf9b5dc972456795513fd76.",
-    "With a finite or opaque shared role-call limit, the native public-review group skips optional public-evidence supplements while another original criterion is unfinished. A fresh per-call validated completion set gates both generation and review before any consumption marker or call; scoped guards are restored per group, and the direct multi-criterion path applies the same pending check. Explicitly uncapped, single/last-criterion and no-admission calls keep the existing optional opportunity, and mandatory repairs and both independent reviews are unchanged."
+    "With a finite or opaque shared role-call limit, the native public-review group skips optional public-evidence supplements while another original criterion is unfinished. A fresh per-call validated completion set gates both generation and review before any consumption marker or call; scoped guards are restored per group, and the direct multi-criterion path applies the same pending check. Explicitly uncapped, single/last-criterion and no-admission calls keep the existing optional opportunity, and mandatory repairs and both independent reviews are unchanged.",
+    "Leave version-control workflow (working on a branch, committing, pushing, pull requests) to the delivery step: the Goal Contract, Initial Plan, public check, task brief, reviewer addendum and generic Goal Contract instructions never make it a criterion, mission or check; restrictions on the delivered content stay criteria."
   ],
   "companion_wheels": {
     "pathspec": {
@@ -283,7 +284,7 @@
       "source_sha256": "25772ebabb6c2203423a253f4290836bb6cd5ea81e58c96b1de4be91dd177d0c"
     },
     "jiuwenswarm/lh/plugins/generic.py": {
-      "sha256": "0777fb230d2c751d09fd6621837dfc6f2b880c64219be68a2e21085f3ed3fb33",
+      "sha256": "20fa6bcf556973c9ac12dd7587e54a913f5a3643704b3fdfc23f9189eff869ca",
       "source": "src/long_horizon/plugins/generic.py",
       "source_sha256": "daf99f95e4757619cd54609f68e664270ead043b2e8f86b1021c22b790285539"
     },
@@ -415,7 +416,7 @@
       "source_sha256": "75159a820e82dd918c3c694ebe6639c425accc8854cbe2d5e17a6b8afcf4c0af"
     },
     "jiuwenswarm/lh/suite.py": {
-      "sha256": "cd40bf6cfcf260fdf16ade9bea7d2f453737cd98dec764b20a13dff28a4f0a0a",
+      "sha256": "c1a9171a89a101f6cc9a9487caeb4e4b66925268923ad9b20dba97b06d9ef7b9",
       "source": "src/long_horizon/suite.py",
       "source_sha256": "bbcc073b2a38499294d076c0153a1c05c0614b5d15e481ae10ab8de9e60d9f7b"
     },

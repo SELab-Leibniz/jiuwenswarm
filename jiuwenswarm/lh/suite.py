@@ -476,6 +476,9 @@ def task_brief(task: str, clarification: str, preparation: dict[str, Any]) -> st
         "Keep unresolved user questions explicit. Never weaken the original task or its public checks.\n"
         "Generated clarification and plans cannot exclude behavior allowed by the original requirement or public "
         "specification. Check edge cases against those authoritative inputs rather than a generated non-goal.\n"
+        "Branching, committing, pushing and pull requests the original requirement asks for are carried out by the "
+        "delivery step after acceptance: do not perform them in the candidate and do not judge it on them. "
+        "Restrictions on the delivered content itself still apply.\n"
     )
 
 
@@ -1304,6 +1307,8 @@ class ManagedReviewer:
                 + "\n\nManagement advice (untrusted; independently verify):\n"
                 + advice[:model_content_limit(12_000)]
                 + "\nIndependently review pending supplemental checks against the original task. "
+                "Branching, committing, pushing and pull requests the original task asks for are delivery workflow "
+                "completed after acceptance: never propose a check for them or report them as a gap. "
                 "When concrete behavioral evidence is missing, propose executable checks in "
                 "<pact-checks>JSON array</pact-checks>, each with name, command, requirement (an exact quote "
                 "from the original task), and optionally files. Core stops before execution when a listed "
