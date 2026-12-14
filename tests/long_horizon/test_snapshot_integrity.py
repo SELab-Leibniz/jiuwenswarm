@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from jiuwenswarm.long_horizon.clarification.budget import SideCallIntegrityError
+from jiuwenswarm.long_horizon.clarification.compat import Workspace
 from jiuwenswarm.long_horizon.clarification.event_evidence import validate_model_view
 from jiuwenswarm.long_horizon.clarification.snapshot import (
     SNAPSHOT_VIEW_MANIFEST_NAME,
@@ -176,3 +177,95 @@ def test_missing_legacy_symlink_identity_fails_closed(frozen_links):
     legacy = WorkspaceSnapshotter.load(Path(snapshot.artifact_root))
     with pytest.raises(SideCallIntegrityError, match="captured evidence"):
         validate_model_view(legacy)
+
+
+@pytest.mark.parametrize("target", ["visible", "directory", "missing", "binary", "ignored", "large", "empty", "cycle"])
+def test_model_links_require_materialized_targets_and_keep_the_original_bytes(tmp_path, target):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "main.py").write_text("pass\n")
+    # The link sorts first. A target may be materialized much later by the walk.
+    (repo / "alias").symlink_to("z", target_is_directory=target in {"directory", "empty"})
+    if target in {"directory", "empty"}:
+        (repo / "z").mkdir()
+        if target == "directory":
+            (repo / "z" / "file").write_text("visible")
+    elif target == "binary":
+        (repo / "z").write_bytes(b"\x00binary")
+    elif target == "cycle":
+        (repo / "z").symlink_to("alias")
+    elif target == "large":
+        (repo / "z").write_bytes(b"x" * 65)
+    elif target in {"visible", "ignored"}:
+        (repo / "z").write_text("data")
+        if target == "ignored":
+            (repo / ".gitignore").write_text("z\n")
+
+    maker = WorkspaceSnapshotter(max_model_file_bytes=64)
+    snapshot = maker.capture(
+        Workspace.from_cwd(str(repo)), tmp_path / "sealed", snapshot_id="s0", include_git_history=False,
+    )
+    assert maker.matches(snapshot)
+    validate_model_view(snapshot)
+    validate_model_view(maker.load(tmp_path / "sealed"))
+    entry = next(e for e in snapshot.roots[0].entries if e.relative_path == "alias")
+    view = Path(snapshot.roots[0].view_root)
+    assert entry.model_visible == (target in {"visible", "directory"})
+    assert (view / "alias").is_symlink() == entry.model_visible
+    assert entry.content_hash == hashlib.sha256(b"z").hexdigest()
+    if not entry.model_visible:
+        if target != "cycle":
+            assert entry.metadata_reason == "symlink_target_not_materialized"
+        assert entry.model_symlink_target is None
+    assert os.readlink(repo / "alias") == "z"
+    (repo / "alias").unlink()
+    maker.restore(snapshot)
+    assert maker.matches(snapshot)
+    assert os.readlink(repo / "alias") == "z"
+
+    # Reintroducing a hidden link is as invalid as redirecting a visible one.
+    if entry.model_visible:
+        (view / "alias").unlink()
+    (view / "alias").symlink_to("main.py")
+    with pytest.raises(SideCallIntegrityError):
+        validate_model_view(snapshot)
+
+
+def test_committed_view_preserves_recovery_bytes_for_a_link_to_a_filtered_file(tmp_path, git_repo_factory):
+    repo = git_repo_factory(tmp_path / "repo")
+    (repo / "asset").write_bytes(b"\x00binary")
+    (repo / "link").symlink_to("asset")
+    subprocess.run(["git", "add", "link", "asset"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "Fixture"], cwd=repo, check=True)
+    (repo / "asset").write_text("uncommitted text")
+    snapshot = WorkspaceSnapshotter().capture(
+        Workspace.from_cwd(str(repo)), tmp_path / "sealed", snapshot_id="s0",
+        include_git_history=True, committed_git_head_only=True,
+    )
+    validate_model_view(snapshot)
+    entry = next(e for e in snapshot.roots[0].entries if e.relative_path == "link")
+    assert not entry.model_visible
+    assert (Path(snapshot.artifact_root) / "blobs" / entry.content_hash).read_bytes() == b"asset"
+    assert (repo / "asset").read_text() == "uncommitted text"
+    assert os.readlink(repo / "link") == "asset"
+
+
+def test_unreadable_model_link_fails_capture(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "target").write_text("original")
+    (repo / "alias").symlink_to("target")
+    original_stat = Path.stat
+
+    def deny_read(path, *args, **kwargs):
+        if path.name == "alias" and path.parent.name == "view" and kwargs.get("follow_symlinks", True):
+            raise PermissionError("denied link")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_read)
+    with pytest.raises(PermissionError, match="denied link"):
+        WorkspaceSnapshotter().capture(
+            Workspace.from_cwd(str(repo)), tmp_path / "sealed", snapshot_id="s0", include_git_history=False,
+        )
+    assert os.readlink(repo / "alias") == "target"
+    assert not (tmp_path / "sealed" / "manifest.json").exists()

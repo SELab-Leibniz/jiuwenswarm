@@ -74,8 +74,22 @@ class BehavioralScript(Script):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_research_keeps_the_same_accepted_repair(tmp_path, monkeypatch, enabled):
+@pytest.mark.parametrize("enabled,missing_link", [(False, False), (True, False), (False, True), (True, True)])
+async def test_research_keeps_the_same_accepted_repair(tmp_path, monkeypatch, enabled, missing_link):
+    if missing_link:
+        import partial_review_support as support
+
+        build = support.build_repository
+
+        def with_missing_link(path, project):
+            repo = build(path, project)
+            (repo / ".config").mkdir()
+            (repo / ".config" / "guide").symlink_to("unavailable.md")
+            support.git(repo, "add", ".config/guide")
+            support.git(repo, "commit", "-qm", "Keep a dangling guide link")
+            return repo
+
+        monkeypatch.setattr(support, "build_repository", with_missing_link)
     logs = tmp_path / "logs"
     options = ["--lh-diagnostics-dir", str(logs)]
     if enabled:
@@ -99,6 +113,8 @@ async def test_research_keeps_the_same_accepted_repair(tmp_path, monkeypatch, en
     assert verdicts and run.report["internal_accepted"] is True
     assert run.report["stop_reason"] == "accepted"
     assert run.delivered_words() == COMPLETE
+    if missing_link:
+        assert (run.repository / ".config" / "guide").readlink() == Path("unavailable.md")
     assert (logs / "lh-public-review.json").is_file()
     root = logs / "lh-research"
     if not enabled:
