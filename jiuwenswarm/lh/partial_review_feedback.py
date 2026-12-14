@@ -85,6 +85,7 @@ from . import verification_diagnosis as diagnosis
 from .budget_boundary import BudgetedAdapter
 from .dependency_environment import DependencyIntegrityError, dependency_scope_for
 from .method_routing import method_diagnosis
+from .public_review import _PUBLIC_CRITERION_ID as _CRITERION_ID
 from .research_export import emit as emit_research
 from .reviewer_execution import NonDegradableIntegrityError, release_recovered_views
 from .worker_evidence import worker_evidence_guidance
@@ -164,7 +165,6 @@ STOPS = frozenset(
     }
 )
 _CHECK_ID = re.compile(r"ac[1-9][0-9]{0,4}-check[1-9][0-9]{0,2}\Z")
-_CRITERION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _MAX_COUNT = 1_000_000
 # The Goal Contract bounds one criterion's text; a carriage may not exceed it.
 _MAX_CRITERION_CHARS = 2000

@@ -1668,3 +1668,23 @@ def test_symptom_keeps_what_an_assertion_asserted(first, second, same):
         return feedback.symptom({"exit_code": 1, "stdout_tail": "", "stderr_tail": text[-12000:]}, "work-verify-1")
 
     assert (shown(first) == shown(second)) is same
+
+
+@pytest.mark.parametrize("size", [64, 65, 120, 121])
+def test_criterion_id_length_keeps_the_reviewed_set_and_pending_criteria_consistent(size):
+    controller, state, check = gate_controller()
+    review = controller._invocation.public_review
+    identifier = "c" * size
+    review.reviewed_checks = (
+        check, dict(check, id="ac2-check1", criterion_index=2, criterion_id=identifier),
+    )
+    checks = feedback.reviewed_checks(controller, state)
+    if size <= 120:
+        assert [c["criterion_id"] for c in checks] == ["export", identifier]
+    else:
+        assert checks is None
+    review.unreviewed_criteria = (
+        {"criterion_index": 2, "criterion": {"id": identifier, "text": "Render the label."}, "reason": "missing"},
+    )
+    pending = feedback.pending_criteria(controller, [check])
+    assert [c["criterion_id"] for c in pending] == ([identifier] if size <= 120 else [])
