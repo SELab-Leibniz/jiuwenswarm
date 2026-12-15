@@ -651,9 +651,11 @@ async def review_loop(run: LHRun, p1: CodingOutcome) -> LoopOutcome:
     if stop in ("review_time_admission", "review_fuse_reached", "review_limit_reached") and run.ready:
         if await _final_acceptance(run):
             stop = "accepted"
-    if stop != "accepted" and run.ready and run.material_questions and _latest_passed(run):
+    if (stop != "accepted" and run.ready and run.material_questions and _latest_passed(run)
+            and _acceptance_admitted(run)):
         # LH final acceptance: open questions the loop could not settle are asked
         # (or settled by the unattended policy) once, then acceptance is retried.
+        # Without time for that acceptance the questions stay open in the report.
         if await resolve_questions(run) in ("answered", "assumed") and await _final_acceptance(run):
             stop = "accepted"
     accepted = stop == "accepted"
@@ -668,11 +670,13 @@ def _latest_passed(run: LHRun) -> bool:
     return run.latest is not None and verification is not None and verification.passed
 
 
+def _acceptance_admitted(run: LHRun) -> bool:
+    return time_admission(run.windows.soft_deadline, run.windows.total, run.timings).acceptance_allowed
+
+
 async def _final_acceptance(run: LHRun) -> bool:
     """One acceptance attempt on the latest passing candidate when the time admission allows it."""
-    if not _latest_passed(run):
-        return False
-    if not time_admission(run.windows.soft_deadline, run.windows.total, run.timings).acceptance_allowed:
+    if not _latest_passed(run) or not _acceptance_admitted(run):
         return False
     accepted, _reason, _record = await attempt_acceptance(run, run.latest)
     return accepted
