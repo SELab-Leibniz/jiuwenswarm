@@ -202,6 +202,8 @@ Writable benchmark Workers follow explicit requirements. When a value has
 several plausible meanings, the guidance suggests using an existing public
 API for the same concept and an input that distinguishes those meanings.
 Workers report unresolved ambiguity without adding a requirement.
+When public evidence rules out an alternative, Workers check whether the
+assertion still rejects that result after rounding or normalization.
 
 Native public verification may make one targeted evidence supplement per
 criterion phase. It can read only public files already discovered by a

@@ -937,6 +937,8 @@ def test_expected_value_guidance_only_reaches_writable_benchmark_roles() -> None
             "an input where the interpretations differ",
             "derive the expected value independently of the new code",
             "report the ambiguity without imposing a new requirement",
+            "When public evidence rules out an alternative, check that the assertion "
+            "would still reject it after any rounding or normalization.",
         ):
             assert text.count(clause) == expected, (cell, clause)
 

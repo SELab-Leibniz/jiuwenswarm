@@ -82,6 +82,8 @@ _PUBLIC_REGRESSION_CHECK_GUIDANCE = (
     "an existing public API for the same concept. Choose an input where the interpretations differ "
     "and derive the expected value independently of the new code. If public evidence cannot settle "
     "the choice, report the ambiguity without imposing a new requirement.\n"
+    "When public evidence rules out an alternative, check that the assertion "
+    "would still reject it after any rounding or normalization.\n"
 )
 _CREDENTIAL_KEY = re.compile(
     r"(?:^|_)(?:api_key|apikey|secret|secret_key|password|passwd|access_token|"
