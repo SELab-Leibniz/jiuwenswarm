@@ -87,6 +87,33 @@ def view_root(snapshot: WorkspaceSnapshot) -> Path:
     return Path(_primary_root(snapshot).view_root).resolve(strict=True)
 
 
+_CONTROLLER_METADATA = (".pact", ".pact-io")
+
+
+def view_identity(view: Path) -> str:
+    """Content identity of a frozen view (LH ``view_identity``): paths, links and bytes."""
+    digest = hashlib.sha256()
+    view = Path(view)
+    for base, dirs, files in os.walk(view, followlinks=False):
+        links = [name for name in dirs if (Path(base) / name).is_symlink()]
+        dirs[:] = sorted(
+            name for name in dirs
+            if not (Path(base) / name).is_symlink()
+            and not (Path(base) / name).relative_to(view).as_posix().startswith(_CONTROLLER_METADATA)
+        )
+        for name in sorted([*files, *links]):
+            path = Path(base) / name
+            rel = path.relative_to(view).as_posix()
+            if rel.startswith(_CONTROLLER_METADATA):
+                continue
+            digest.update(rel.encode() + b"\x00")
+            if path.is_symlink():
+                digest.update(b"link\x00" + os.readlink(path).encode() + b"\x00")
+            else:
+                digest.update(b"file\x00" + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def changed_paths(base: Candidate, candidate: Candidate) -> dict[str, list[str]]:
     """Paths added, modified and deleted from ``base`` to ``candidate``."""
     added = sorted(set(candidate.files) - set(base.files))
@@ -256,5 +283,6 @@ __all__ = [
     "changed_paths",
     "materialize",
     "tree_digest",
+    "view_identity",
     "view_root",
 ]

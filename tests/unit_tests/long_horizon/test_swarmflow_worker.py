@@ -138,14 +138,18 @@ async def test_timeout_and_failure_map_to_worker_errors(tmp_path, facade):
     with pytest.raises(WorkerTimeoutError) as timeout:
         await worker.run(stage="s", prompt="a", workspace=tmp_path, output_dir=tmp_path / "t", timeout_seconds=0.05)
     assert timeout.value.code == "timeout" and timeout.value.result.exit_code == 124
+    assert facade.sessions[0].closed  # the avatar is stopped before the timeout is reported
     with pytest.raises(WorkerConfigurationError) as reuse:
         await worker.run(stage="s", prompt="b", workspace=tmp_path, output_dir=tmp_path / "t2",
                          session_id=timeout.value.result.session_id)
-    assert reuse.value.code == "SESSION_NOT_RESUMABLE"
+    assert reuse.value.code == "UNKNOWN_SESSION"
+    receipt = json.loads((tmp_path / "t" / "metadata.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "timeout" and receipt["stage"] == "s"
     facade.behaviours = ["none"]
     with pytest.raises(WorkerExecutionError) as failed:
         await worker.run(stage="s", prompt="a", workspace=tmp_path, output_dir=tmp_path / "f")
     assert failed.value.code == "failed"
+    assert facade.sessions[1].closed
 
 
 @pytest.mark.asyncio

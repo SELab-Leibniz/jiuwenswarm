@@ -78,7 +78,12 @@ async def test_sandboxed_leader_failure_never_falls_back_to_the_host(tmp_path):
                                     candidate="p1", candidate_tree="t", deadline_unix=None, leader=leader)
     assert verification.status == "failed" and verification.results[0].status == "error"
     assert not (tmp_path / "host-marker").exists()
-    local = SimpleNamespace(sys_operation=SimpleNamespace(mode="local", shell=lambda: _Shell(fail=True)))
-    fallback = await run_checks([CheckSpec(name="c", command="touch host-marker")], cwd=tmp_path,
-                                candidate="p1", candidate_tree="t", deadline_unix=None, leader=local)
-    assert fallback.status == "passed" and (tmp_path / "host-marker").exists()
+    failing_local = SimpleNamespace(sys_operation=SimpleNamespace(mode="local", shell=lambda: _Shell(fail=True)))
+    unknown = await run_checks([CheckSpec(name="c", command="touch host-marker")], cwd=tmp_path,
+                               candidate="p1", candidate_tree="t", deadline_unix=None, leader=failing_local)
+    # A failed leader call has an unknown outcome and is never re-run locally.
+    assert unknown.results[0].status == "error" and not (tmp_path / "host-marker").exists()
+    shell_less = SimpleNamespace(sys_operation=SimpleNamespace(mode="local"))
+    local = await run_checks([CheckSpec(name="c", command="touch host-marker")], cwd=tmp_path,
+                             candidate="p1", candidate_tree="t", deadline_unix=None, leader=shell_less)
+    assert local.status == "passed" and (tmp_path / "host-marker").exists()

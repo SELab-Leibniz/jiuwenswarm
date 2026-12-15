@@ -32,6 +32,7 @@ from jiuwenswarm.long_horizon.host.context import (
     parse_run_args,
     reset_run,
     resolve_artifacts_root,
+    resolve_run_language,
 )
 from jiuwenswarm.long_horizon.host.trust import is_published_workflow
 
@@ -87,6 +88,7 @@ def build_run_context(handle: SwarmflowRunHandle, *, now: float | None = None) -
         config=config,
         bound_at=current,
         deadline_unix=compute_deadline(args, config, now=current),
+        language=resolve_run_language(build_context),
     )
     if context.project_dir is None:
         context.unavailable_reason = (

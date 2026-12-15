@@ -28,8 +28,39 @@ from jiuwenswarm.long_horizon.host.workspace import changed_paths
 REPORT_SCHEMA = "jiuwenswarm/long-horizon-result/v1"
 _SUMMARY_CHARS = 1500
 
+# Result summaries the Leader relays to the user (run language).
+SUMMARIES = {
+    "en": {
+        "resume": ("This Long Horizon run was paused or relaunched. This version does not continue an "
+                   "interrupted run: the project keeps the changes made so far and nothing was rolled back. "
+                   "Start a new run to continue the task."),
+        "unavailable": "Long Horizon Coding could not start: {reason}.",
+        "accepted": "The delivered candidate was independently accepted.",
+        "partial": ("The project holds candidate {stage!r} (worker status: {status}). It was not independently "
+                    "accepted; review the changed files and the worker summary."),
+        "stopped": "The run stopped early. The project keeps the changes made so far; nothing was rolled back.",
+    },
+    "cn": {
+        "resume": ("该长程编码运行被暂停或重新启动过。本版本不支持接着执行被中断的运行：项目保留目前已做的修改，"
+                   "没有回滚。如需继续，请重新发起一次运行。"),
+        "unavailable": "长程编码无法启动：{reason}。",
+        "accepted": "交付的候选已通过独立验收。",
+        "partial": "项目当前为候选 {stage!r}（Worker 状态：{status}），尚未通过独立验收；请查看改动文件和 Worker 总结。",
+        "stopped": "运行提前结束。项目保留目前已做的修改，没有回滚。",
+    },
+}
 
-def _changes(run: LHRun) -> dict[str, list[str]]:
+
+def summary_text(run: LHRun, key: str, **values: Any) -> str:
+    """A result summary in the run language."""
+    table = SUMMARIES["cn" if run.language == "cn" else "en"]
+    return table[key].format(**values)
+
+
+def _changes(run: LHRun) -> dict[str, list[str]] | None:
+    """Changes from S0 to the latest candidate; ``None`` when the live project was not captured."""
+    if run.scene_unsaved:
+        return None
     workspace = run.workspace
     if workspace is None or workspace.s0 is None or workspace.latest is None:
         return {"added": [], "modified": [], "deleted": []}
@@ -60,6 +91,7 @@ def build_report(run: LHRun, *, status: str, summary: str, stop_reason: str | No
         "stop_reason": run.stop_reason,
         "candidate": None if latest is None else {"name": latest.name, "tree": latest.tree},
         "changed_files": _changes(run),
+        "project_state": "unknown_unsaved_changes" if run.scene_unsaved else "matches_candidate",
         "acceptance": run.acceptance or {"accepted": False},
         "public_checks": _public_checks(run),
         "open_questions": [
@@ -83,18 +115,32 @@ def build_report(run: LHRun, *, status: str, summary: str, stop_reason: str | No
     return report
 
 
+def _previous_record(run: LHRun) -> dict[str, Any]:
+    """The interrupted run's last ``records/run.json`` (same run id), if any."""
+    import json
+
+    path = run.records_dir / "run.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def early_report(run: LHRun) -> dict[str, Any] | None:
     """Report for a run that must not start (resume, unavailable), else ``None``."""
     if run.is_resume:
+        previous = _previous_record(run)
         return {
             "schema": REPORT_SCHEMA,
             "status": "resume_unsupported",
-            "summary": (
-                "This Long Horizon run was paused or relaunched. This version does not continue an "
-                "interrupted run: the project keeps the changes made so far and nothing was rolled back. "
-                "Start a new run to continue the task."
-            ),
+            "summary": summary_text(run, "resume"),
             "stop_reason": "resume_unsupported",
+            "last_saved_candidate": previous.get("latest_candidate"),
+            "completed_stages": [
+                stage.get("name") for stage in previous.get("stages") or []
+                if isinstance(stage, dict) and stage.get("status") == "completed"
+            ],
             "artifacts_dir": str(run.ctx.artifacts_root),
         }
     reason = run.unavailable_reason()
@@ -102,11 +148,11 @@ def early_report(run: LHRun) -> dict[str, Any] | None:
         return {
             "schema": REPORT_SCHEMA,
             "status": "blocked",
-            "summary": f"Long Horizon Coding could not start: {reason}.",
+            "summary": summary_text(run, "unavailable", reason=reason),
             "stop_reason": "run_unavailable",
             "artifacts_dir": str(run.ctx.artifacts_root),
         }
     return None
 
 
-__all__ = ["REPORT_SCHEMA", "build_report", "early_report"]
+__all__ = ["REPORT_SCHEMA", "SUMMARIES", "build_report", "early_report", "summary_text"]

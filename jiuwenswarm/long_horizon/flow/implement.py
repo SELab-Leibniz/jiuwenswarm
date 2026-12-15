@@ -49,34 +49,51 @@ class CodingOutcome:
     changed: bool = False
 
 
-def _contract_block(run: LHRun) -> str:
-    return (
-        f"Original requirement:\n{json.dumps(run.contract, ensure_ascii=False, indent=2)}\n"
-        + (f"Leader context (unverified hints, not requirements):\n{run.notes}\n" if run.notes else "")
-    )
+def contract_block(run: LHRun) -> str:
+    """The authoritative requirement block (plus unverified Leader context)."""
+    contract = json.dumps(run.contract, ensure_ascii=False, indent=2)
+    if run.language == "cn":
+        return (f"原始需求：\n{contract}\n"
+                + (f"Leader 提供的上下文（未经核实的提示，不是需求）：\n{run.notes}\n" if run.notes else ""))
+    return (f"Original requirement:\n{contract}\n"
+            + (f"Leader context (unverified hints, not requirements):\n{run.notes}\n" if run.notes else ""))
+
+
+_P0_TEXT = {
+    "en": {
+        "first": ("Implement the task below in this project. This is the first implementation draft; later stages "
+                  "clarify the requirement, plan, add public checks and review your result. "),
+        "retry": ("Re-check the task against the existing project before editing. This is one additional "
+                  "implementation draft after the previous completed turn left the project exactly equal to its "
+                  "starting state. Inspect the current files first: if the project already satisfies the original "
+                  "requirement, make no change and explain the evidence; an already-correct tree is legitimate. "
+                  "Otherwise implement only the requested behavior and leave working code alone. "),
+        "body": ("The original requirement below is authoritative. The user is not available during this stage; "
+                 "document uncertainty without inventing an answer or weakening the task. Keep all changes in this "
+                 "project directory. When the full task is ready for independent acceptance, optionally put "
+                 "PACT_REVIEW_READY on its own line. For an intermediate functional milestone, optionally put "
+                 "PACT_MILESTONE_READY on its own line. Both hints are advisory; their absence is valid.\n\n"),
+    },
+    "cn": {
+        "first": "在本项目中实现下面的任务。这是第一版实现草稿；后续阶段会澄清需求、制定计划、补充公开检查并评审你的结果。",
+        "retry": ("修改之前，先对照现有项目重新核查任务。上一轮已完成的草稿让项目与初始状态完全一致，这是追加的一版实现"
+                  "草稿。先查看当前文件：如果项目已经满足原始需求，就不做改动并说明证据，本来就正确的代码是合理结果；"
+                  "否则只实现所要求的行为，不要改动正常工作的代码。"),
+        "body": ("下面的原始需求是权威依据。本阶段用户不在场；如实记录不确定之处，不要编造答案，也不要削弱任务。所有改动"
+                 "都限定在本项目目录内。整个任务可以交给独立验收时，可以单独一行写 PACT_REVIEW_READY；对于中间的功能"
+                 "里程碑，可以单独一行写 PACT_MILESTONE_READY。这两个提示都是建议性的，不写也有效。\n\n"),
+    },
+}
 
 
 def p0_prompt(run: LHRun, *, unchanged_draft_retry: bool = False) -> str:
     """The P0 draft prompt (LH ``_p0_prompt`` adapted to a live project)."""
-    lead = (
-        "Re-check the task against the existing project before editing. This is one additional implementation "
-        "draft after the previous completed turn left the project exactly equal to its starting state. Inspect "
-        "the current files first: if the project already satisfies the original requirement, make no change and "
-        "explain the evidence; an already-correct tree is legitimate. Otherwise implement only the requested "
-        "behavior and leave working code alone. "
-        if unchanged_draft_retry
-        else "Implement the task below in this project. This is the first implementation draft; later stages "
-        "clarify the requirement, plan, add public checks and review your result. "
-    )
+    text = _P0_TEXT["cn" if run.language == "cn" else "en"]
     return (
-        lead
-        + "The original requirement below is authoritative. The user is not available during this stage; "
-        "document uncertainty without inventing an answer or weakening the task. Keep all changes in this "
-        "project directory. When the full task is ready for independent acceptance, optionally put "
-        "PACT_REVIEW_READY on its own line. For an intermediate functional milestone, optionally put "
-        "PACT_MILESTONE_READY on its own line. Both hints are advisory; their absence is valid.\n\n"
-        + _contract_block(run)
-        + "\n" + build_runtime_handoff_instructions() + worker_evidence_guidance()
+        text["retry" if unchanged_draft_retry else "first"]
+        + text["body"]
+        + contract_block(run)
+        + "\n" + build_runtime_handoff_instructions(run.language) + worker_evidence_guidance(run.language)
     )
 
 
@@ -115,6 +132,14 @@ async def run_coding_stage(run: LHRun, *, stage: str, prompt: str, phase: str, l
         )
     except TimeoutError:
         status = "timeout"
+    except Exception as exc:
+        # The worker may have changed the project before failing: capture the
+        # scene so the report reflects it, then let the run stop.
+        await save_failure_scene(run, stage)
+        run.end_stage(record, "error", candidate=run.latest.name if run.latest else None,
+                      detail=f"{type(exc).__name__}: {str(exc)[:300]}")
+        run.checkpoint()
+        raise
     else:
         if result is None:
             status = "failed"
@@ -136,7 +161,29 @@ async def run_coding_stage(run: LHRun, *, stage: str, prompt: str, phase: str, l
     run.ready, run.milestone_ready = outcome.ready, outcome.milestone
     run.end_stage(record, status, candidate=candidate.name,
                   detail="" if changed else "candidate equals the stage input")
+    run.checkpoint()
     return outcome
+
+
+async def save_failure_scene(run: LHRun, stage: str) -> bool:
+    """Capture the live project after a failed stage; ``False`` when it could not be saved."""
+    workspace = run.workspace
+    if workspace is None or workspace.s0 is None:
+        return False
+    try:
+        latest = workspace.latest
+        if latest is not None and await workspace.project_matches(latest):
+            return True
+        name = f"{stage}-failure"
+        suffix = 1
+        while name in workspace.candidates:
+            suffix += 1
+            name = f"{stage}-failure-{suffix}"
+        await workspace.save(name)
+        return True
+    except Exception:  # noqa: BLE001 - reported as an unsaved scene
+        run.scene_unsaved = True
+        return False
 
 
 async def implement_p0(run: LHRun, s0: Candidate) -> CodingOutcome:
@@ -160,4 +207,5 @@ async def implement_p0(run: LHRun, s0: Candidate) -> CodingOutcome:
     return outcome
 
 
-__all__ = ["CodingOutcome", "implement_p0", "p0_prompt", "run_coding_stage", "stage_timeout"]
+__all__ = ["CodingOutcome", "implement_p0", "p0_prompt", "run_coding_stage", "save_failure_scene",
+           "stage_timeout"]

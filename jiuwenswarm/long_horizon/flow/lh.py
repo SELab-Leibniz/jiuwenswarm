@@ -29,9 +29,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from jiuwenswarm.long_horizon.flow.implement import CodingOutcome, implement_p0
-from jiuwenswarm.long_horizon.flow.report import build_report, early_report
+from jiuwenswarm.long_horizon.flow.implement import CodingOutcome, implement_p0, save_failure_scene
+from jiuwenswarm.long_horizon.flow.report import build_report, early_report, summary_text
 from jiuwenswarm.long_horizon.flow.run import LHRun, start_run
+from jiuwenswarm.long_horizon.flow.understand import Understanding, plan, understand
 from jiuwenswarm.long_horizon.host.workspace import Candidate
 
 logger = logging.getLogger(__name__)
@@ -66,35 +67,34 @@ async def freeze(run: LHRun) -> Candidate:
     s0 = await run.ws.freeze_s0()
     run.end_stage(record, "completed", candidate=s0.name)
     run.note(f"S0 frozen: {len(s0.files)} files")
+    run.checkpoint()
     return s0
 
 
 async def deliver(run: LHRun, outcome: CodingOutcome | None = None) -> dict[str, Any]:
     """Return the run result for the current state (no acceptance yet in this stage set)."""
     if run.acceptance and run.acceptance.get("accepted"):
-        return build_report(run, status="accepted", summary="The delivered candidate was independently accepted.",
+        return build_report(run, status="accepted", summary=summary_text(run, "accepted"),
                             stop_reason=run.stop_reason or "accepted")
     stage = outcome.stage if outcome is not None else (run.latest.name if run.latest else "s0")
     status = outcome.status if outcome is not None else "completed"
-    summary = (
-        f"The project holds candidate {stage!r} (worker status: {status}). It was not independently "
-        "accepted; review the changed files and the worker summary."
-    )
-    return build_report(run, status="partial", summary=summary,
+    return build_report(run, status="partial", summary=summary_text(run, "partial", stage=stage, status=status),
                         stop_reason=run.stop_reason or "not_accepted")
 
 
 async def deliver_failure(run: LHRun, exc: BaseException) -> dict[str, Any]:
     """Return a ``stopped`` result after an unexpected error (no rollback)."""
     logger.warning("[long_horizon] run %s stopped by an error", run.run_id, exc_info=exc)
+    try:
+        await save_failure_scene(run, "stop")
+    except Exception:  # noqa: BLE001 - reported through scene_unsaved
+        run.scene_unsaved = True
     kind = type(exc).__name__
     stop_reason = "token_budget_exhausted" if isinstance(exc, _BudgetExhausted) else "error"
     message = str(exc)[:600] or kind
     try:
         return build_report(
-            run, status="stopped",
-            summary=("The run stopped early. The project keeps the changes made so far; nothing was rolled "
-                     "back."),
+            run, status="stopped", summary=summary_text(run, "stopped"),
             stop_reason=stop_reason, error=f"{kind}: {message}",
         )
     except Exception:  # noqa: BLE001 - never mask the original failure with a reporting error
@@ -105,6 +105,9 @@ async def deliver_failure(run: LHRun, exc: BaseException) -> dict[str, Any]:
 
 __all__ = [
     "RECOVERABLE",
+    "Understanding",
+    "plan",
+    "understand",
     "deliver",
     "deliver_failure",
     "early_report",

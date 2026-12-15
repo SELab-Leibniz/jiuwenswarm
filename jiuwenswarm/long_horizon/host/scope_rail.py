@@ -342,8 +342,11 @@ class StageScopeRail(DeepAgentRail):
             logger.debug("[long_horizon] stage section not added", exc_info=True)
 
     def _violation(self, name: str, raw_arguments: Any) -> str | None:
+        cn = self._scope.language == "cn"
         keep = self._scope.allowed_tools()
         if keep is not None and name not in keep:
+            if cn:
+                return f"工具 {name!r} 在长程编码阶段 {self._scope.stage!r} 中不可用"
             return f"tool {name!r} is not available in Long Horizon stage {self._scope.stage!r}"
         if self._scope.path_scoped and name in _PATH_TOOLS:
             root = os.path.realpath(str(self._scope.root))
@@ -355,6 +358,8 @@ class StageScopeRail(DeepAgentRail):
                 path = Path(value)
                 resolved = os.path.realpath(str(path if path.is_absolute() else Path(root) / path))
                 if not _within(root, resolved):
+                    if cn:
+                        return f"路径 {value!r} 超出了长程编码阶段的根目录 {root!r}；请在阶段工作目录下解析任务路径"
                     return (
                         f"path {value!r} is outside the Long Horizon stage root {root!r}; "
                         "resolve task paths under the stage working directory"

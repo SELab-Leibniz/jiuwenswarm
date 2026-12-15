@@ -21,15 +21,16 @@ from pathlib import Path
 from typing import Any
 
 from jiuwenswarm.long_horizon.errors import LongHorizonHostError
+from jiuwenswarm.long_horizon.flow.preparation import ORIGINAL_TASK_CRITERION, original_task_pair
 from jiuwenswarm.long_horizon.host.checks import CheckSpec, Verification
 from jiuwenswarm.long_horizon.host.context import LHRunContext, require_run
 from jiuwenswarm.long_horizon.host.workspace import Candidate, RunWorkspace
 
 logger = logging.getLogger(__name__)
 
-# The original requirement is the single acceptance criterion until the
-# clarified goal contract replaces it.
-ORIGINAL_REQUIREMENT_ID = "AC-1"
+# The original task is the single acceptance criterion until the clarified
+# goal contract replaces it.
+ORIGINAL_REQUIREMENT_ID = ORIGINAL_TASK_CRITERION
 _UNBOUNDED_SECONDS = 365 * 24 * 3600.0
 
 
@@ -116,14 +117,17 @@ class LHRun:
     verifications: list[Verification] = field(default_factory=list)
     reviews: list[dict] = field(default_factory=list)
     acceptance: dict | None = None
-    brief: dict | None = None
+    brief: str | None = None
     plan: dict | None = None
+    preparation: dict | None = None
+    planning_deadline: float | None = None
     worker_turns: int = 0
     last_worker_text: str = ""
     ready: bool = False
     milestone_ready: bool = False
     stop_reason: str | None = None
     notes_log: list[str] = field(default_factory=list)
+    scene_unsaved: bool = False
 
     # ------------------------------------------------------------------
     # construction
@@ -141,13 +145,9 @@ class LHRun:
             workspace=workspace,
             records_dir=ctx.artifacts_root / "records",
         )
-        run.contract = {
-            "goal": run.task,
-            "acceptance_criteria": [{
-                "id": ORIGINAL_REQUIREMENT_ID,
-                "criterion": "The original requirement (goal) is fully implemented.",
-            }],
-        }
+        if run.task.strip():
+            pair = original_task_pair(run.task)
+            run.contract, run.plan = pair["goal_contract"], pair["initial_plan"]
         return run
 
     # ------------------------------------------------------------------
@@ -158,6 +158,11 @@ class LHRun:
     def run_id(self) -> str:
         """SwarmFlow run id."""
         return self.ctx.run_id
+
+    @property
+    def language(self) -> str:
+        """Harness language (``cn`` / ``en``) of the run's model-visible copy."""
+        return self.ctx.language if self.ctx.language in ("cn", "en") else "en"
 
     @property
     def project_dir(self) -> Path:
@@ -277,6 +282,7 @@ class LHRun:
             "run_id": self.run_id,
             "task": self.task,
             "contract": self.contract,
+            "plan": self.plan,
             "windows": asdict(self.windows),
             "stages": [asdict(stage) for stage in self.stages],
             "latest_candidate": None if latest is None else {"name": latest.name, "tree": latest.tree},
@@ -291,6 +297,10 @@ class LHRun:
             "stop_reason": self.stop_reason,
             "notes": self.notes_log,
         }
+
+    def checkpoint(self) -> None:
+        """Persist ``records/run.json`` (also read by a later resume report)."""
+        self.write_json("run.json", self.snapshot())
 
     def note(self, message: str) -> None:
         """Log a control decision to the Monitor and keep it in the record."""

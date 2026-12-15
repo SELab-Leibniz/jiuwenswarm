@@ -165,6 +165,7 @@ class StageScope:
         record: Evidence sink of this call.
         extra_tools: Callables returning ``(card, tool)`` pairs to mount
             (e.g. MemGraph query tools for coding stages).
+        language: Run language (``cn`` / ``en``) of the stage's model-visible copy.
     """
 
     run_id: str
@@ -175,6 +176,7 @@ class StageScope:
     trusted_dirs: tuple[str, ...]
     record: CallRecord
     extra_tools: tuple[Any, ...] = field(default_factory=tuple)
+    language: str = "en"
 
     def allowed_tools(self) -> frozenset[str] | None:
         """Keep-list for this scope (``None`` keeps every tool)."""
@@ -228,8 +230,10 @@ async def _bounded(awaitable: Any, timeout: float | None) -> Any:
         return await awaitable
     # Bound the whole call instead of passing ``options.timeout``: the engine
     # retries a timed-out attempt with the same timeout, which would let an LH
-    # deadline overrun up to three times.
-    return await asyncio.wait_for(awaitable, timeout)
+    # deadline overrun up to three times. ``asyncio.timeout`` keeps the call in
+    # the current task, so the engine's per-scope ordinal owner stays the same.
+    async with asyncio.timeout(timeout):
+        return await awaitable
 
 
 def _scope_for(run: Any, *, stage: str, root: Path, policy: str, allow_structured_output: bool,
@@ -245,6 +249,7 @@ def _scope_for(run: Any, *, stage: str, root: Path, policy: str, allow_structure
         trusted_dirs=tuple(trusted_dirs),
         record=record,
         extra_tools=tuple(extra_tools),
+        language=str(getattr(run, "language", "en") or "en"),
     )
 
 

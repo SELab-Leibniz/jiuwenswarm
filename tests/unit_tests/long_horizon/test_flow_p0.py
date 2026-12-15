@@ -17,21 +17,45 @@ from jiuwenswarm.long_horizon.host.scope import POLICY_FULL, active_scope
 from jiuwenswarm.long_horizon.host.trust import _PUBLISHED_WORKFLOW
 
 
+class _FailingSession:
+    """Native session whose turns fail: clarification and planning degrade."""
+
+    def __init__(self, provider):
+        self.provider = provider
+
+    async def send(self, prompt, *, schema=None):
+        scope = active_scope()
+        assert scope is not None and scope.policy == "read_only"
+        self.provider.session_turns.append(scope.stage)
+        return None
+
+    async def aclose(self):
+        return None
+
+
 class _Provider:
     """Just enough of the SwarmFlow provider seam for the LH flow."""
 
     def __init__(self, behave):
         self.behave = behave
         self.calls = []
+        self.session_turns = []
+        self.side_calls = []
         self.phases = []
         self.logs = []
 
     async def agent(self, prompt, *, label=None, phase=None, schema=None, options=None):
         scope = active_scope()
         assert scope is not None, "the stage scope must be visible where the worker is built"
+        if scope.stage == "localization":
+            self.side_calls.append(scope.stage)
+            return None  # graph localization degrades to its deterministic fallback
         self.calls.append({"label": label, "phase": phase, "stage": scope.stage, "policy": scope.policy,
                            "root": scope.root, "prompt": prompt})
         return await self.behave(scope, len(self.calls))
+
+    def agent_session(self, *, label=None, phase=None, instructions=None, options=None):
+        return _FailingSession(self)
 
     def phase(self, title):
         self.phases.append(title)
@@ -89,10 +113,17 @@ async def test_p0_runs_on_the_project_and_the_run_reports_partial(tmp_path):
     assert provider.calls[0]["policy"] == POLICY_FULL
     assert provider.calls[0]["root"] == (tmp_path / "project").resolve()
     assert "Add feature.py that prints ok" in provider.calls[0]["prompt"]
-    assert provider.phases == ["P0", "Deliver"]
+    assert provider.phases == ["P0", "Understand", "Plan", "Deliver"]
     artifacts = tmp_path / "team" / "long-horizon" / "run-1"
     assert json.loads((artifacts / "records" / "result.json").read_text(encoding="utf-8"))["status"] == "partial"
     assert locks.holder(tmp_path / "project") is None
+    # Failing native sessions degrade clarification and planning to the original-task pair.
+    preparation = json.loads((artifacts / "records" / "suite-preparation.json").read_text(encoding="utf-8"))
+    assert preparation["planning_status"] == "degraded_original_task"
+    assert preparation["localization"]["status"] == "degraded"
+    assert "clarification-proposal-1" in provider.session_turns
+    brief = (artifacts / "records" / "brief.md").read_text(encoding="utf-8")
+    assert "Add feature.py that prints ok" in brief
 
 
 @pytest.mark.asyncio
@@ -117,7 +148,7 @@ async def test_failed_worker_still_saves_the_candidate(tmp_path):
 
     report = await _run_workflow(tmp_path, _Provider(behave), _handle(tmp_path))
     assert report["status"] == "partial"
-    assert report["stages"][-1] == {"name": "p0", "status": "failed", "candidate": "p0"}
+    assert {"name": "p0", "status": "failed", "candidate": "p0"} in report["stages"]
     assert report["changed_files"]["added"] == ["half.py"]
 
 
@@ -131,6 +162,10 @@ async def test_unexpected_error_returns_a_stopped_report_without_rollback(tmp_pa
     assert report["status"] == "stopped"
     assert "backend exploded" in report["error"]
     assert (tmp_path / "project" / "partial.py").is_file()
+    # The report reflects the live scene the failed worker left behind.
+    assert report["candidate"]["name"] == "p0-failure"
+    assert report["changed_files"]["added"] == ["partial.py"]
+    assert report["project_state"] == "matches_candidate"
 
 
 @pytest.mark.asyncio
@@ -138,10 +173,17 @@ async def test_relaunched_run_returns_resume_unsupported_before_any_call(tmp_pat
     async def behave(scope, number):
         raise AssertionError("no worker may run on resume")
 
+    async def first(scope, number):
+        (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
+        return "done"
+
+    await _run_workflow(tmp_path, _Provider(first), _handle(tmp_path))
     provider = _Provider(behave)
     report = await _run_workflow(tmp_path, provider, _handle(tmp_path, relaunch="resume"))
     assert report["status"] == "resume_unsupported"
     assert provider.calls == []
+    assert report["last_saved_candidate"]["name"] == "p0"
+    assert report["completed_stages"][:3] == ["s0", "p0", "understand"]
 
 
 @pytest.mark.asyncio

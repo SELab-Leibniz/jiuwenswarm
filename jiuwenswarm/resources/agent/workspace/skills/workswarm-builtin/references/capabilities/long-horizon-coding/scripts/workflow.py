@@ -11,10 +11,12 @@ from jiuwenswarm.long_horizon.flow import lh
 
 META = {
     "name": "long-horizon-coding",
-    "description": "Long-horizon coding on the Team Code project: P0 draft on the live project, then delivery",
+    "description": "Long-horizon coding on the Team Code project: P0 draft, then understanding and planning on the frozen start",
     "whenToUse": "The Long Horizon Coding built-in skill launches this workflow; do not call it directly",
     "phases": [
         {"title": "P0", "detail": "Freeze the starting state and write the first implementation draft"},
+        {"title": "Understand", "detail": "Clarify the requirement, recall memory and localize code on the frozen start"},
+        {"title": "Plan", "detail": "Derive the Goal Contract and the Initial Plan"},
         {"title": "Deliver", "detail": "Report the delivered candidate, checks and open questions"},
     ],
 }
@@ -29,6 +31,10 @@ async def run(args):
         phase("P0")
         s0 = await lh.freeze(state)
         p0 = await lh.implement_p0(state, s0)
+        phase("Understand")
+        understanding = await lh.understand(state, s0)
+        phase("Plan")
+        await lh.plan(state, s0, understanding)
         phase("Deliver")
         return await lh.deliver(state, p0)
     except lh.RECOVERABLE as exc:

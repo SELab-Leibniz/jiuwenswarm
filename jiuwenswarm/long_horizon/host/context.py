@@ -155,6 +155,8 @@ class LHRunContext:
         lock_held: Whether this run holds the project lock.
         unavailable_reason: Why the run cannot proceed (set instead of
             raising inside SwarmFlow's synchronous registration callback).
+        language: Harness language (``cn`` / ``en``) of the model-visible
+            copy, fixed when the run is bound.
     """
 
     run_id: str
@@ -172,6 +174,7 @@ class LHRunContext:
     deadline_unix: float | None
     lock_held: bool = False
     unavailable_reason: str | None = None
+    language: str = "en"
     _memo: dict[str, Any] = field(default_factory=dict, repr=False)
     _counters: dict[str, int] = field(default_factory=dict, repr=False)
 
@@ -213,6 +216,23 @@ class LHRunContext:
                 "Long Horizon Coding needs a Team Code session bound to a project directory",
                 code="no_project_dir",
             )
+
+
+def resolve_run_language(build_context: Any) -> str:
+    """Harness ``cn`` / ``en`` for the run's model-visible copy.
+
+    Follows the turn / session language lock when a runtime language provider
+    is registered, otherwise the Leader build context language.
+    """
+    try:
+        from jiuwenswarm.common.i18n import translate
+
+        if translate._runtime_language_provider is not None:  # noqa: SLF001 - read-only probe
+            return translate.resolved_runtime_language()
+        mapped = translate.to_runtime_language(getattr(build_context, "language", None))
+    except Exception:  # noqa: BLE001 - language never blocks a run
+        return "en"
+    return mapped or "en"
 
 
 def resolve_artifacts_root(team_ws_root: Path | None, run_id: str) -> Path:
@@ -282,4 +302,5 @@ __all__ = [
     "require_run",
     "reset_run",
     "resolve_artifacts_root",
+    "resolve_run_language",
 ]

@@ -225,12 +225,12 @@ async def run_command(command: str, cwd: Path, *, timeout: float, leader: Any = 
             return await _run_with_shell(shell, command, cwd, timeout, environment)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - classified below
-            if sandboxed:
-                # Never move a sandboxed check onto the host.
-                return None, "", f"sandbox command execution failed: {exc}", False
-            logger.warning("[long_horizon] leader shell failed; using a local subprocess", exc_info=True)
-    elif sandboxed:
+        except Exception as exc:  # noqa: BLE001 - the command may or may not have run
+            # Never re-run: the command's effects are unknown, and a sandboxed
+            # check must never move onto the host.
+            logger.warning("[long_horizon] leader shell failed for a check", exc_info=True)
+            return None, "", f"check execution failed (outcome unknown): {exc}", False
+    if sandboxed:
         return None, "", "sandbox shell operation is unavailable", False
     return await _run_local(command, cwd, timeout, environment)
 
