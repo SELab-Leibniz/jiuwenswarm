@@ -1,0 +1,314 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Per-run flow state of the Long Horizon workflow.
+
+:class:`LHRun` wraps the host context bound by the controller with the state
+the stages share: the goal contract, the run workspace (S0, candidates,
+scratch copies), worker handoffs, public checks and verifications, review and
+acceptance records, and the time windows derived from the run deadline.
+
+Everything here lives in the workflow's own task; records are written under
+``<artifacts_root>/records`` so a run can be inspected after it ends.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from jiuwenswarm.long_horizon.errors import LongHorizonHostError
+from jiuwenswarm.long_horizon.host.checks import CheckSpec, Verification
+from jiuwenswarm.long_horizon.host.context import LHRunContext, require_run
+from jiuwenswarm.long_horizon.host.workspace import Candidate, RunWorkspace
+
+logger = logging.getLogger(__name__)
+
+# The original requirement is the single acceptance criterion until the
+# clarified goal contract replaces it.
+ORIGINAL_REQUIREMENT_ID = "AC-1"
+_UNBOUNDED_SECONDS = 365 * 24 * 3600.0
+
+
+def facade() -> Any:
+    """The SwarmFlow facade (``phase`` / ``log`` / ``agent`` ...)."""
+    from openjiuwen.agent_teams.workflow.engine import facade as _facade
+
+    return _facade
+
+
+def log(message: str) -> None:
+    """Emit a progress line to the Monitor (falls back to the module logger)."""
+    try:
+        facade().log(message)
+    except Exception:  # noqa: BLE001 - outside a SwarmFlow run (tests)
+        logger.info("[long_horizon] %s", message)
+
+
+@dataclass
+class StageRecord:
+    """One executed stage of the run."""
+
+    name: str
+    status: str
+    started_at: float
+    ended_at: float = 0.0
+    candidate: str | None = None
+    detail: str = ""
+
+
+@dataclass
+class TimeWindows:
+    """Wall-clock windows of a run (LH ``H`` / ``F`` / ``S``).
+
+    Attributes:
+        started_at: When the run was bound.
+        hard_deadline: ``H``: nothing may run past it.
+        finish_reserve: ``F = min(T/2, max(120, 0.05 T))``.
+        soft_deadline: ``S = H - F``: no new model call is admitted after it.
+    """
+
+    started_at: float
+    hard_deadline: float
+    finish_reserve: float
+    soft_deadline: float
+
+    @classmethod
+    def for_run(cls, started_at: float, deadline: float | None) -> "TimeWindows":
+        hard = deadline if deadline is not None else started_at + _UNBOUNDED_SECONDS
+        total = max(1.0, hard - started_at)
+        reserve = min(total / 2.0, max(120.0, 0.05 * total))
+        return cls(started_at=started_at, hard_deadline=hard, finish_reserve=reserve, soft_deadline=hard - reserve)
+
+    @property
+    def total(self) -> float:
+        """``T``: the run's whole budget in seconds."""
+        return self.hard_deadline - self.started_at
+
+    def soft_remaining(self, now: float | None = None) -> float:
+        """Seconds left before the soft deadline (never negative)."""
+        return max(0.0, self.soft_deadline - (time.time() if now is None else now))
+
+    def hard_remaining(self, now: float | None = None) -> float:
+        """Seconds left before the hard deadline (never negative)."""
+        return max(0.0, self.hard_deadline - (time.time() if now is None else now))
+
+
+@dataclass
+class LHRun:
+    """Flow state shared by every stage of one LH run."""
+
+    ctx: LHRunContext
+    task: str
+    notes: str
+    windows: TimeWindows
+    workspace: RunWorkspace | None
+    records_dir: Path
+    contract: dict = field(default_factory=dict)
+    stages: list[StageRecord] = field(default_factory=list)
+    assumptions: list[dict] = field(default_factory=list)
+    handoff_diagnostics: list[str] = field(default_factory=list)
+    external_changes: list[dict] = field(default_factory=list)
+    checks: list[CheckSpec] = field(default_factory=list)
+    verifications: list[Verification] = field(default_factory=list)
+    reviews: list[dict] = field(default_factory=list)
+    acceptance: dict | None = None
+    brief: dict | None = None
+    plan: dict | None = None
+    worker_turns: int = 0
+    last_worker_text: str = ""
+    ready: bool = False
+    milestone_ready: bool = False
+    stop_reason: str | None = None
+    notes_log: list[str] = field(default_factory=list)
+
+    # ------------------------------------------------------------------
+    # construction
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def from_context(cls, ctx: LHRunContext) -> "LHRun":
+        """Build the flow state for the bound host context."""
+        workspace = RunWorkspace(ctx.project_dir, ctx.artifacts_root) if ctx.project_dir is not None else None
+        run = cls(
+            ctx=ctx,
+            task=ctx.args.task,
+            notes=ctx.args.notes,
+            windows=TimeWindows.for_run(ctx.bound_at, ctx.deadline_unix),
+            workspace=workspace,
+            records_dir=ctx.artifacts_root / "records",
+        )
+        run.contract = {
+            "goal": run.task,
+            "acceptance_criteria": [{
+                "id": ORIGINAL_REQUIREMENT_ID,
+                "criterion": "The original requirement (goal) is fully implemented.",
+            }],
+        }
+        return run
+
+    # ------------------------------------------------------------------
+    # identity and availability
+    # ------------------------------------------------------------------
+
+    @property
+    def run_id(self) -> str:
+        """SwarmFlow run id."""
+        return self.ctx.run_id
+
+    @property
+    def project_dir(self) -> Path:
+        """The user's project (only valid for an available run)."""
+        if self.ctx.project_dir is None:
+            raise LongHorizonHostError("run has no project directory", code="no_project_dir")
+        return self.ctx.project_dir
+
+    @property
+    def ws(self) -> RunWorkspace:
+        """The run workspace (only valid for an available run)."""
+        if self.workspace is None:
+            raise LongHorizonHostError("run has no workspace", code="no_project_dir")
+        return self.workspace
+
+    @property
+    def requirement_ids(self) -> list[str]:
+        """IDs of the current goal contract's acceptance criteria."""
+        rows = self.contract.get("acceptance_criteria") or []
+        return [str(row.get("id")) for row in rows if isinstance(row, dict) and row.get("id")]
+
+    @property
+    def is_resume(self) -> bool:
+        """Whether SwarmFlow re-entered an earlier run."""
+        return self.ctx.is_resume
+
+    def unavailable_reason(self) -> str | None:
+        """Why the run cannot start, or ``None``."""
+        if self.ctx.unavailable_reason:
+            return self.ctx.unavailable_reason
+        if self.ctx.project_dir is None:
+            return "Long Horizon Coding needs a Team Code session bound to a project directory"
+        if not self.task.strip():
+            return "the workflow args carry no task; pass the user's request as args.task"
+        return None
+
+    # ------------------------------------------------------------------
+    # state helpers
+    # ------------------------------------------------------------------
+
+    @property
+    def latest(self) -> Candidate | None:
+        """The latest saved candidate (S0 before any coding stage)."""
+        return self.workspace.latest if self.workspace is not None else None
+
+    @property
+    def material_questions(self) -> list[dict]:
+        """Unresolved material assumptions (open questions for the user)."""
+        return [item for item in self.assumptions if item.get("material") and item.get("resolution") == "unresolved"]
+
+    def begin_stage(self, name: str) -> StageRecord:
+        """Start recording a stage."""
+        record = StageRecord(name=name, status="running", started_at=time.time())
+        self.stages.append(record)
+        return record
+
+    @staticmethod
+    def end_stage(record: StageRecord, status: str, *, candidate: str | None = None, detail: str = "") -> None:
+        """Finish a stage record."""
+        record.status = status
+        record.ended_at = time.time()
+        record.candidate = candidate
+        record.detail = detail
+
+    def record_handoff(self, text: str, *, stage: str) -> None:
+        """Merge a worker handoff's assumptions into the run (dedup by text)."""
+        from jiuwenswarm.long_horizon.flow.protocol import parse_handoff
+
+        parsed = parse_handoff(text, self.requirement_ids)
+        known = {(item.get("assumption"), bool(item.get("material"))) for item in self.assumptions}
+        for item in parsed.get("assumptions") or []:
+            key = (item.get("assumption"), bool(item.get("material")))
+            if key in known:
+                continue
+            known.add(key)
+            self.assumptions.append({**item, "stage": stage})
+        for diagnostic in parsed.get("diagnostics") or []:
+            self.handoff_diagnostics.append(f"{stage}: {diagnostic}")
+
+    def current_verification(self) -> Verification | None:
+        """The verification bound to the latest candidate and checks, if any."""
+        from jiuwenswarm.long_horizon.host.checks import checks_digest
+
+        latest = self.latest
+        if latest is None:
+            return None
+        digest = checks_digest(self.checks)
+        for verification in reversed(self.verifications):
+            if verification.bound_to(latest.tree, digest):
+                return verification
+        return None
+
+    # ------------------------------------------------------------------
+    # records
+    # ------------------------------------------------------------------
+
+    def write_text(self, name: str, text: str) -> Path | None:
+        """Write a text record under ``records/`` (best effort)."""
+        path = self.records_dir / name
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        except OSError:
+            logger.warning("[long_horizon] record %s not written", path, exc_info=True)
+            return None
+        return path
+
+    def write_json(self, name: str, payload: Any) -> Path | None:
+        """Write a JSON record under ``records/`` (best effort)."""
+        return self.write_text(name, json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True,
+                                                default=str) + "\n")
+
+    def snapshot(self) -> dict:
+        """JSON-ready run state for ``records/run.json``."""
+        latest = self.latest
+        return {
+            "run_id": self.run_id,
+            "task": self.task,
+            "contract": self.contract,
+            "windows": asdict(self.windows),
+            "stages": [asdict(stage) for stage in self.stages],
+            "latest_candidate": None if latest is None else {"name": latest.name, "tree": latest.tree},
+            "assumptions": self.assumptions,
+            "handoff_diagnostics": self.handoff_diagnostics,
+            "external_changes": self.external_changes,
+            "checks": [asdict(check) for check in self.checks],
+            "verifications": [verification.to_dict() for verification in self.verifications],
+            "reviews": self.reviews,
+            "acceptance": self.acceptance,
+            "worker_turns": self.worker_turns,
+            "stop_reason": self.stop_reason,
+            "notes": self.notes_log,
+        }
+
+    def note(self, message: str) -> None:
+        """Log a control decision to the Monitor and keep it in the record."""
+        self.notes_log.append(message)
+        log(message)
+
+
+def start_run() -> LHRun:
+    """Return the flow state of the LH run bound to the current task."""
+    return LHRun.from_context(require_run())
+
+
+__all__ = [
+    "LHRun",
+    "ORIGINAL_REQUIREMENT_ID",
+    "StageRecord",
+    "TimeWindows",
+    "facade",
+    "log",
+    "start_run",
+]

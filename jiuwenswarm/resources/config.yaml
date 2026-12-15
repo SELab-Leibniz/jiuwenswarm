@@ -676,6 +676,17 @@ session_cleanup:
   retention_days: 30                # Set 0 to keep sessions and file-operation logs indefinitely.
 
 # ============================================================
+# Long Horizon Coding（内置能力 long-horizon-coding）
+# ============================================================
+# Team Code 中由 Leader 通过 swarmflow 启动内置 workflow.py；需团队开启 enable_swarmflow。
+# 只有与发布版摘要一致的脚本会被宿主绑定到项目；普通 SwarmFlow 运行不受影响。
+long_horizon:
+  enabled: true                       # false：不挂载阶段约束 rail，也不绑定 LH 运行
+  trust_unpublished_scripts: false    # 开发开关：任意脚本都绑定宿主（跳过摘要校验），生产环境勿开
+  default_time_budget_minutes: 120    # args 未给出 time_budget_minutes 时的墙钟预算；null 表示不限
+  human_question_timeout_seconds: 600 # 阻塞型澄清问题等待用户回答的秒数，超时按默认假设继续
+
+# ============================================================
 # AgentServer 运行时轨迹（Front / Worker 进程生命周期）
 # ============================================================
 # 默认关闭；使用 YAML 布尔值 true 显式开启。开关在进程启动时读取一次，
