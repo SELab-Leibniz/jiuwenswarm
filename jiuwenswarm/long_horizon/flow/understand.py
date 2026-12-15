@@ -51,6 +51,13 @@ CLARIFICATION_SHARE = 0.20
 # One localization round never takes longer than this.
 LOCALIZATION_CALL_SECONDS = 600.0
 MIN_CALL_SECONDS = 5.0
+# Structured synthesis stages answer from the material in their prompt; they
+# get no file tools (design: selector, contract and plan are tool-free).
+TOOL_FREE_STAGES = {
+    "clarification-selector": POLICY_NONE,
+    "pact-goal-contract": POLICY_NONE,
+    "pact-initial-plan": POLICY_NONE,
+}
 
 
 @dataclass
@@ -116,7 +123,7 @@ def _revision(task: str) -> Any:
 async def _clarify(run: LHRun, s0: Candidate, deadline: float, diagnostics: list[dict[str, str]]) -> Any:
     from jiuwenswarm.long_horizon.clarification.service import ClarificationService
 
-    worker = SwarmflowWorker(run.ctx, phase="Understand")
+    worker = SwarmflowWorker(run.ctx, phase="Understand", policy_overrides=TOOL_FREE_STAGES)
     try:
         model = build_model(run, s0, worker, deadline)
         return await ClarificationService(model).clarify(revision=_revision(run.task), background="",
@@ -130,14 +137,14 @@ async def _clarify(run: LHRun, s0: Candidate, deadline: float, diagnostics: list
         await worker.aclose()
 
 
-async def _recall(run: LHRun, view: str) -> dict[str, Any]:
+async def _recall(run: LHRun, view: str, deadline: float) -> dict[str, Any]:
     from jiuwenswarm.long_horizon.memory import memory_from_config, recall
 
     try:
         memory = memory_from_config(run.ctx.config.memgraph)
     except Exception as exc:  # noqa: BLE001 - a broken memory config only loses the hint
         return {"status": "degraded", "text": "", "reason": type(exc).__name__}
-    return await recall(memory, view, run.task)
+    return await recall(memory, view, run.task, remaining_seconds=deadline - time.time())
 
 
 async def _localize(run: LHRun, view: str, s0_identity: str, deadline: float) -> dict[str, Any]:
@@ -159,7 +166,7 @@ async def _localize(run: LHRun, view: str, s0_identity: str, deadline: float) ->
 
     output = run.ctx.artifacts_root / "semantic-graph" / uuid.uuid4().hex
     return await localize(Path(view), run.task, investigate, output=output, s0_identity=s0_identity,
-                          language=run.language)
+                          language=run.language, remaining_seconds=deadline - time.time())
 
 
 async def understand(run: LHRun, s0: Candidate) -> Understanding:
@@ -169,11 +176,20 @@ async def understand(run: LHRun, s0: Candidate) -> Understanding:
     view = str(run.ws.s0_view())
     before = await asyncio.to_thread(view_identity, run.ws.s0_view())
     diagnostics: list[dict[str, str]] = []
-    clarification, memory, localization = await asyncio.gather(
-        _clarify(run, s0, deadline, diagnostics),
-        _recall(run, view),
-        _localize(run, view, before, deadline),
-    )
+    tasks = [
+        asyncio.create_task(_clarify(run, s0, deadline, diagnostics)),
+        asyncio.create_task(_recall(run, view, deadline)),
+        asyncio.create_task(_localize(run, view, before, deadline)),
+    ]
+    try:
+        clarification, memory, localization = await asyncio.gather(*tasks)
+    except BaseException:
+        # One branch ended the phase (integrity, interrupt, pause): stop and
+        # drain the others before propagating, like the LH proposal lanes.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     if await asyncio.to_thread(view_identity, run.ws.s0_view()) != before:
         run.end_stage(record, "error", detail="the frozen S0 view changed")
         raise RuntimeContractError("understanding changed the frozen S0 view")
@@ -210,7 +226,7 @@ async def plan(run: LHRun, s0: Candidate, understanding: Understanding) -> dict[
     deadline = planning_deadline(run)
     diagnostics = list(understanding.diagnostics)
     status = "generated"
-    worker = SwarmflowWorker(run.ctx, phase="Plan")
+    worker = SwarmflowWorker(run.ctx, phase="Plan", policy_overrides=TOOL_FREE_STAGES)
     try:
         model = build_model(run, s0, worker, deadline)
         pair_input, _usage = await ClarificationService(model).generate_pact_input(
@@ -224,7 +240,7 @@ async def plan(run: LHRun, s0: Candidate, understanding: Understanding) -> dict[
     except (SideCallIntegrityError, SideCallInterrupted):
         raise
     except _DEGRADABLE as exc:
-        pair = original_task_pair(run.task)
+        pair = original_task_pair(run.task, run.language)
         status = "degraded_original_task"
         diagnostics.append({"stage": "contract-plan", "reason": type(exc).__name__})
     finally:
@@ -245,6 +261,7 @@ async def plan(run: LHRun, s0: Candidate, understanding: Understanding) -> dict[
     run.contract = pair["goal_contract"]
     run.plan = pair["initial_plan"]
     run.preparation = preparation
+    run.clarification_delta = str(getattr(understanding.clarification, "delta", "") or "")
     run.brief = task_brief(run.task, getattr(understanding.clarification, "delta", ""), preparation, run.language)
     run.write_json("suite-preparation.json", preparation)
     run.write_json("goal-contract.json", pair["goal_contract"])

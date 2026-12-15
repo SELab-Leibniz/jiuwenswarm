@@ -25,7 +25,7 @@ class _FailingSession:
 
     async def send(self, prompt, *, schema=None):
         scope = active_scope()
-        assert scope is not None and scope.policy == "read_only"
+        assert scope is not None and scope.policy in ("read_only", "none")
         self.provider.session_turns.append(scope.stage)
         return None
 
@@ -113,7 +113,9 @@ async def test_p0_runs_on_the_project_and_the_run_reports_partial(tmp_path):
     assert provider.calls[0]["policy"] == POLICY_FULL
     assert provider.calls[0]["root"] == (tmp_path / "project").resolve()
     assert "Add feature.py that prints ok" in provider.calls[0]["prompt"]
-    assert provider.phases == ["P0", "Understand", "Plan", "Deliver"]
+    # Failing native sessions leave the public review incomplete: LH delivers P0 without P1.
+    assert provider.phases == ["P0", "Understand", "Plan", "Public checks", "Deliver"]
+    assert report["stop_reason"] == "public_review_incomplete"
     artifacts = tmp_path / "team" / "long-horizon" / "run-1"
     assert json.loads((artifacts / "records" / "result.json").read_text(encoding="utf-8"))["status"] == "partial"
     assert locks.holder(tmp_path / "project") is None

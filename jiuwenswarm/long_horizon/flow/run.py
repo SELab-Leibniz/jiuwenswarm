@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from jiuwenswarm.long_horizon.errors import LongHorizonHostError
+from jiuwenswarm.long_horizon.flow.governance import ProgressGuard, ReviewAdmissions, Timings
 from jiuwenswarm.long_horizon.flow.preparation import ORIGINAL_TASK_CRITERION, original_task_pair
 from jiuwenswarm.long_horizon.host.checks import CheckSpec, Verification
 from jiuwenswarm.long_horizon.host.context import LHRunContext, require_run
@@ -121,6 +122,17 @@ class LHRun:
     plan: dict | None = None
     preparation: dict | None = None
     planning_deadline: float | None = None
+    clarification_delta: str = ""
+    public_review: dict | None = None
+    passed_candidates: list[str] = field(default_factory=list)
+    user_decisions: list[dict] = field(default_factory=list)
+    timings: Timings = field(default_factory=Timings)
+    admissions: ReviewAdmissions = field(default_factory=ReviewAdmissions)
+    guard: ProgressGuard = field(default_factory=ProgressGuard)
+    last_acceptance_input: str | None = None
+    last_ready_failure_input: str | None = None
+    last_feedback_turn: int = 0
+    audit_status: str | None = None
     worker_turns: int = 0
     last_worker_text: str = ""
     ready: bool = False
@@ -128,6 +140,7 @@ class LHRun:
     stop_reason: str | None = None
     notes_log: list[str] = field(default_factory=list)
     scene_unsaved: bool = False
+    project_drift: bool = False
 
     # ------------------------------------------------------------------
     # construction
@@ -146,7 +159,7 @@ class LHRun:
             records_dir=ctx.artifacts_root / "records",
         )
         if run.task.strip():
-            pair = original_task_pair(run.task)
+            pair = original_task_pair(run.task, run.language)
             run.contract, run.plan = pair["goal_contract"], pair["initial_plan"]
         return run
 
@@ -292,6 +305,9 @@ class LHRun:
             "checks": [asdict(check) for check in self.checks],
             "verifications": [verification.to_dict() for verification in self.verifications],
             "reviews": self.reviews,
+            "public_review": self.public_review,
+            "passed_candidates": self.passed_candidates,
+            "user_decisions": self.user_decisions,
             "acceptance": self.acceptance,
             "worker_turns": self.worker_turns,
             "stop_reason": self.stop_reason,

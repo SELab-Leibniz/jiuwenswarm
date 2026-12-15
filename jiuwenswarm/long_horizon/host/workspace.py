@@ -87,7 +87,11 @@ def view_root(snapshot: WorkspaceSnapshot) -> Path:
     return Path(_primary_root(snapshot).view_root).resolve(strict=True)
 
 
-_CONTROLLER_METADATA = (".pact", ".pact-io")
+_CONTROLLER_METADATA = frozenset({".pact", ".pact-io"})
+
+
+def _controller_metadata(relative: str) -> bool:
+    return relative.split("/", 1)[0] in _CONTROLLER_METADATA
 
 
 def view_identity(view: Path) -> str:
@@ -99,12 +103,12 @@ def view_identity(view: Path) -> str:
         dirs[:] = sorted(
             name for name in dirs
             if not (Path(base) / name).is_symlink()
-            and not (Path(base) / name).relative_to(view).as_posix().startswith(_CONTROLLER_METADATA)
+            and not _controller_metadata((Path(base) / name).relative_to(view).as_posix())
         )
         for name in sorted([*files, *links]):
             path = Path(base) / name
             rel = path.relative_to(view).as_posix()
-            if rel.startswith(_CONTROLLER_METADATA):
+            if _controller_metadata(rel):
                 continue
             digest.update(rel.encode() + b"\x00")
             if path.is_symlink():

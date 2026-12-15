@@ -1,0 +1,273 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""The full published workflow on a fake provider: public checks, P1, review, acceptance."""
+
+from __future__ import annotations
+
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+from openjiuwen.agent_teams.runtime.background_task_controller import SwarmflowRunHandle
+from openjiuwen.agent_teams.workflow.engine import seam
+from openjiuwen.agent_teams.workflow.engine.loader import load_workflow_source
+from openjiuwen.agent_teams.workflow.engine.seam import use_provider
+
+from jiuwenswarm.long_horizon.flow import public_checks as public_checks_module
+from jiuwenswarm.long_horizon.host.controller import LongHorizonAwareController
+from jiuwenswarm.long_horizon.host.scope import active_scope
+from jiuwenswarm.long_horizon.host.trust import _PUBLISHED_WORKFLOW
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="host checks run through bash")
+
+_HANDOFF_WITH_QUESTION = (
+    'Done.\n<pact-handoff>{"assumptions":[{"requirement_ids":["original-task-complete"],'
+    '"assumption":"Should ok be printed in upper case?","basis":"the task is silent","material":true}]}'
+    "</pact-handoff>\nPACT_REVIEW_READY"
+)
+
+
+class _Session:
+    def __init__(self, provider):
+        self.provider = provider
+
+    async def send(self, prompt, *, schema=None):
+        scope = active_scope()
+        self.provider.session_stages.append(scope.stage)
+        if scope.stage == "reviewer":
+            self.provider.reviews.append(prompt)
+            return self.provider.review_reply(prompt)
+        return None  # clarification / planning degrade
+
+    async def aclose(self):
+        return None
+
+
+class _Provider:
+    def __init__(self, *, coding, review_reply, human_answer=None):
+        self.coding = coding
+        self.review_reply = review_reply
+        self.human_answer = human_answer
+        self.coding_stages = []
+        self.side_stages = []
+        self.session_stages = []
+        self.reviews = []
+        self.human_prompts = []
+        self.phases = []
+
+    async def agent(self, prompt, *, label=None, phase=None, schema=None, options=None):
+        scope = active_scope()
+        if scope.stage == "localization":
+            return None
+        if scope.stage == "manager":
+            self.side_stages.append("manager")
+            return "Check that feature.py prints ok."
+        if scope.stage == "planner":
+            self.side_stages.append("planner")
+            return "not json"
+        self.coding_stages.append(scope.stage)
+        return await self.coding(scope, prompt)
+
+    def agent_session(self, *, label=None, phase=None, instructions=None, options=None):
+        return _Session(self)
+
+    async def human(self, prompt, *, schema=None, label=None, phase=None, options=None):
+        self.human_prompts.append(prompt)
+        return self.human_answer
+
+    def phase(self, title):
+        self.phases.append(title)
+
+    def log(self, message):
+        return None
+
+
+def _handle(tmp_path, *, budget_minutes=30, language="en"):
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    (project / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    build_context = SimpleNamespace(config={"long_horizon": {"human_question_timeout_seconds": 5}},
+                                    project_dir=str(project), team_ws_root=str(tmp_path / "team"),
+                                    session_id="sess-1", language=language)
+    inputs = {"script_path": str(_PUBLISHED_WORKFLOW),
+              "args": json.dumps({"task": "Add feature.py that prints ok", "time_budget_minutes": budget_minutes})}
+    return SwarmflowRunHandle(task_id="t", run_id="run-1", abort_event=None, backend=None,
+                              native=SimpleNamespace(build_context=build_context), inputs=inputs,
+                              session_id="sess-1")
+
+
+@pytest.fixture
+def reviewed_checks(monkeypatch):
+    """Every criterion gets one reviewed check: feature.py exists and prints ok."""
+
+    async def criterion(run, s0, criterion, prompt, deadline):
+        check = SimpleNamespace(command="test \"$(python3 feature.py)\" = ok", rationale="prints ok")
+        return SimpleNamespace(status="ready", checks=[check], reason="ok"), ""
+
+    monkeypatch.setattr(public_checks_module, "_criterion", criterion)
+
+
+async def _run(tmp_path, provider, handle):
+    controller = LongHorizonAwareController()
+    controller.register(handle)
+    token = use_provider(provider)
+    try:
+        loaded = load_workflow_source(str(_PUBLISHED_WORKFLOW))
+        return await loaded.module.run(handle.inputs["args"])
+    finally:
+        seam._provider.reset(token)
+        controller.deregister(handle.run_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["en", "cn"])
+async def test_reviewed_checks_p1_and_a_complete_verdict_accept_the_candidate(tmp_path, reviewed_checks, language):
+    async def coding(scope, prompt):
+        if scope.stage == "p0":
+            (scope.root / "feature.py").write_text("print('draft')\n", encoding="utf-8")
+            return "Draft."
+        (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
+        return "Implemented feature.py.\nPACT_REVIEW_READY"
+
+    def review_reply(prompt):
+        advice = "管理建议" if language == "cn" else "Management advice"
+        assert "# PACT Work Review" in prompt and advice in prompt
+        return 'Looks complete.\n<pact-gaps>\n[]\n</pact-gaps>\n{"verdict": "complete", "reason": "prints ok"}'
+
+    provider = _Provider(coding=coding, review_reply=review_reply)
+    report = await _run(tmp_path, provider, _handle(tmp_path, language=language))
+    assert report["status"] == "accepted", report
+    assert provider.coding_stages == ["p0", "p1"]
+    assert provider.phases == ["P0", "Understand", "Plan", "Public checks", "Implement", "Review", "Deliver"]
+    assert report["acceptance"]["candidate"] == "p1"
+    assert report["public_checks"]["status"] == "passed"
+    assert (tmp_path / "project" / "feature.py").read_text(encoding="utf-8") == "print('ok')\n"
+    assert "manager" in provider.side_stages
+
+
+@pytest.mark.asyncio
+async def test_a_reviewer_that_never_completes_stops_on_no_progress(tmp_path, reviewed_checks):
+    turns = {"n": 0}
+
+    async def coding(scope, prompt):
+        turns["n"] += 1
+        (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
+        (scope.root / f"note{turns['n']}.txt").write_text("x", encoding="utf-8")
+        return "Another attempt.\nPACT_REVIEW_READY"
+
+    def review_reply(prompt):
+        return 'Missing docs.\n<pact-gaps>\n["document the flag"]\n</pact-gaps>\n{"verdict": "continue"}'
+
+    provider = _Provider(coding=coding, review_reply=review_reply)
+    report = await _run(tmp_path, provider, _handle(tmp_path))
+    assert report["status"] == "partial"
+    assert report["stop_reason"] in {"review_no_progress", "review_no_progress_same_gap"}
+    assert provider.coding_stages[:2] == ["p0", "p1"] and provider.coding_stages[2].startswith("r")
+    assert "planner" in provider.side_stages
+
+
+@pytest.mark.asyncio
+async def test_open_questions_are_asked_and_the_answer_unblocks_acceptance(tmp_path, reviewed_checks):
+    async def coding(scope, prompt):
+        (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
+        return _HANDOFF_WITH_QUESTION if scope.stage == "p1" else "Draft."
+
+    def review_reply(prompt):
+        return '<pact-gaps>\n[]\n</pact-gaps>\n{"verdict": "complete"}'
+
+    provider = _Provider(coding=coding, review_reply=review_reply, human_answer="Lower case is fine.")
+    report = await _run(tmp_path, provider, _handle(tmp_path))
+    assert provider.human_prompts and "upper case" in provider.human_prompts[0]
+    assert report["status"] == "accepted", report
+    assert report["open_questions"] == []
+
+
+_COMPLETE = '<pact-gaps>\n[]\n</pact-gaps>\n{"verdict": "complete"}'
+_AUDIT_GAPS = ('<pact-coverage-audit>{"verdict":"gaps","checked":[],"gaps":[{"requirement":"usage",'
+               '"expected":"a usage note","observed":"none"}]}</pact-coverage-audit>')
+
+
+def _audited(coding_a1):
+    async def coding(scope, prompt):
+        if scope.stage.startswith("a"):
+            return await coding_a1(scope)
+        (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
+        return "Implemented.\nPACT_REVIEW_READY"
+
+    return coding
+
+
+def _audit_reply(audit_text):
+    def review_reply(prompt):
+        return audit_text if "[SUITE_COVERAGE_AUDIT]" in prompt else _COMPLETE
+
+    return review_reply
+
+
+@pytest.mark.asyncio
+async def test_an_audit_gap_fix_that_is_accepted_replaces_the_accepted_candidate(tmp_path, reviewed_checks):
+    async def fix(scope):
+        (scope.root / "USAGE.md").write_text("python3 feature.py\n", encoding="utf-8")
+        return "Added the usage note.\nPACT_REVIEW_READY"
+
+    provider = _Provider(coding=_audited(fix), review_reply=_audit_reply(_AUDIT_GAPS))
+    report = await _run(tmp_path, provider, _handle(tmp_path, budget_minutes=120))
+    assert report["status"] == "accepted", report
+    assert report["audit"] == "replacement_accepted"
+    assert report["acceptance"]["candidate"] == "a1"
+    assert (tmp_path / "project" / "USAGE.md").exists()
+    assert report["project_state"] == "matches_candidate"
+
+
+@pytest.mark.asyncio
+async def test_an_audit_fix_that_breaks_the_checks_is_rolled_back(tmp_path, reviewed_checks):
+    from jiuwenswarm.long_horizon.flow.report import SUMMARIES
+
+    async def fix(scope):
+        (scope.root / "feature.py").write_text("print('broken')\n", encoding="utf-8")
+        (scope.root / "USAGE.md").write_text("python3 feature.py\n", encoding="utf-8")
+        return "Rewrote feature.py.\nPACT_REVIEW_READY"
+
+    provider = _Provider(coding=_audited(fix), review_reply=_audit_reply(_AUDIT_GAPS))
+    report = await _run(tmp_path, provider, _handle(tmp_path, budget_minutes=120))
+    assert report["status"] == "accepted", report
+    assert report["audit"] == "fallback_retained"
+    assert report["acceptance"]["candidate"] == "p1"
+    assert report["summary"] == SUMMARIES["en"]["audit_fallback"]
+    assert (tmp_path / "project" / "feature.py").read_text(encoding="utf-8") == "print('ok')\n"
+    assert not (tmp_path / "project" / "USAGE.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_audit_keeps_the_accepted_candidate_as_inconclusive(tmp_path, reviewed_checks):
+    async def fix(scope):  # pragma: no cover - an unusable audit never asks for a fix
+        raise AssertionError("no fix expected")
+
+    provider = _Provider(coding=_audited(fix), review_reply=_audit_reply(""))
+    report = await _run(tmp_path, provider, _handle(tmp_path, budget_minutes=120))
+    assert report["status"] == "accepted", report
+    assert report["audit"] == "audit_inconclusive"
+    assert report["acceptance"]["candidate"] == "p1"
+
+
+@pytest.mark.asyncio
+async def test_an_external_edit_after_acceptance_is_reported_not_rolled_back(tmp_path, reviewed_checks):
+    project = tmp_path / "project"
+
+    def review_reply(prompt):
+        if "[SUITE_COVERAGE_AUDIT]" in prompt:
+            (project / "notes.txt").write_text("edited by the user\n", encoding="utf-8")
+            return _AUDIT_GAPS
+        return _COMPLETE
+
+    async def coding(scope, prompt):
+        (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
+        return "Implemented.\nPACT_REVIEW_READY"
+
+    provider = _Provider(coding=coding, review_reply=review_reply)
+    report = await _run(tmp_path, provider, _handle(tmp_path, budget_minutes=120))
+    assert report["status"] == "accepted", report
+    assert report["audit"] == "audit_inconclusive"
+    assert report["project_state"] == "changed_outside_run"
+    assert report["external_changes"]
+    assert (project / "notes.txt").exists()

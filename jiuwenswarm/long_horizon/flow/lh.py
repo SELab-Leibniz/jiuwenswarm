@@ -30,6 +30,9 @@ import logging
 from typing import Any
 
 from jiuwenswarm.long_horizon.flow.implement import CodingOutcome, implement_p0, save_failure_scene
+from jiuwenswarm.long_horizon.flow.loop import LoopOutcome, audit_triggered, early_audit, implement_p1, review_loop
+from jiuwenswarm.long_horizon.flow.public_checks import PublicChecks, adopt_checks, verify
+from jiuwenswarm.long_horizon.flow.public_checks import public_checks as _public_checks
 from jiuwenswarm.long_horizon.flow.report import build_report, early_report, summary_text
 from jiuwenswarm.long_horizon.flow.run import LHRun, start_run
 from jiuwenswarm.long_horizon.flow.understand import Understanding, plan, understand
@@ -71,13 +74,68 @@ async def freeze(run: LHRun) -> Candidate:
     return s0
 
 
-async def deliver(run: LHRun, outcome: CodingOutcome | None = None) -> dict[str, Any]:
-    """Return the run result for the current state (no acceptance yet in this stage set)."""
+async def public_checks(run: LHRun, s0: Candidate) -> PublicChecks:
+    """Generate and independently review public checks; adopt them when P1 may use them."""
+    result = await _public_checks(run, s0)
+    if result.complete or not run.ctx.config.require_complete_public_review:
+        adopt_checks(run, result)
+    return result
+
+
+def may_implement(run: LHRun, checks: PublicChecks) -> bool:
+    """LH all-or-nothing rule (configurable): P1 needs a complete public review."""
+    return checks.complete or not run.ctx.config.require_complete_public_review
+
+
+async def _check_drift(run: LHRun) -> None:
+    """Record whether the live project still equals the latest saved candidate."""
+    latest = run.latest
+    if latest is None or run.workspace is None:
+        return
+    try:
+        run.project_drift = not await run.ws.project_matches(latest)
+    except OSError:
+        run.project_drift = True
+
+
+async def deliver_partial(run: LHRun, p0: CodingOutcome, checks: PublicChecks) -> dict[str, Any]:
+    """Incomplete public review: keep P0 and report the reviewed checks' results on it."""
+    adopt_checks(run, checks)
+    if p0.candidate is not None and run.checks:
+        await verify(run, p0.candidate, label="p0-partial")
+    await _check_drift(run)
+    return build_report(run, status="partial", summary=summary_text(run, "review_incomplete"),
+                        stop_reason="public_review_incomplete")
+
+
+async def review(run: LHRun, p1: CodingOutcome) -> LoopOutcome:
+    """The review loop, then the early coverage audit of an accepted candidate."""
+    outcome = await review_loop(run, p1)
+    if outcome.accepted and outcome.candidate is not None and audit_triggered(run):
+        run.audit_status = await early_audit(run, run.latest or outcome.candidate)
+    return outcome
+
+
+async def deliver(run: LHRun, outcome: CodingOutcome | LoopOutcome | None = None) -> dict[str, Any]:
+    """Return the run result for the current state."""
+    await _check_drift(run)
     if run.acceptance and run.acceptance.get("accepted"):
-        return build_report(run, status="accepted", summary=summary_text(run, "accepted"),
-                            stop_reason=run.stop_reason or "accepted")
-    stage = outcome.stage if outcome is not None else (run.latest.name if run.latest else "s0")
-    status = outcome.status if outcome is not None else "completed"
+        if run.acceptance.get("restore_conflict"):
+            # The live project is no longer the accepted candidate: do not report it as accepted.
+            return build_report(run, status="partial", stop_reason="audit_restore_conflict",
+                                summary=summary_text(run, "restore_conflict", candidate=run.acceptance.get("candidate")))
+        summary = summary_text(run, "audit_fallback" if run.audit_status == "fallback_retained" else "accepted")
+        return build_report(run, status="accepted", summary=summary, stop_reason="accepted")
+    latest = run.latest
+    stage = latest.name if latest is not None else "s0"
+    if isinstance(outcome, LoopOutcome):
+        return build_report(run, status="partial",
+                            summary=summary_text(run, "not_accepted", stage=stage, reason=outcome.stop_reason),
+                            stop_reason=outcome.stop_reason)
+    if isinstance(outcome, CodingOutcome):
+        stage, status = outcome.stage, outcome.status
+    else:
+        status = "completed"
     return build_report(run, status="partial", summary=summary_text(run, "partial", stage=stage, status=status),
                         stop_reason=run.stop_reason or "not_accepted")
 
@@ -104,7 +162,14 @@ async def deliver_failure(run: LHRun, exc: BaseException) -> dict[str, Any]:
 
 
 __all__ = [
+    "LoopOutcome",
+    "PublicChecks",
     "RECOVERABLE",
+    "deliver_partial",
+    "implement_p1",
+    "may_implement",
+    "public_checks",
+    "review",
     "Understanding",
     "plan",
     "understand",

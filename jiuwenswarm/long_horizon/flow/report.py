@@ -39,6 +39,16 @@ SUMMARIES = {
         "partial": ("The project holds candidate {stage!r} (worker status: {status}). It was not independently "
                     "accepted; review the changed files and the worker summary."),
         "stopped": "The run stopped early. The project keeps the changes made so far; nothing was rolled back.",
+        "review_incomplete": ("The independent public-check review did not cover every acceptance criterion, so the "
+                              "planned implementation (P1) did not start. The project holds the P0 draft; the "
+                              "reviewed checks and their results on P0 are listed."),
+        "not_accepted": ("The project holds candidate {stage!r}, which was not accepted (stop reason: {reason}). "
+                         "Review the changed files, the public check results and the latest review."),
+        "audit_fallback": ("The candidate was accepted; a later coverage-audit repair was not accepted, so the "
+                           "project was returned to the accepted candidate."),
+        "restore_conflict": ("Candidate {candidate!r} was accepted, but the project changed outside this run during "
+                             "the coverage audit, so it could not be returned to the accepted candidate. Check the "
+                             "project state before relying on it."),
     },
     "cn": {
         "resume": ("该长程编码运行被暂停或重新启动过。本版本不支持接着执行被中断的运行：项目保留目前已做的修改，"
@@ -47,6 +57,11 @@ SUMMARIES = {
         "accepted": "交付的候选已通过独立验收。",
         "partial": "项目当前为候选 {stage!r}（Worker 状态：{status}），尚未通过独立验收；请查看改动文件和 Worker 总结。",
         "stopped": "运行提前结束。项目保留目前已做的修改，没有回滚。",
+        "review_incomplete": ("公开检查的独立复审没有覆盖全部验收标准，因此没有启动按计划的实现（P1）。项目当前为 P0 草稿；"
+                              "已列出复审通过的检查及其在 P0 上的结果。"),
+        "not_accepted": "项目当前为候选 {stage!r}，未通过验收（停止原因：{reason}）。请查看改动文件、公开检查结果和最近一次评审。",
+        "audit_fallback": "候选已通过验收；之后的覆盖审计修复未通过验收，项目已恢复到已验收的候选。",
+        "restore_conflict": "候选 {candidate!r} 已通过验收，但覆盖审计期间项目在本次运行之外被修改，无法恢复到已验收的候选。使用前请先检查项目状态。",
     },
 }
 
@@ -79,6 +94,14 @@ def _public_checks(run: LHRun) -> dict[str, Any]:
     }
 
 
+def _project_state(run: LHRun) -> str:
+    if run.scene_unsaved:
+        return "unknown_unsaved_changes"
+    if run.project_drift or (run.acceptance or {}).get("restore_conflict"):
+        return "changed_outside_run"
+    return "matches_candidate"
+
+
 def build_report(run: LHRun, *, status: str, summary: str, stop_reason: str | None = None,
                  error: str | None = None) -> dict[str, Any]:
     """Assemble the result dict and persist the run record."""
@@ -91,8 +114,9 @@ def build_report(run: LHRun, *, status: str, summary: str, stop_reason: str | No
         "stop_reason": run.stop_reason,
         "candidate": None if latest is None else {"name": latest.name, "tree": latest.tree},
         "changed_files": _changes(run),
-        "project_state": "unknown_unsaved_changes" if run.scene_unsaved else "matches_candidate",
+        "project_state": _project_state(run),
         "acceptance": run.acceptance or {"accepted": False},
+        "audit": run.audit_status,
         "public_checks": _public_checks(run),
         "open_questions": [
             {"assumption": item.get("assumption"), "basis": item.get("basis")} for item in run.material_questions

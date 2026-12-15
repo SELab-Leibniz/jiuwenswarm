@@ -74,16 +74,24 @@ def validate_pair(value: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def original_task_pair(original_task: str) -> dict[str, Any]:
+_FALLBACK_TEXT = {
+    "en": ("Fulfil every requirement of the authoritative original task.",
+           "Complete the authoritative original task.",
+           "Run supplied public checks and independently verify every original requirement."),
+    "cn": ("满足权威原始任务的每一项要求。",
+           "完成权威的原始任务。",
+           "运行提供的公开检查，并独立验证每一项原始需求。"),
+}
+
+
+def original_task_pair(original_task: str, language: str = "en") -> dict[str, Any]:
     """A lossless authority fallback, not invented requirements or task answers."""
+    criterion, objective, intent = _FALLBACK_TEXT["cn" if language == "cn" else "en"]
     return validate_pair({
         "goal_contract": {
             "schema": "pact-runtime/goal-contract/v1",
             "goal": original_task,
-            "acceptance_criteria": [{
-                "id": ORIGINAL_TASK_CRITERION,
-                "text": "Fulfil every requirement of the authoritative original task.",
-            }],
+            "acceptance_criteria": [{"id": ORIGINAL_TASK_CRITERION, "text": criterion}],
             "non_goals": [],
         },
         "initial_plan": {
@@ -91,12 +99,10 @@ def original_task_pair(original_task: str) -> dict[str, Any]:
             "constraints": [],
             "missions": [{
                 "id": "complete-original-task",
-                "objective": "Complete the authoritative original task.",
+                "objective": objective,
                 "target_ac_ids": [ORIGINAL_TASK_CRITERION],
                 "dependencies": [],
-                "verification_intent": (
-                    "Run supplied public checks and independently verify every original requirement."
-                ),
+                "verification_intent": intent,
             }],
         },
     })

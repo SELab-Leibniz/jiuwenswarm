@@ -105,12 +105,17 @@ def memory_from_config(settings: Mapping[str, Any]) -> CommandMemory | None:
     return CommandMemory(argv, Path(receipt).expanduser())
 
 
-async def recall(memory: CommandMemory | None, snapshot_root: str, task: str) -> dict[str, str]:
+async def recall(memory: CommandMemory | None, snapshot_root: str, task: str, *,
+                 remaining_seconds: float | None = None) -> dict[str, str]:
     """LH recall semantics: ``available`` / ``unavailable`` / ``degraded`` / ``disabled``."""
     if memory is None:
         return {"status": "disabled", "text": ""}
+    limit = RECALL_TIMEOUT_SECONDS if remaining_seconds is None else min(RECALL_TIMEOUT_SECONDS, remaining_seconds)
+    if limit <= 0:
+        return {"status": "degraded", "text": "", "reason": "phase_deadline"}
     try:
-        text = await asyncio.wait_for(memory(snapshot_root, task), RECALL_TIMEOUT_SECONDS)
+        async with asyncio.timeout(limit):
+            text = await memory(snapshot_root, task)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - recall is an optional hint

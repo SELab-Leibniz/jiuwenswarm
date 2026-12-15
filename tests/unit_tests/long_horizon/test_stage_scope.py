@@ -185,3 +185,42 @@ def test_policy_none_without_schema_keeps_no_tool(tmp_path):
 def test_scoped_policies_are_path_scoped(tmp_path, policy):
     assert _scope(tmp_path, policy).path_scoped
     assert not _scope(tmp_path, POLICY_FULL).path_scoped
+
+
+@pytest.mark.asyncio
+async def test_real_file_tools_produce_evidence_the_lh_checks_accept(tmp_path):
+    """Real read_file / grep output -> StageScopeRail events -> LH investigation evidence."""
+    from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperationCard
+    from openjiuwen.core.sys_operation.sys_operation import SysOperation
+    from openjiuwen.harness.tools import filesystem
+
+    from jiuwenswarm.long_horizon.clarification.event_evidence import investigation_tool_calls
+    from jiuwenswarm.long_horizon.host.workspace import RunWorkspace
+
+    project = tmp_path / "project"
+    (project / "pkg").mkdir(parents=True)
+    (project / "pkg" / "core.py").write_text("def parse(text):\n    return text.split(',')\n", encoding="utf-8")
+    workspace = RunWorkspace(project, tmp_path / "artifacts")
+    s0 = await workspace.freeze_s0()
+    view = workspace.s0_view()
+    scope = _scope(view)
+    scope.record.begin_turn()
+    rail = StageScopeRail(scope, build_attempt=1)
+    operation = SysOperation(SysOperationCard(id="lh-evidence-test", mode=OperationMode.LOCAL,
+                                              work_config=LocalWorkConfig()))
+
+    async def call(tool, call_id, arguments):
+        output = await tool.invoke(arguments)
+        ctx = _tool_ctx(tool.card.name, arguments, call_id=call_id, result=output)
+        ctx.inputs.tool_msg = ToolMessage(content=tool.render_for_llm(output), tool_call_id=call_id)
+        await rail.before_tool_call(ctx)
+        assert "_skip_tool" not in ctx.extra
+        await rail.after_tool_call(ctx)
+
+    await call(filesystem.GrepTool(operation, language="en"), "g1", {"pattern": "split", "path": str(view)})
+    await call(filesystem.ReadFileTool(operation, language="en"), "r1", {"file_path": str(view / "pkg" / "core.py")})
+    calls = investigation_tool_calls(scope.record.events(turn=1), s0.snapshot)
+    by_name = {row.name: row for row in calls}
+    assert by_name["grep"].successful and by_name["grep"].query == "split"
+    assert by_name["read_file"].successful
+    assert by_name["read_file"].path.endswith("pkg/core.py")

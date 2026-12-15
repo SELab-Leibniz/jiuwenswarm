@@ -190,12 +190,19 @@ class SwarmflowWorker:
         await self._evict()
         return result
 
-    async def aclose(self) -> None:
-        """Close every session this worker opened (idempotent)."""
+    async def aclose(self, *, wait_seconds: float = 30.0) -> None:
+        """Close every session this worker opened (idempotent).
+
+        Also waits (bounded) for avatar closes started in the background when a
+        turn was cancelled, so a phase does not move on with avatars running.
+        """
         leases = list(self._sessions.values())
         self._sessions.clear()
         for lease in leases:
             await self._close(lease)
+        pending = [task for task in self._closing if not task.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=wait_seconds)
 
     # ------------------------------------------------------------------
     # helpers

@@ -129,7 +129,7 @@ def _write_json(path: Path, payload: Any) -> None:
 
 async def localize(view_root: Path, task: str, investigate: Investigate, *, output: Path,
                    s0_identity: str, passthrough: tuple[type[BaseException], ...] = (),
-                   language: str = "en") -> dict[str, Any]:
+                   language: str = "en", remaining_seconds: float | None = None) -> dict[str, Any]:
     """Run the graph search and return the LH localization record.
 
     Args:
@@ -141,6 +141,7 @@ async def localize(view_root: Path, task: str, investigate: Investigate, *, outp
         passthrough: Exception types that end the search instead of falling
             back to the deterministic graph result (budget stops, integrity).
         language: Prompt language (``cn`` / ``en``).
+        remaining_seconds: Time left in the phase; bounds the graph build.
 
     Returns:
         ``{"status", "mode", "reason", "text", "locations", ...}``; ``status``
@@ -161,7 +162,11 @@ async def localize(view_root: Path, task: str, investigate: Investigate, *, outp
     query_count, model_calls, relationship_count = 0, 0, 0
     try:
         try:
-            graph = await asyncio.wait_for(asyncio.to_thread(RepositoryGraph, root, stop=stop), BUILD_TIMEOUT_SECONDS)
+            build_limit = BUILD_TIMEOUT_SECONDS if remaining_seconds is None else min(
+                BUILD_TIMEOUT_SECONDS, remaining_seconds)
+            if build_limit <= 0:
+                raise TimeoutError("no time left to build the repository graph")
+            graph = await asyncio.wait_for(asyncio.to_thread(RepositoryGraph, root, stop=stop), build_limit)
         finally:
             stop.set()
         trace.append({"event": "graph-built", "s0_view_identity": s0_identity, **graph.summary()})

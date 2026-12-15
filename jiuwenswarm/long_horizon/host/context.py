@@ -40,7 +40,9 @@ class LongHorizonConfig:
         default_time_budget_minutes: Wall-clock budget when ``args`` gives none.
         human_question_timeout_seconds: How long a blocking clarification
             question waits for the user before default assumptions apply.
-        memgraph: Raw MemGraph client settings (``enabled``, ``base_url`` ...).
+        memgraph: Memory recall command settings (``command``, ``receipt``).
+        require_complete_public_review: LH all-or-nothing rule: without a
+            reviewed public check for every criterion, P1 does not start.
     """
 
     enabled: bool = True
@@ -48,6 +50,7 @@ class LongHorizonConfig:
     default_time_budget_minutes: float | None = _DEFAULT_TIME_BUDGET_MINUTES
     human_question_timeout_seconds: float = _DEFAULT_HUMAN_TIMEOUT_SECONDS
     memgraph: Mapping[str, Any] = field(default_factory=dict)
+    require_complete_public_review: bool = True
 
     @classmethod
     def from_mapping(cls, config: Mapping[str, Any] | None) -> "LongHorizonConfig":
@@ -68,6 +71,7 @@ class LongHorizonConfig:
             default_time_budget_minutes=None if budget is None else float(budget),
             human_question_timeout_seconds=float(human_timeout),
             memgraph=dict(memgraph) if isinstance(memgraph, Mapping) else {},
+            require_complete_public_review=section.get("require_complete_public_review", True) is not False,
         )
 
 
