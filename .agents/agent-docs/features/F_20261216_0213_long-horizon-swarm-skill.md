@@ -99,7 +99,7 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 | --- | --- | --- | --- | --- |
 | 2026-12-16 LH 单元与流程测试 | M3/M4 第二轮评审修复提交；macOS，uv 环境；假 SwarmFlow provider，不调用模型 | `uv run pytest -q --no-cov tests/unit_tests/long_horizon` | 通过：84 passed | 真实模型输出、真实 Team Code 会话；公开检查生成与复审、澄清 / 规划成功链（见下） |
 | 2026-12-16 邻近套件回归 | 同上 | `uv run pytest -q --no-cov tests/agents/swarm tests/unit_tests/long_horizon tests/unit_tests/test_builtin_catalog.py tests/unit_tests/resources tests/unit_tests/test_config_template_key_coverage.py tests/unit_tests/test_resource_config.py tests/unit_tests/test_config.py` | 1064 passed，12 failed；12 项在基线 77b7ff1af 上同样失败 | 基线失败：manifest descriptor（`swarm.group_org_lifecycle`）、response_prompt_rail、web_search spec ×2、team_memory_runtime ×7、force_install_preserves_builtin_catalog（`KeyError: 'code'`） |
-| 2026-12-15～16 独立代码评审 | M1 7b0970598、M2 9947019a7、M3/M4 2fec7e95d | 独立评审 Agent 逐里程碑评审 | M1、M2：无阻塞点，建议均已落实；M3/M4：两轮评审共 3 个阻塞点与 8 条建议，均已在后续提交修复，见"实施演进与修订" | — |
+| 2026-12-15～16 独立代码评审 | M1 7b0970598、M2 9947019a7、M3/M4 2fec7e95d | 独立评审 Agent 逐里程碑评审 | M1、M2：无阻塞点，建议均已落实；M3/M4：两轮评审共 3 个阻塞点与 8 条建议，均已在后续提交修复，见"实施演进与修订"；第三轮复审（代码 b5080f986、文档 a43612858）结论"评审通过，无阻塞点" | 评审为静态核对，测试计数沿用本表记录 |
 | — 真实 Team Code 端到端 | 未执行 | — | 未执行 | 需要真实模型与开启 `enable_swarmflow` 的 Team Code 会话 |
 
 ### 可见行为、副作用与证据有效范围
@@ -152,4 +152,4 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 - 最终变化：区分错误发生在修复 Worker 内还是评审 / 检查时，后者先相对最新候选判断漂移，有漂移就不保存为候选、不回滚；`scene_unsaved` 判断前移到候选比较之前，直接报告 `unknown_state`；代码块只接受空语言或 `json`，且整块必须是一个 JSON 对象。另按评审观察，未决问题处理（`human()` 等待与无人值守调用）不再占用验收预留；`audit_error` 摘要改为"项目保持为已验收的候选"。
 - 旧结论的效力：上一节审计错误处理的描述被本节局部替代，以上文"流程"为准。
 - 影响与同步：`flow/loop.py`、`flow/governance.py`、`flow/report.py` 与对应测试；本文档证据表述收窄（公开检查生成 / 复审与澄清 / 规划成功链在流程测试中为桩或降级）。
-- 验证：LH 测试 84 passed。
+- 验证：LH 测试 84 passed；第三轮独立复审结论"评审通过，无阻塞点"，并建议真实 Team Code 冒烟优先贯通澄清 / 规划成功链与公开检查生成 / 复审链。
