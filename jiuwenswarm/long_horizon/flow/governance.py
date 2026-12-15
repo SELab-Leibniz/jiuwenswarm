@@ -111,7 +111,7 @@ _MAX_JSON_STARTS = 512
 
 
 def _ending_json(text: str) -> dict | None:
-    """The JSON object that ends ``text``: bare, or the whole content of a final fenced block."""
+    """The JSON object that ends ``text``: bare, or the whole content of a final ``json`` fenced block."""
     body = (text or "").rstrip()
     if body.endswith("```"):
         inner_end = len(body) - 3
@@ -120,9 +120,13 @@ def _ending_json(text: str) -> dict | None:
             return None
         block = body[opening + 3:inner_end]
         newline = block.find("\n")
-        if newline >= 0 and block[:newline].strip().lower() in ("", "json"):
-            block = block[newline + 1:]
-        body = block.strip()
+        if newline < 0 or block[:newline].strip().lower() not in ("", "json"):
+            return None
+        try:
+            value = json.loads(block[newline + 1:])
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
     if not body.endswith("}"):
         return None
     decoder = json.JSONDecoder()

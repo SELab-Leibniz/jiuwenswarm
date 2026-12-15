@@ -367,3 +367,51 @@ async def test_open_questions_are_asked_after_a_loop_that_never_completes(tmp_pa
     assert provider.human_prompts and "upper case" in provider.human_prompts[0]
     assert report["status"] == "accepted", report
     assert report["open_questions"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_user_edit_then_an_audit_review_error_is_not_rolled_back(tmp_path, reviewed_checks):
+    project = tmp_path / "project"
+
+    def review_reply(prompt):
+        if "[SUITE_COVERAGE_AUDIT]" in prompt:
+            (project / "user.txt").write_text("mine\n", encoding="utf-8")
+            raise RuntimeError("reviewer crashed")
+        return _COMPLETE
+
+    async def coding(scope, prompt):
+        (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
+        return "Implemented.\nPACT_REVIEW_READY"
+
+    provider = _Provider(coding=coding, review_reply=review_reply)
+    report = await _run(tmp_path, provider, _handle(tmp_path, budget_minutes=120))
+    assert report["status"] == "accepted", report
+    assert report["audit"] == "audit_error"
+    assert report["project_state"] == "changed_outside_run"
+    assert "not the accepted candidate" in report["summary"]
+    assert (project / "user.txt").read_text(encoding="utf-8") == "mine\n"
+
+
+@pytest.mark.asyncio
+async def test_an_unsaved_audit_scene_is_kept_and_not_reported_accepted(tmp_path, reviewed_checks, monkeypatch):
+    from jiuwenswarm.long_horizon.host.workspace import RunWorkspace
+
+    save = RunWorkspace.save
+
+    async def save_or_fail(self, name):
+        if "failure" in name:
+            raise OSError("disk full")
+        return await save(self, name)
+
+    monkeypatch.setattr(RunWorkspace, "save", save_or_fail)
+
+    async def fix(scope):
+        (scope.root / "feature.py").write_text("print('half')\n", encoding="utf-8")
+        raise RuntimeError("worker crashed")
+
+    provider = _Provider(coding=_audited(fix), review_reply=_audit_reply(_AUDIT_GAPS))
+    report = await _run(tmp_path, provider, _handle(tmp_path, budget_minutes=120))
+    assert report["status"] == "partial", report
+    assert report["stop_reason"] == "audit_restore_conflict"
+    assert report["project_state"] == "unknown_unsaved_changes"
+    assert (tmp_path / "project" / "feature.py").read_text(encoding="utf-8") == "print('half')\n"

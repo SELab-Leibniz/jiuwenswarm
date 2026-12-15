@@ -28,6 +28,7 @@ from typing import Any, Callable
 from jiuwenswarm.long_horizon.errors import RECOVERABLE
 from jiuwenswarm.long_horizon.flow import prompts as P
 from jiuwenswarm.long_horizon.flow.governance import (
+    acceptance_reserve,
     parse_check_decisions,
     parse_review_decision,
     review_gap_ids,
@@ -115,11 +116,15 @@ def worker_timeout(run: LHRun) -> float | None:
     return remaining
 
 
-def _side_timeout(run: LHRun) -> float | None:
-    remaining = _soft_remaining(run)
+def _side_timeout(run: LHRun, reserve: float = 0.0) -> float | None:
+    remaining = _soft_remaining(run) - reserve
     if remaining <= MIN_TURN_SECONDS:
         return None
     return min(SIDE_CALL_SECONDS, remaining)
+
+
+def _acceptance_reserve(run: LHRun) -> float:
+    return acceptance_reserve(run.windows.total, run.timings)
 
 
 # ----------------------------------------------------------------------
@@ -174,9 +179,9 @@ def _acceptance_input(run: LHRun, candidate: Candidate, verification: Verificati
 # ----------------------------------------------------------------------
 
 async def _side_call(run: LHRun, *, stage: str, prompt: str, root: Any, policy: str, label: str,
-                     phase: str) -> str | None:
-    """One bounded read-only/scratch side call; ``None`` when it could not produce text."""
-    timeout = _side_timeout(run)
+                     phase: str, reserve: float = 0.0) -> str | None:
+    """One bounded read-only/scratch side call that leaves ``reserve`` seconds; ``None`` without text."""
+    timeout = _side_timeout(run, reserve)
     if timeout is None:
         return None
     try:
@@ -444,7 +449,7 @@ async def resolve_questions(run: LHRun) -> str:
     text = await _side_call(run, stage="question-resolution",
                             prompt=P.resolution_prompt(run.task, rows, evidence, run.language),
                             root=run.project_dir, policy=POLICY_READ_ONLY, label="Question resolution",
-                            phase="Review")
+                            phase="Review", reserve=_acceptance_reserve(run))
     resolutions = _parse_resolutions(text, rows)
     gaps = [entry for entry in resolutions if entry["kind"] == "implementation_gap"]
     if gaps:
@@ -496,8 +501,8 @@ def _parse_resolutions(text: str | None, rows: list[dict]) -> list[dict]:
 
 
 async def _ask_user(run: LHRun, rows: list[dict]) -> str | None:
-    """Ask through the native ``human()`` turn (configured timeout, at most half the remaining time)."""
-    share = _soft_remaining(run) / 2
+    """Ask through ``human()``: the configured timeout, at most half the time beyond the acceptance reserve."""
+    share = (_soft_remaining(run) - _acceptance_reserve(run)) / 2
     if share < MIN_TURN_SECONDS / 2:
         return None
     limit = min(run.ctx.config.human_question_timeout_seconds, share)
@@ -709,6 +714,16 @@ def _loop_stop(run: LHRun) -> str | None:
 # early acceptance audit
 # ----------------------------------------------------------------------
 
+async def _project_is_latest(run: LHRun) -> bool:
+    latest = run.latest
+    if latest is None:
+        return True
+    try:
+        return await run.ws.project_matches(latest)
+    except OSError:
+        return False
+
+
 def audit_triggered(run: LHRun) -> bool:
     """LH ``EarlyAuditPolicy``: enough time is left after acceptance."""
     remaining = run.windows.hard_remaining()
@@ -735,6 +750,8 @@ async def early_audit(run: LHRun, accepted: Candidate) -> str:
     fallback_acceptance = dict(run.acceptance or {})
     status = "fallback_retained"
     fix_attempted = False
+    in_fix = False
+    drift = False
     try:
         stalled = 0
         last_gaps: frozenset[str] | None = None
@@ -777,11 +794,13 @@ async def early_audit(run: LHRun, accepted: Candidate) -> str:
                 status = "audit_external_change"
                 break
             fix_attempted = True
+            in_fix = True
             fix = await run_coding_stage(
                 run, stage=f"a{number}", prompt=P.audit_fix_prompt(
                     run.task, gaps, run.brief or "", _check_rows(run),
                     json.dumps(_verification_value(verification), ensure_ascii=False)[:8000], run.language),
                 phase="Review", label=f"Audit fix {number}", timeout=worker_timeout(run))
+            in_fix = False
             if fix.status != "completed" or fix.candidate is None:
                 break
             fixed = await verify(run, fix.candidate, label=fix.candidate.name)
@@ -798,13 +817,22 @@ async def early_audit(run: LHRun, accepted: Candidate) -> str:
         # Pause, stop and cancellation propagate; other failures keep the accepted candidate.
         run.note(f"audit stopped by an error: {type(exc).__name__}")
         status = "audit_error"
-        await save_failure_scene(run, "audit")
+        if in_fix:
+            # Only the fix worker edits the project: keep its partial scene as the run's own.
+            await save_failure_scene(run, "audit")
+        else:
+            # Reviews and checks never edit the project, so any difference from the
+            # latest candidate came from outside the run and must not be rolled back.
+            drift = not await _project_is_latest(run)
+            if drift:
+                run.external_changes.append({"during": "audit", "expected_candidate": run.latest.name})
     run.acceptance = fallback_acceptance
     latest = run.latest
-    if latest is not None and latest.tree != fallback.tree:
-        if run.scene_unsaved:
-            run.acceptance = {**fallback_acceptance, "restore_conflict": "unknown_state"}
-        elif status == "audit_external_change":
+    if run.scene_unsaved:
+        # Unknown project state: never restore over it, never report it as accepted.
+        run.acceptance = {**fallback_acceptance, "restore_conflict": "unknown_state"}
+    elif latest is not None and latest.tree != fallback.tree:
+        if drift or status == "audit_external_change":
             run.acceptance = {**fallback_acceptance, "restore_conflict": "changed_outside_run"}
         else:
             outcome = await run.ws.restore(fallback)

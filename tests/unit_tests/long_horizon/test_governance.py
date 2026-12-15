@@ -24,6 +24,7 @@ def test_review_decision_reads_only_the_final_decision():
     assert parse_review_decision('All good.\n{"verdict": "complete", "reason": "ok"}').verdict == "complete"
     fenced = parse_review_decision('Done.\n```json\n{"verdict": "continue"}\n```')
     assert (fenced.verdict, fenced.source) == ("continue", "json")
+    assert parse_review_decision('Done.\n```\n{"verdict": "failed"}\n```').verdict == "failed"
     nested = parse_review_decision('{"verdict": "complete", "evidence": {"checks": {"a": 1}}}')
     assert (nested.verdict, nested.source) == ("complete", "json")
     assert parse_review_decision("Looks right.\nPACT_COMPLETE").source == "marker"
@@ -41,6 +42,8 @@ def test_review_decision_reads_only_the_final_decision():
     '```json\n{"verdict": "complete"}\n```\nPACT_FAILED',
     'Example:\n```json\n{"verdict": "complete"}\n```\nBut tests still fail.',
     '{"verdict": "done"}',
+    'Snippet:\n```python\nx = {"verdict": "complete"}\n```',
+    'Snippet:\n```json\nresult = {"verdict": "complete"}\n```',
 ])
 def test_contradictory_or_non_final_decisions_need_a_repair(reply):
     decision = parse_review_decision(reply)
