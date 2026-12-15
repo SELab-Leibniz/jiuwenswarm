@@ -1,0 +1,146 @@
+---
+id: F_20261216_0213_long-horizon-swarm-skill
+title: Long Horizon Coding 内置 SwarmFlow 技能接入
+type: F
+author: jaspergu
+author_email: jaspergu62@gmail.com
+modules: [team-agent, builtin-skills]
+files:
+  - jiuwenswarm/long_horizon
+  - jiuwenswarm/agents/swarm/providers/long_horizon_rails.py
+  - jiuwenswarm/agents/swarm/registry.py
+  - jiuwenswarm/agents/swarm/config_specs.py
+  - jiuwenswarm/agents/harness/team/team_manager.py
+  - jiuwenswarm/resources/agent/workspace/skills/workswarm-builtin/references/capabilities/long-horizon-coding
+  - jiuwenswarm/resources/agent/workspace/skills/workswarm-builtin/SKILL.md
+  - jiuwenswarm/resources/agent/workspace/skills/workswarm-builtin/references/catalog.md
+  - jiuwenswarm/resources/agent/workspace/skills/workswarm-builtin/legacy_versions.json
+  - jiuwenswarm/resources/config.yaml
+  - pyproject.toml
+  - uv.lock
+  - tests/unit_tests/long_horizon
+designs: []
+design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外与独立评审 Agent 迭代至无阻塞点，未登记为仓内 D 资产；本记录引用其结论并归档实际实现。
+---
+
+# Long Horizon Coding 内置 SwarmFlow 技能接入实施与决策归档
+
+## 关联依据
+
+- 设计：仓外方案稿 `long-horizon-swarmflow-native-design.md` v3（2026-12-15，独立评审结论"无阻塞点"）。用户确认的方向：评测入口改为指定启动某个 swarm skill，不严格复现 LH，优先集成；Worker 一步到位走 SwarmFlow 原生 `agent()` / `agent_session()`；上游 agent-core 有修改渠道。
+- 参考实现：LH research 分支 c7a6938（`lh/`、`pact_core/`）。整文件移植的模块在文件头注明来源与改动。
+- spec：未新增，原因见"已知遗留"。
+- 日期：2026-12-16。
+- 实际实施范围：内置能力 `long-horizon-coding`（Leader 通过 `swarmflow` 启动发布版 `workflow.py`），`jiuwenswarm.long_horizon` 宿主层与流程层，阶段约束 rail，Team 会话控制器接入，`long_horizon` 配置段。未落地：中断续跑、评测入口适配、真实 Team Code 端到端验证。
+
+## 决策归属与关系
+
+本次为新决定，不替代已有记录。复用 [F_20261030_2018_teammate-swarmflow-adaptation](F_20261030_2018_teammate-swarmflow-adaptation.md) 已接入的 SwarmFlow 工具与引擎，不改变其结论；Team 会话的 `BackgroundTaskController` 换成子类，其余 SwarmFlow 运行的暂停、恢复、停止行为不变。
+
+## 上下文与跨边界影响
+
+调用链（已由单元测试按真实 loader 与控制器证实，真实模型调用待验证）：
+
+1. Leader 读取内置技能 `SKILL.md`，调用 `swarmflow(script_path=<发布版 workflow.py>, args={"task", "time_budget_minutes"?, "notes"?})`。
+2. SwarmFlow 在运行任务内同步调用 `controller.register(handle)`。`LongHorizonAwareController` 仅当脚本摘要与发布版一致（或开发开关 `trust_unpublished_scripts`）时，按 `run_id` 绑定 `LHRunContext`：项目目录、团队工作区、配置、截止时间、运行语言、宿主锁。普通 SwarmFlow 运行不绑定。
+3. 脚本 `run(args)` 只编排 `jiuwenswarm.long_horizon.flow.lh` 的阶段；`lh.start` 在未绑定时报错，未发布的副本无法触达宿主层。
+4. 每个阶段通过 SwarmFlow facade（`agent()` / `agent_session()` / `human()` / `phase()`）创建原生 Worker；`TeamWorkerBackend` 从 teammate 规格派生 Worker，保留原有 rails。
+5. 阶段约束：`stage_scope()` 写入 ContextVar；Code 能力 rails 首位的 `swarm.long_horizon_stage_scope` provider 在派生的 build context 上把 `project_dir` / `trusted_dirs` 改到阶段根，并挂 `StageScopeRail`（工具保留表、路径约束、在权限审批之前拒绝、记录 `chat.tool_call` / `chat.tool_result` 证据）。无活动阶段时 provider 返回 `None`，其他运行不挂该 rail。
+6. 结果：脚本返回 `jiuwenswarm/long-horizon-result/v1` 字典给 Leader；详细记录、S0、候选快照和 scratch 副本放在 `<team_ws_root>/long-horizon/<run_id>/`。
+
+## 实际实现与开发决策
+
+### 入口与信任
+
+- 内置能力 `long-horizon-coding`（`kind: swarm-skill`）登记到 workswarm-builtin 目录；Leader 只负责启动和转述结果。
+- 宿主只信任发布版脚本（摘要校验）。why：脚本可被复制修改，宿主层能改写项目和执行命令，不能对任意脚本开放。
+- 中断后再次进入（SwarmFlow resume / relaunch）直接返回 `resume_unsupported`，保留已做修改、不回滚。why-not 续跑：LH 的 NativeStageRunner 阶段缓存与续跑依赖其持久化账本，集成优先，留待评测闭环后决定。
+
+### 宿主层（`long_horizon/host/`）
+
+- `RunWorkspace`：冻结 S0（遵循 `.gitignore`，新增依赖 `pathspec`）并提供只读视图；每个编码阶段结束保存候选快照；检查、Manager、Reviewer 在候选的一次性 scratch 副本上运行；只有当项目仍等于最新候选时才允许恢复。依赖目录（如 `node_modules`、`.venv`）在 scratch 中以符号链接指向真实项目。
+- `SwarmflowWorker`：替代 LH `JiuwenWorker.run`，每次调用打开 `ScopedSession`，附加 LH 输出 schema 提示，映射 LH 续会话错误码，写 `metadata.json` / `terminal-result.json` 回执；关闭时等待后台 close。
+- 阶段策略：`full`（编码阶段，live 项目）、`read_only`（调查）、`review`（scratch 上可执行）、`none`（纯合成；三个合成阶段 clarification-selector / pact-goal-contract / pact-initial-plan 不给工具）。
+- 检查由宿主执行（Leader 的 shell 或沙箱；沙箱不可用时不回退到宿主），按 (候选树, 检查定义摘要) 缓存；异常后不重跑。
+
+### 流程（`long_horizon/flow/`）
+
+阶段顺序：P0 → Understand → Plan → Public checks →（公开检查不完整且要求完整时交付 P0）→ Implement（P1）→ Review → Deliver。
+
+- P0：live 项目上的首个实现草稿；草稿未改动项目时补一次复查草稿。
+- Understand / Plan：LH clarification 包在 S0 视图上澄清；记忆召回与代码定位受剩余时间约束，失败降级为空；Goal Contract / Initial Plan 不合法时回退为无损的"原始任务"契约。
+- Public checks：每条验收标准由独立的 clarification model 生成并复审公开检查（4 条 lane 并发，截止 `max(规划截止, min(start + T/2, S))`）。LH all-or-nothing 规则默认保留，可用 `require_complete_public_review: false` 关闭。
+- Implement / Review：P1 在 P0 之上实现；之后 Planner → Worker 返工，Manager 建议 + 独立 Reviewer 会话评审；评审解析检查提议与 admit / suspend 决定。
+- 验收：重跑全部活跃检查且通过、有 handoff、verdict 为 complete、没有未决的实质性问题。只认回复结尾的决定：以 JSON 对象结束（可在最后的代码块中），可再跟一行 `PACT_COMPLETE` / `PACT_FAILED`；正文中更早的 JSON 不算，标记与紧邻 JSON 冲突或缺少最终决定时，同一会话做一次格式修复，修复回复单独落盘。
+- 未决问题：Reviewer 判 complete 但仍有问题时立即处理；循环结束仍未验收时再处理一次后重试验收（LH 最终验收）。先经 `human()` 问用户（等待不超过配置值与剩余时间的一半），无答复走 LH 无人值守策略（只读分类：实现缺口回到 Worker，其余记为标注"非用户决定"的保守假设）。
+- 治理：沿用 LH 常量。时间准入（Worker：S − now > W + A；验收：≥ A），诊断 / 验收熔断 64 / 32，同输入 2 次，连续 3 轮无进展停止（诊断只暂停），失败检查数下降视为进展并重开熔断。
+- 提前覆盖审计（剩余 > 0.40T 且 ≥ 2700 s）：只认结构化 clean 报告；缺口修复须通过检查和全新验收才替换已验收候选，否则恢复已验收候选。修复前发现项目被外部修改则停止审计（`audit_external_change`），不把用户修改并入修复、也不回滚；审计中的普通错误或预算耗尽先保存现场再恢复已验收候选（`audit_error`）；暂停、停止、取消照常传播，不回滚；审计不可用记 `audit_inconclusive`。
+- 交付：结果含 `status`（accepted / partial / blocked / stopped / resume_unsupported）、`summary`、`changed_files`、`public_checks`、`acceptance`、`audit`、`open_questions`、`assumptions`、`project_state`、`artifacts_dir`。交付时核对 live 项目是否仍等于最新候选（否则 `changed_outside_run`，摘要说明已验收的是保存的候选而不是当前项目）；项目里留有未验收的审计修复却无法恢复时不报 accepted（partial + `audit_restore_conflict`）。
+
+### 配置与语言
+
+- `long_horizon` 配置段：`enabled`、`trust_unpublished_scripts`、`default_time_budget_minutes`（默认 120）、`human_question_timeout_seconds`（默认 600）、`require_complete_public_review`（默认 true）、`memgraph`（`command` + `receipt`，默认关闭）。
+- 运行语言优先取运行时语言 provider，否则取 Leader build context 的语言。流程层的模型可见提示词与结果摘要均提供 cn / en；移植的 clarification 包提示词保持 LH 原文英文（见遗留）。
+
+## 与设计的偏差
+
+相对 LH 参考实现的简化（方案 v3 已接受"集成优先、不严格复现"）：
+
+- 不实现 NativeStageRunner 阶段缓存与中断续跑（返回 `resume_unsupported`）。
+- 公开检查改为每条标准一次有界并发生成与复审，不做 LH 的 lane 调度、持久化 criterion 缓存与 hosted watchdog。
+- 不实现部分评审反馈的作者补写轮、用户 supplied verify command、结构化检查、检查定义文件 pinning（`files` 字段仅提示）、public reference helper 与收据。
+- 审计修复轮不经过 Planner；审计 clean 但候选已变化时需再次验收。
+
+实现中新增、方案未细化的决定：`require_complete_public_review` 配置开关；交付时的 live 项目漂移检测与 `project_state`；审计恢复冲突降级为 partial；`audit_inconclusive` / `audit_external_change` / `audit_error` 状态；检查定义文件不做 pinning，提示词据实说明 `files` 仅作说明，并要求 Reviewer 核对检查调用的测试文件相对 S0 的改动。
+
+## 实际执行与证据
+
+| 执行日期 / 验证范围 | 实现版本与环境 | 命令 / 复现步骤 / 记录链接 | 实际结果 | 未覆盖项 / 失败原因 |
+| --- | --- | --- | --- | --- |
+| 2026-12-16 LH 单元与流程测试 | M3/M4 评审修复提交；macOS，uv 环境；假 SwarmFlow provider，不调用模型 | `uv run pytest -q --no-cov tests/unit_tests/long_horizon` | 通过：80 passed | 真实模型输出、真实 Team Code 会话 |
+| 2026-12-16 邻近套件回归 | 同上 | `uv run pytest -q --no-cov tests/agents/swarm tests/unit_tests/long_horizon tests/unit_tests/test_builtin_catalog.py tests/unit_tests/resources tests/unit_tests/test_config_template_key_coverage.py tests/unit_tests/test_resource_config.py tests/unit_tests/test_config.py` | 1060 passed，12 failed；12 项在基线 77b7ff1af 上同样失败 | 基线失败：manifest descriptor（`swarm.group_org_lifecycle`）、response_prompt_rail、web_search spec ×2、team_memory_runtime ×7、force_install_preserves_builtin_catalog（`KeyError: 'code'`） |
+| 2026-12-15～16 独立代码评审 | M1 7b0970598、M2 9947019a7、M3/M4 2fec7e95d | 独立评审 Agent 逐里程碑评审 | M1、M2：无阻塞点，建议均已落实；M3/M4：2 个阻塞点（验收结论误解析、审计回滚可能覆盖用户修改）与 5 条建议已在后续提交修复，复审结果见"实施演进与修订" | — |
+| — 真实 Team Code 端到端 | 未执行 | — | 未执行 | 需要真实模型与开启 `enable_swarmflow` 的 Team Code 会话 |
+
+### 可见行为、副作用与证据有效范围
+
+流程测试经 SwarmFlow 真实 loader（`load_workflow_source`）加载发布版 `workflow.py`，经真实 `LongHorizonAwareController` 做摘要校验与绑定，在临时目录上使用真实 `RunWorkspace` 快照、scratch、恢复，并由 bash 实际执行公开检查；只有 `agent()` / `agent_session()` / `human()` 是假 provider。覆盖：验收（en / cn）、Manager 使用自己的 scratch 路径、缺失结论的同会话修复及落盘、无进展停止、`human()` 答复解除未决问题（循环内与循环结束后）、审计缺口修复被接受、审计修复破坏检查后回滚、审计修复出错后恢复、审计修复前的用户修改停止审计且不回滚、审计不可用、验收后的外部改动报告为漂移。阶段约束另以真实 `ReadFileTool` / `GrepTool` 输出经 `StageScopeRail` 进入 LH 调查证据校验。
+
+证据对应上表版本。agent-core 的 SwarmFlow facade、`TeamWorkerBackend`、rail 回调优先级或 `_skip_tool` 约定变化时需重验阶段约束与 Worker 行为；LH 提示词或 clarification 包更新时需重跑流程测试。
+
+## 验证结论
+
+- 已证明范围：宿主绑定与信任、阶段约束、工作区快照与恢复、宿主检查执行、完整编排在假 provider 下的主要分支与停止条件、配置解析。
+- 未覆盖的承诺：真实模型能否遵循各阶段协议（handoff、verdict JSON、审计报告格式）、真实 Team Code 中的权限交互与时延、长预算下的时间准入表现。
+- 可支持的交付判断：可以进入真实 Team Code 冒烟与评测；不能据此判断解题效果。
+
+### 覆盖与资料同步
+
+已更新内置能力目录（`catalog.md`、父 `SKILL.md` 描述、`legacy_versions.json`）与 `config.yaml` 的 `long_horizon` 段。未更新 AGENTS 或 spec。
+
+## 已知遗留
+
+| 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
+| --- | --- | --- | --- |
+| 真实 Team Code 端到端冒烟未执行 | 未验证 | 模型协议遵循度与权限交互未知 | 在开启 `enable_swarmflow` 的 Team Code 会话中跑一次小任务，核对阶段记录与结果 |
+| 中断续跑 | 有意取舍 | 暂停后恢复返回 `resume_unsupported`，保留修改 | 评测证明需要时移植阶段缓存，验证暂停 / 恢复后的候选与记录一致 |
+| clarification 包提示词仅英文 | 有意取舍（整包原样移植） | 中文会话中澄清阶段的模型输入为英文，与仓库双语提示词规则不一致 | 上游 LH 包提供 cn 版本后替换，补 cn 运行测试 |
+| scratch 依赖目录为指向 live 项目的符号链接 | 有意取舍（避免复制大目录） | 写依赖目录的检查会影响 live 项目 | 评测中观察；需要时改为复制或只读挂载 |
+| 被取消的工具调用可能缺少 `chat.tool_result` 证据 | 已知限制 | 调查证据可能偏少，澄清阶段降级；缺少结果的调用按未知处理，不补成成功 | 评测中观察 |
+| 审计修复 Worker 运行期间的用户修改无法与 Worker 修改区分 | 已知限制 | 修复未被验收时恢复已验收候选，会一并撤销这段时间的用户修改；修复开始前的修改会被检测并停止审计 | `SKILL.md` 要求运行期间不改项目；需要时为修复改用隔离副本 |
+| Reviewer 可在 scratch 中改源码后评审改动后的副本 | 已知限制 | 只检测 live 项目漂移，不核对 scratch 源码摘要 | 评测中记录实际写入，再决定是否补摘要核对 |
+| 相对 LH 的简化（见"与设计的偏差"） | 有意取舍 | 解题效果可能低于 LH | 评测闭环后按差距逐项补齐 |
+| 未新增 spec | 契约仍在迭代 | 结果 schema、配置段、rail provider 名称目前以本记录和代码为准 | 评测接入稳定后在 specs 中登记 |
+| Windows | 未验证 | 宿主检查依赖 bash，流程测试在 Windows 上跳过 | 需要支持 Windows 时补充 shell 适配与测试 |
+
+
+## 实施演进与修订（发生时填写）
+
+### 2026-12-16 M3/M4 独立评审修复
+
+- 原结论与适用范围：验收结论取回复中任意位置的 JSON 或末行标记；审计修复前不检查外部修改；审计中的普通异常直接结束运行。
+- 新证据与原因：独立评审指出 `{"verdict":"continue"}` 后跟 `PACT_COMPLETE`、正文中的示例 JSON 都可能被判为 complete；审计复审完成后、修复开始前的用户修改会被并入修复候选，修复失败回滚时被覆盖。
+- 最终变化：只解析结尾的决定，冲突或非最终 JSON 进入格式修复；修复前发现外部修改即停止审计且不回滚；审计可恢复错误先保存现场再恢复已验收候选。同时落实建议：公开检查 lane 异常时取消并收齐、Manager 使用自己的 scratch 路径、提示词不再宣称检查定义文件会被固定、格式修复回复落盘、循环结束后再处理一次未决问题、交付摘要区分"保存的候选已验收"与"当前项目"。
+- 旧结论的效力：已撤销，以本节和上文"流程"为准。
+- 影响与同步：`flow/governance.py`、`flow/loop.py`、`flow/public_checks.py`、`flow/prompts.py`、`flow/report.py`、`flow/lh.py`、`errors.py` 与对应测试。
+- 验证：见"实际执行与证据"，LH 测试 80 passed。
