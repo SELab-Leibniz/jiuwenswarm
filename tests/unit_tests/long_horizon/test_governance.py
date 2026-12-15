@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from jiuwenswarm.long_horizon.flow.audit_report import parse_audit_report
 from jiuwenswarm.long_horizon.flow.governance import (
     ACCEPTANCE_LIMIT,
@@ -18,15 +20,31 @@ from jiuwenswarm.long_horizon.flow.loop import _checks_improved, reviewer_timeou
 from jiuwenswarm.long_horizon.host.checks import CheckResult, Verification
 
 
-def test_review_decision_reads_trailing_json_then_the_marker():
+def test_review_decision_reads_only_the_final_decision():
     assert parse_review_decision('All good.\n{"verdict": "complete", "reason": "ok"}').verdict == "complete"
     fenced = parse_review_decision('Done.\n```json\n{"verdict": "continue"}\n```')
     assert (fenced.verdict, fenced.source) == ("continue", "json")
+    nested = parse_review_decision('{"verdict": "complete", "evidence": {"checks": {"a": 1}}}')
+    assert (nested.verdict, nested.source) == ("complete", "json")
     assert parse_review_decision("Looks right.\nPACT_COMPLETE").source == "marker"
-    conflict = parse_review_decision('```json\n{"verdict": "complete"}\n```\nPACT_FAILED')
-    assert conflict.source == "missing"
-    assert parse_review_decision('{"verdict": "complete"}\nPACT_FAILED').verdict == "failed"  # last word wins
+    both = parse_review_decision('{"verdict": "complete"}\nPACT_COMPLETE')
+    assert (both.verdict, both.source) == ("complete", "json")
+    example_first = parse_review_decision('Format: {"verdict": "complete"}\n\nGaps remain.\n{"verdict": "continue"}')
+    assert example_first.verdict == "continue"
     assert parse_review_decision("prose only").source == "missing"
+
+
+@pytest.mark.parametrize("reply", [
+    '{"verdict":"continue"}\nPACT_COMPLETE',
+    '{"verdict":"failed"}\nPACT_COMPLETE',
+    '{"verdict": "complete"}\nPACT_FAILED',
+    '```json\n{"verdict": "complete"}\n```\nPACT_FAILED',
+    'Example:\n```json\n{"verdict": "complete"}\n```\nBut tests still fail.',
+    '{"verdict": "done"}',
+])
+def test_contradictory_or_non_final_decisions_need_a_repair(reply):
+    decision = parse_review_decision(reply)
+    assert (decision.verdict, decision.source) == ("continue", "missing")
 
 
 def test_gap_ids_prefer_the_structured_block():

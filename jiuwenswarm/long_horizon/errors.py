@@ -23,4 +23,15 @@ class LongHorizonHostError(RuntimeError):
         self.code = code
 
 
-__all__ = ["LongHorizonHostError", "RuntimeContractError"]
+try:  # The engine's token-budget stop is a BaseException; a run still delivers what exists.
+    from openjiuwen.agent_teams.workflow.engine.errors import BudgetExhausted
+except ImportError:  # pragma: no cover - defensive for older agent-core builds
+    class BudgetExhausted(BaseException):  # type: ignore[no-redef]
+        """Placeholder when agent-core does not expose the budget stop."""
+
+# Failures a stage may turn into a delivered result. Pause, stop and
+# cancellation (``WorkflowAborted``, ``CancelledError``) are not included.
+RECOVERABLE: tuple[type[BaseException], ...] = (Exception, BudgetExhausted)
+
+
+__all__ = ["RECOVERABLE", "BudgetExhausted", "LongHorizonHostError", "RuntimeContractError"]

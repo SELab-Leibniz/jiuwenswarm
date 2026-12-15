@@ -34,7 +34,6 @@ _FALLBACK_GAP_LINE = re.compile(r"(?m)^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)(.+?)
 _WHITESPACE = re.compile(r"\s+")
 _TRAILING_PUNCTUATION = re.compile(r"[\s.;:,!?，。；：！？]+$")
 _DECISIONS_BLOCK = re.compile(r"<pact-check-decisions>\s*(.*?)\s*</pact-check-decisions>", re.DOTALL | re.IGNORECASE)
-_JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 _VERDICTS = frozenset({"complete", "continue", "failed"})
 
 
@@ -107,29 +106,37 @@ def review_gap_ids(text: str) -> list[str]:
 # decisions
 # ----------------------------------------------------------------------
 
-def _trailing_json(text: str) -> dict | None:
-    """The last JSON object of a reply: a fenced block or a trailing ``{...}``."""
-    fenced = _JSON_FENCE.findall(text or "")
-    candidates = list(reversed(fenced))
-    stripped = (text or "").rstrip()
-    if stripped.endswith("}"):
-        depth = 0
-        for index in range(len(stripped) - 1, -1, -1):
-            char = stripped[index]
-            if char == "}":
-                depth += 1
-            elif char == "{":
-                depth -= 1
-                if depth == 0:
-                    candidates.insert(0, stripped[index:])
-                    break
-    for candidate in candidates:
+_MARKERS = {"PACT_COMPLETE": "complete", "PACT_FAILED": "failed"}
+_MAX_JSON_STARTS = 512
+
+
+def _ending_json(text: str) -> dict | None:
+    """The JSON object that ends ``text``: bare, or the whole content of a final fenced block."""
+    body = (text or "").rstrip()
+    if body.endswith("```"):
+        inner_end = len(body) - 3
+        opening = body.rfind("```", 0, inner_end)
+        if opening < 0:
+            return None
+        block = body[opening + 3:inner_end]
+        newline = block.find("\n")
+        if newline >= 0 and block[:newline].strip().lower() in ("", "json"):
+            block = block[newline + 1:]
+        body = block.strip()
+    if not body.endswith("}"):
+        return None
+    decoder = json.JSONDecoder()
+    start = len(body)
+    for _ in range(_MAX_JSON_STARTS):
+        start = body.rfind("{", 0, start)
+        if start < 0:
+            return None
         try:
-            value = json.loads(candidate)
+            value, end = decoder.raw_decode(body, start)
         except ValueError:
             continue
-        if isinstance(value, dict) and "verdict" in value:
-            return value
+        if end == len(body):
+            return value if isinstance(value, dict) else None
     return None
 
 
@@ -138,11 +145,7 @@ def parse_review_marker(text: str) -> str:
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
     if not lines:
         return "continue"
-    if lines[-1] == "PACT_COMPLETE":
-        return "complete"
-    if lines[-1] == "PACT_FAILED":
-        return "failed"
-    return "continue"
+    return _MARKERS.get(lines[-1], "continue")
 
 
 @dataclass(frozen=True)
@@ -161,21 +164,29 @@ class ReviewDecision:
 
 
 def parse_review_decision(text: str) -> ReviewDecision:
-    """Read the acceptance verdict: trailing JSON first, then the marker line.
+    """Read the final acceptance verdict; only the end of the reply counts.
 
-    A structured verdict that contradicts the marker line is treated as
-    missing, so the caller asks for one format repair.
+    The decision is a JSON object that ends the reply (bare or as a final
+    fenced block), optionally followed by a ``PACT_COMPLETE`` /
+    ``PACT_FAILED`` marker line. JSON earlier in the reply is ignored. A
+    marker that contradicts the JSON right before it, an unknown verdict, or
+    no final decision is ``missing``, so the caller asks for one format repair.
     """
-    structured = _trailing_json(text)
-    marker = parse_review_marker(text)
-    if structured is not None:
+    body = (text or "").rstrip()
+    lines = body.splitlines()
+    marker = _MARKERS.get(lines[-1].strip()) if lines else None
+    if marker is not None:
+        body = "\n".join(lines[:-1]).rstrip()
+    structured = _ending_json(body)
+    if structured is not None and "verdict" in structured:
         verdict = str(structured.get("verdict", "")).strip().lower()
-        if verdict in _VERDICTS:
-            if marker != "continue" and marker != verdict:
-                return ReviewDecision("continue", "missing", "verdict conflicts with the marker line")
-            reason = structured.get("reason")
-            return ReviewDecision(verdict, "json", reason if isinstance(reason, str) else "")
-    if marker != "continue":
+        if verdict not in _VERDICTS:
+            return ReviewDecision("continue", "missing", "unknown verdict")
+        if marker is not None and marker != verdict:
+            return ReviewDecision("continue", "missing", "verdict conflicts with the marker line")
+        reason = structured.get("reason")
+        return ReviewDecision(verdict, "json", reason if isinstance(reason, str) else "")
+    if marker is not None:
         return ReviewDecision(marker, "marker")
     return ReviewDecision("continue", "missing")
 

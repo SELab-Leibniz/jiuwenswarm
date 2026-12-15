@@ -35,7 +35,7 @@ A built-in SwarmFlow workflow that runs one substantial coding task on the curre
    - `stopped`: an error or the token budget ended the run early (nothing was rolled back);
    - `resume_unsupported`: see step 4.
 
-   Summarize `summary`, `changed_files`, `public_checks`, `acceptance`, `open_questions` and `assumptions` for the user in their language, and mention `artifacts_dir` for the detailed records.
+   Summarize `summary`, `changed_files`, `public_checks`, `acceptance`, `open_questions` and `assumptions` for the user in their language, and mention `artifacts_dir` for the detailed records. When `project_state` is `changed_outside_run`, say that the project was changed outside the run and no longer equals the reported candidate.
 
 ## Files
 

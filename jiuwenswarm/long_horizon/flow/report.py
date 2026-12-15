@@ -46,9 +46,14 @@ SUMMARIES = {
                          "Review the changed files, the public check results and the latest review."),
         "audit_fallback": ("The candidate was accepted; a later coverage-audit repair was not accepted, so the "
                            "project was returned to the accepted candidate."),
-        "restore_conflict": ("Candidate {candidate!r} was accepted, but the project changed outside this run during "
-                             "the coverage audit, so it could not be returned to the accepted candidate. Check the "
-                             "project state before relying on it."),
+        "restore_conflict": ("Candidate {candidate!r} was accepted, but after the coverage audit the project could "
+                             "not be returned to it ({reason}). Check the project state before relying on it."),
+        "audit_error": ("The candidate was accepted; the later coverage audit stopped with an error, so the project "
+                        "was returned to the accepted candidate."),
+        "accepted_drift": ("Candidate {candidate!r} was independently accepted, but the project was changed outside "
+                           "this run afterwards: the live project is not the accepted candidate."),
+        "conflict_changed_outside_run": "the project changed outside this run",
+        "conflict_unknown_state": "the project state after an error is unknown",
     },
     "cn": {
         "resume": ("该长程编码运行被暂停或重新启动过。本版本不支持接着执行被中断的运行：项目保留目前已做的修改，"
@@ -61,7 +66,11 @@ SUMMARIES = {
                               "已列出复审通过的检查及其在 P0 上的结果。"),
         "not_accepted": "项目当前为候选 {stage!r}，未通过验收（停止原因：{reason}）。请查看改动文件、公开检查结果和最近一次评审。",
         "audit_fallback": "候选已通过验收；之后的覆盖审计修复未通过验收，项目已恢复到已验收的候选。",
-        "restore_conflict": "候选 {candidate!r} 已通过验收，但覆盖审计期间项目在本次运行之外被修改，无法恢复到已验收的候选。使用前请先检查项目状态。",
+        "restore_conflict": "候选 {candidate!r} 已通过验收，但覆盖审计之后无法把项目恢复到该候选（{reason}）。使用前请先检查项目状态。",
+        "audit_error": "候选已通过验收；之后的覆盖审计因错误中止，项目已恢复到已验收的候选。",
+        "accepted_drift": "候选 {candidate!r} 已通过独立验收，但之后项目在本次运行之外被修改：当前项目不等于已验收的候选。",
+        "conflict_changed_outside_run": "项目在本次运行之外被修改",
+        "conflict_unknown_state": "出错后的项目状态未知",
     },
 }
 
@@ -70,6 +79,12 @@ def summary_text(run: LHRun, key: str, **values: Any) -> str:
     """A result summary in the run language."""
     table = SUMMARIES["cn" if run.language == "cn" else "en"]
     return table[key].format(**values)
+
+
+def restore_conflict_text(run: LHRun, code: str) -> str:
+    """Localized reason for a ``restore_conflict`` code (``changed_outside_run`` / ``unknown_state``)."""
+    table = SUMMARIES["cn" if run.language == "cn" else "en"]
+    return table.get(f"conflict_{code}", code)
 
 
 def _changes(run: LHRun) -> dict[str, list[str]] | None:
@@ -179,4 +194,4 @@ def early_report(run: LHRun) -> dict[str, Any] | None:
     return None
 
 
-__all__ = ["REPORT_SCHEMA", "SUMMARIES", "build_report", "early_report", "summary_text"]
+__all__ = ["REPORT_SCHEMA", "SUMMARIES", "build_report", "early_report", "restore_conflict_text", "summary_text"]

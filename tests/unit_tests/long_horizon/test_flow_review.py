@@ -54,6 +54,7 @@ class _Provider:
         self.reviews = []
         self.human_prompts = []
         self.phases = []
+        self.manager_calls = []
 
     async def agent(self, prompt, *, label=None, phase=None, schema=None, options=None):
         scope = active_scope()
@@ -61,6 +62,7 @@ class _Provider:
             return None
         if scope.stage == "manager":
             self.side_stages.append("manager")
+            self.manager_calls.append((str(scope.root), prompt))
             return "Check that feature.py prints ok."
         if scope.stage == "planner":
             self.side_stages.append("planner")
@@ -143,6 +145,10 @@ async def test_reviewed_checks_p1_and_a_complete_verdict_accept_the_candidate(tm
     assert report["public_checks"]["status"] == "passed"
     assert (tmp_path / "project" / "feature.py").read_text(encoding="utf-8") == "print('ok')\n"
     assert "manager" in provider.side_stages
+    manager_root, manager_prompt = provider.manager_calls[0]
+    assert f"`{manager_root}`" in manager_prompt
+    reviewer_prompt = provider.reviews[0]
+    assert f"`{manager_root}`" not in reviewer_prompt
 
 
 @pytest.mark.asyncio
@@ -269,5 +275,95 @@ async def test_an_external_edit_after_acceptance_is_reported_not_rolled_back(tmp
     assert report["status"] == "accepted", report
     assert report["audit"] == "audit_inconclusive"
     assert report["project_state"] == "changed_outside_run"
+    assert "not the accepted candidate" in report["summary"]
     assert report["external_changes"]
     assert (project / "notes.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_user_edit_before_an_audit_fix_stops_the_audit_without_rollback(tmp_path, reviewed_checks,
+                                                                                 monkeypatch):
+    from jiuwenswarm.long_horizon.flow import audit_report
+
+    project = tmp_path / "project"
+    parse = audit_report.parse_audit_report
+
+    def parse_after_a_user_edit(text):
+        # The user edits the project after the audit review, before any fix starts.
+        (project / "user.txt").write_text("mine\n", encoding="utf-8")
+        return parse(text)
+
+    monkeypatch.setattr(audit_report, "parse_audit_report", parse_after_a_user_edit)
+
+    async def fix(scope):  # pragma: no cover - the audit must stop before fixing
+        raise AssertionError("no fix expected")
+
+    provider = _Provider(coding=_audited(fix), review_reply=_audit_reply(_AUDIT_GAPS))
+    report = await _run(tmp_path, provider, _handle(tmp_path, budget_minutes=120))
+    assert report["status"] == "accepted", report
+    assert report["audit"] == "audit_external_change"
+    assert report["acceptance"]["candidate"] == "p1"
+    assert report["project_state"] == "changed_outside_run"
+    assert (project / "user.txt").read_text(encoding="utf-8") == "mine\n"
+    assert not any(stage.startswith("a") for stage in provider.coding_stages)
+
+
+@pytest.mark.asyncio
+async def test_an_audit_fix_error_returns_the_project_to_the_accepted_candidate(tmp_path, reviewed_checks):
+    from jiuwenswarm.long_horizon.flow.report import SUMMARIES
+
+    async def fix(scope):
+        (scope.root / "feature.py").write_text("print('half')\n", encoding="utf-8")
+        raise RuntimeError("worker crashed")
+
+    provider = _Provider(coding=_audited(fix), review_reply=_audit_reply(_AUDIT_GAPS))
+    report = await _run(tmp_path, provider, _handle(tmp_path, budget_minutes=120))
+    assert report["status"] == "accepted", report
+    assert report["audit"] == "audit_error"
+    assert report["summary"] == SUMMARIES["en"]["audit_error"]
+    assert (tmp_path / "project" / "feature.py").read_text(encoding="utf-8") == "print('ok')\n"
+
+
+@pytest.mark.asyncio
+async def test_a_missing_verdict_is_repaired_and_the_repair_reply_is_recorded(tmp_path, reviewed_checks):
+    async def coding(scope, prompt):
+        (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
+        return "Implemented.\nPACT_REVIEW_READY"
+
+    def review_reply(prompt):
+        if "format-repair" in prompt:
+            return '{"verdict": "complete"}'
+        return "Everything requested works; I ran feature.py and it prints ok."
+
+    provider = _Provider(coding=coding, review_reply=review_reply)
+    report = await _run(tmp_path, provider, _handle(tmp_path))
+    assert report["status"] == "accepted", report
+    review_id = report["acceptance"]["review_id"]
+    records = tmp_path / "team" / "long-horizon" / "run-1" / "records" / "reviews"
+    repair = records / f"{review_id}-acceptance-decision-repair.md"
+    assert repair.read_text(encoding="utf-8") == '{"verdict": "complete"}'
+    run_record = json.loads((records.parent / "run.json").read_text(encoding="utf-8"))
+    review = next(item for item in run_record["reviews"] if item["review_id"] == review_id)
+    assert review["decision_turn"] == 2
+
+
+@pytest.mark.asyncio
+async def test_open_questions_are_asked_after_a_loop_that_never_completes(tmp_path, reviewed_checks):
+    turns = {"n": 0}
+
+    async def coding(scope, prompt):
+        turns["n"] += 1
+        (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
+        (scope.root / f"note{turns['n']}.txt").write_text("x", encoding="utf-8")
+        return _HANDOFF_WITH_QUESTION
+
+    def review_reply(prompt):
+        if '"open_questions": []' in prompt:
+            return _COMPLETE
+        return 'The user question is open.\n<pact-gaps>\n["upper case undecided"]\n</pact-gaps>\n{"verdict": "continue"}'
+
+    provider = _Provider(coding=coding, review_reply=review_reply, human_answer="Lower case is fine.")
+    report = await _run(tmp_path, provider, _handle(tmp_path))
+    assert provider.human_prompts and "upper case" in provider.human_prompts[0]
+    assert report["status"] == "accepted", report
+    assert report["open_questions"] == []

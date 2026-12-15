@@ -29,24 +29,18 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from jiuwenswarm.long_horizon.errors import RECOVERABLE
+from jiuwenswarm.long_horizon.errors import BudgetExhausted as _BudgetExhausted
 from jiuwenswarm.long_horizon.flow.implement import CodingOutcome, implement_p0, save_failure_scene
 from jiuwenswarm.long_horizon.flow.loop import LoopOutcome, audit_triggered, early_audit, implement_p1, review_loop
 from jiuwenswarm.long_horizon.flow.public_checks import PublicChecks, adopt_checks, verify
 from jiuwenswarm.long_horizon.flow.public_checks import public_checks as _public_checks
-from jiuwenswarm.long_horizon.flow.report import build_report, early_report, summary_text
+from jiuwenswarm.long_horizon.flow.report import build_report, early_report, restore_conflict_text, summary_text
 from jiuwenswarm.long_horizon.flow.run import LHRun, start_run
 from jiuwenswarm.long_horizon.flow.understand import Understanding, plan, understand
 from jiuwenswarm.long_horizon.host.workspace import Candidate
 
 logger = logging.getLogger(__name__)
-
-try:  # The engine's token-budget stop is a BaseException; deliver what exists.
-    from openjiuwen.agent_teams.workflow.engine.errors import BudgetExhausted as _BudgetExhausted
-except ImportError:  # pragma: no cover - defensive for older agent-core builds
-    class _BudgetExhausted(BaseException):  # type: ignore[no-redef]
-        """Placeholder when agent-core does not expose the budget stop."""
-
-RECOVERABLE: tuple[type[BaseException], ...] = (Exception, _BudgetExhausted)
 
 
 def start(args: Any) -> LHRun:
@@ -87,6 +81,9 @@ def may_implement(run: LHRun, checks: PublicChecks) -> bool:
     return checks.complete or not run.ctx.config.require_complete_public_review
 
 
+_AUDIT_SUMMARY = {"fallback_retained": "audit_fallback", "audit_error": "audit_error"}
+
+
 async def _check_drift(run: LHRun) -> None:
     """Record whether the live project still equals the latest saved candidate."""
     latest = run.latest
@@ -120,12 +117,18 @@ async def deliver(run: LHRun, outcome: CodingOutcome | LoopOutcome | None = None
     """Return the run result for the current state."""
     await _check_drift(run)
     if run.acceptance and run.acceptance.get("accepted"):
-        if run.acceptance.get("restore_conflict"):
-            # The live project is no longer the accepted candidate: do not report it as accepted.
+        candidate = run.acceptance.get("candidate")
+        conflict = run.acceptance.get("restore_conflict")
+        if conflict:
+            # The run's own unaccepted changes may be in the project: do not report it as accepted.
             return build_report(run, status="partial", stop_reason="audit_restore_conflict",
-                                summary=summary_text(run, "restore_conflict", candidate=run.acceptance.get("candidate")))
-        summary = summary_text(run, "audit_fallback" if run.audit_status == "fallback_retained" else "accepted")
-        return build_report(run, status="accepted", summary=summary, stop_reason="accepted")
+                                summary=summary_text(run, "restore_conflict", candidate=candidate,
+                                                     reason=restore_conflict_text(run, conflict)))
+        key = _AUDIT_SUMMARY.get(run.audit_status or "", "accepted")
+        if run.project_drift:
+            key = "accepted_drift"
+        return build_report(run, status="accepted", summary=summary_text(run, key, candidate=candidate),
+                            stop_reason="accepted")
     latest = run.latest
     stage = latest.name if latest is not None else "s0"
     if isinstance(outcome, LoopOutcome):

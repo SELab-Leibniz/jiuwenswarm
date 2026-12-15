@@ -136,7 +136,16 @@ async def public_checks(run: LHRun, s0: Candidate) -> PublicChecks:
             verification, reason = await _criterion(run, s0, criterion, prompt, deadline)
             return index, criterion, verification, reason
 
-    outcomes = await asyncio.gather(*(lane(index, criterion) for index, criterion in enumerate(criteria, start=1)))
+    tasks = [asyncio.create_task(lane(index, criterion)) for index, criterion in enumerate(criteria, start=1)]
+    try:
+        outcomes = await asyncio.gather(*tasks)
+    except BaseException:
+        # One lane ended the phase (integrity, interrupt, pause): stop and drain
+        # the others, including lanes still waiting for a slot, then propagate.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     goal = str(run.contract.get("goal") or run.task)
     checks: list[CheckSpec] = []
     summary: dict[str, dict[str, Any]] = {}
