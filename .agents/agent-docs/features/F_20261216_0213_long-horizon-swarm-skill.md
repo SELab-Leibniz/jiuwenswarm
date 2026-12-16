@@ -86,9 +86,10 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 
 - 依据：SwarmFlow 的 resume 用同一 run id 和输入重新执行脚本，`agent()` 只有结构位置与签名（提示词、label、phase、model）都一致时才复用 journal 记录，未命中则直接重跑、不报错。LH 在宿主侧的工作（冻结 S0、保存候选、执行检查、回滚）不在 journal 中，直接重放会把已修改的项目重新冻结成 S0，所以续跑由 LH 自己的检查点负责。
 - 状态：每个阶段开始与结束、每次评审后，`records/state.json`（`jiuwenswarm/long-horizon-state/v1`，原子替换）保存续跑所需的全部状态：契约、计划、简报、检查、验证（输出尾部截到 3000 字符，与提示词用量一致）、评审、假设、用户决定、时间统计、熔断、进展守卫、S0 与候选的快照身份（manifest 摘要 + 树摘要）、各阶段结果，以及进行中的回滚目标。
-- 续跑：`lh.start` 在 resume 时加载状态并校验（schema、run id、任务一致；每个快照的 manifest 摘要与树摘要一致；S0 只读视图内容与冻结时一致），任何一项不符即 `resume_unsupported` 且不动项目。已完成阶段直接返回保存的结果；Understand / Plan / Public checks 被打断时整段重跑（只读 S0）；编码阶段被打断时把项目现状存为该阶段候选（`interrupted`），后续从它继续（P0 / P1 若还没改动项目则直接重跑）；评审循环从最新候选重新开始，保留已有评审、检查、熔断与守卫，返工编号接续；审计被打断时恢复已验收候选并交付（`audit_interrupted`）；已交付的运行再次进入时直接返回原结果。
-- 时间：控制器在每次注销时写 `records/lifecycle.json`；续跑把"上次注销（或最后一次保存状态）到开始续跑"的时长视为暂停（含等待旧 epoch 退出的时间），不计入预算，整体平移时间窗口与规划截止时间。
-- 隔离：续跑 epoch 的 call id 与 SwarmFlow label 带 epoch 标记（label 后缀 `[resume n]`），保证不会命中上一 epoch 的 journal 缓存；未记录的半成品快照移到旁边（不删除），scratch 全部清理，已有验证结果按 (树, 检查摘要) 复用。暂停后若旧 epoch 仍在退出、尚未注销，新 epoch 不取项目锁，在 `lh.start` 中最多等待 120 秒再接管，超时则 blocked。
+- 续跑：`lh.start` 在 resume 时加载状态并校验（schema、run id、任务一致；每个快照的 manifest 摘要与树摘要一致；S0 只读视图内容与冻结时一致），任何一项不符即 `resume_unsupported` 且不动项目。已完成阶段直接返回保存的结果；Understand 与 Plan 是同一个恢复单元（Plan 未完成时，已完成的 Understand 也一并重跑），Public checks 被打断时整段重跑（都只读 S0）；编码阶段被打断时把项目现状存为该阶段候选（`interrupted`），后续从它继续（P0 / P1 若还没改动项目则直接重跑）；评审循环从最新候选重新开始，保留已有评审、检查、熔断与守卫，返工编号接续；审计被打断时恢复已验收候选并交付（`audit_interrupted`）；已交付的运行再次进入时直接返回原结果。
+- 时间：控制器在每次注销时写 `records/lifecycle.json`；被打断 epoch 的工作截止于其最后一次注销（或最后一次保存状态），且不晚于本次注册，此后到开始续跑的时长（含等待旧 epoch 退出）视为暂停，不计入预算，整体平移时间窗口与规划截止时间。
+- 隔离：续跑 epoch 的 call id 与 SwarmFlow label（`agent()`、`agent_session()` 与 `human()`）带 epoch 标记（label 后缀 `[resume n]`），保证不会命中上一 epoch 的 journal 缓存；未记录的半成品快照移到旁边（不删除），scratch 全部清理，已有验证结果按 (树, 检查摘要) 复用。暂停后若旧 epoch 仍在退出、尚未注销，新 epoch 不取项目锁，在 `lh.start` 中最多等待 120 秒再接管，超时则 blocked；旧 epoch 注销时不会删除新 epoch 的原生控制句柄（仍可 pause / stop）。只带 `resume_id` + `script_path`、不带 args 的冷启动 relaunch 使用引擎从 journal 恢复的 args。
+- 预算口径：SwarmFlow 单次 workflow 的 token 账本在续跑时靠 journal 命中重新累计，续跑 epoch 不命中缓存，因此该账本每个 epoch 从 0 开始；团队级 token 预算不受影响。
 - 打断的回滚：回滚前保存目标候选，结束后清除；续跑时若项目已等于目标则补记，仍等于回滚前候选则重做，否则视为未知状态、不再改动项目。
 
 ## 与设计的偏差
@@ -106,14 +107,14 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 
 | 执行日期 / 验证范围 | 实现版本与环境 | 命令 / 复现步骤 / 记录链接 | 实际结果 | 未覆盖项 / 失败原因 |
 | --- | --- | --- | --- | --- |
-| 2026-12-16 LH 单元与流程测试 | 阶段边界续跑提交；macOS，uv 环境；假 SwarmFlow provider，不调用模型 | `uv run pytest -q --no-cov tests/unit_tests/long_horizon` | 通过：94 passed（含 `test_resume.py` 10 个） | 真实模型输出、真实 Team Code 会话、真实 SwarmFlow 暂停 / 恢复；公开检查生成与复审、澄清 / 规划成功链（见下） |
-| 2026-12-16 邻近套件回归 | 同上 | `uv run pytest -q --no-cov tests/agents/swarm tests/unit_tests/long_horizon tests/unit_tests/test_builtin_catalog.py tests/unit_tests/resources tests/unit_tests/test_config_template_key_coverage.py tests/unit_tests/test_resource_config.py tests/unit_tests/test_config.py` | 1073 passed，12 failed；12 项在基线 77b7ff1af 上同样失败 | 基线失败：manifest descriptor（`swarm.group_org_lifecycle`）、response_prompt_rail、web_search spec ×2、team_memory_runtime ×7、force_install_preserves_builtin_catalog（`KeyError: 'code'`） |
+| 2026-12-16 LH 单元与流程测试 | 阶段边界续跑提交；macOS，uv 环境；假 SwarmFlow provider，不调用模型 | `uv run pytest -q --no-cov tests/unit_tests/long_horizon` | 通过：98 passed（含 `test_resume.py` 14 个） | 真实模型输出、真实 Team Code 会话、真实 SwarmFlow 暂停 / 恢复；公开检查生成与复审、澄清 / 规划成功链（见下） |
+| 2026-12-16 邻近套件回归 | 同上 | `uv run pytest -q --no-cov tests/agents/swarm tests/unit_tests/long_horizon tests/unit_tests/test_builtin_catalog.py tests/unit_tests/resources tests/unit_tests/test_config_template_key_coverage.py tests/unit_tests/test_resource_config.py tests/unit_tests/test_config.py` | 1078 passed，12 failed；12 项在基线 77b7ff1af 上同样失败 | 基线失败：manifest descriptor（`swarm.group_org_lifecycle`）、response_prompt_rail、web_search spec ×2、team_memory_runtime ×7、force_install_preserves_builtin_catalog（`KeyError: 'code'`） |
 | 2026-12-15～16 独立代码评审 | M1 7b0970598、M2 9947019a7、M3/M4 2fec7e95d | 独立评审 Agent 逐里程碑评审 | M1、M2：无阻塞点，建议均已落实；M3/M4：两轮评审共 3 个阻塞点与 8 条建议，均已在后续提交修复，见"实施演进与修订"；第三轮复审（代码 f627b3d88、文档 7fbf8b30c；去掉根索引提交后重写的哈希）结论"评审通过，无阻塞点" | 评审为静态核对，测试计数沿用本表记录 |
 | — 真实 Team Code 端到端 | 未执行 | — | 未执行 | 需要真实模型与开启 `enable_swarmflow` 的 Team Code 会话 |
 
 ### 可见行为、副作用与证据有效范围
 
-流程测试经 SwarmFlow 真实 loader（`load_workflow_source`）加载发布版 `workflow.py`，经真实 `LongHorizonAwareController` 做摘要校验与绑定，在临时目录上使用真实 `RunWorkspace` 快照、scratch、恢复，并由 bash 实际执行公开检查。`agent()` / `agent_session()` / `human()` 由假 provider 提供；评审流程测试另把每条标准的公开检查生成与独立复审（`_criterion`）替换为直接返回 ready 检查的桩，澄清 / 规划 session 返回 `None`，因此这两段只验证了降级路径，完整的澄清 / 规划成功链和公开检查生成 / 复审链尚未贯通验证（定位、记忆、契约校验另有单元测试）。覆盖：验收（en / cn）、Manager 使用自己的 scratch 路径、缺失结论的同会话修复及落盘、无进展停止、`human()` 答复解除未决问题（循环内与循环结束后）、审计缺口修复被接受、审计修复破坏检查后回滚、审计修复出错后恢复、审计修复前的用户修改停止审计且不回滚、审计评审期间的用户修改加评审出错时不回滚、审计现场无法保存时不恢复且报 partial、审计不可用、验收后的外部改动报告为漂移。续跑测试在同一 run id 上先以 `WorkflowAborted` 模拟暂停、再以 `_relaunch_kind="resume"` 重新执行发布版脚本，覆盖：Understand 中断后不重跑 P0 且所有调用带 `[resume 1]` label、P1 中断后保留现场并进入评审、评审循环中断后返工编号接续、审计修复中断后恢复已验收候选、暂停时间不计入预算、状态损坏与 S0 视图被改时返回 `resume_unsupported` 且不动项目、旧 epoch 未注销时新 epoch 等待接管、已交付运行再次进入返回原结果。阶段约束另以真实 `ReadFileTool` / `GrepTool` 输出经 `StageScopeRail` 进入 LH 调查证据校验。
+流程测试经 SwarmFlow 真实 loader（`load_workflow_source`）加载发布版 `workflow.py`，经真实 `LongHorizonAwareController` 做摘要校验与绑定，在临时目录上使用真实 `RunWorkspace` 快照、scratch、恢复，并由 bash 实际执行公开检查。`agent()` / `agent_session()` / `human()` 由假 provider 提供；评审流程测试另把每条标准的公开检查生成与独立复审（`_criterion`）替换为直接返回 ready 检查的桩，澄清 / 规划 session 返回 `None`，因此这两段只验证了降级路径，完整的澄清 / 规划成功链和公开检查生成 / 复审链尚未贯通验证（定位、记忆、契约校验另有单元测试）。覆盖：验收（en / cn）、Manager 使用自己的 scratch 路径、缺失结论的同会话修复及落盘、无进展停止、`human()` 答复解除未决问题（循环内与循环结束后）、审计缺口修复被接受、审计修复破坏检查后回滚、审计修复出错后恢复、审计修复前的用户修改停止审计且不回滚、审计评审期间的用户修改加评审出错时不回滚、审计现场无法保存时不恢复且报 partial、审计不可用、验收后的外部改动报告为漂移。续跑测试在同一 run id 上先以 `WorkflowAborted` 模拟暂停、再以 `_relaunch_kind="resume"` 重新执行发布版脚本，覆盖：Understand 中断后不重跑 P0 且所有调用带 `[resume 1]` label、P1 中断后保留现场并进入评审、评审循环中断后返工编号接续、审计修复中断后恢复已验收候选、暂停时间不计入预算、状态损坏与 S0 视图被改时返回 `resume_unsupported` 且不动项目、状态字段类型错误时返回 `resume_unsupported`、旧 epoch 未注销时新 epoch 等待接管且保留其控制句柄、等待旧 epoch 的时间不计入预算、冷启动 relaunch 使用引擎恢复的 args、未知现场的审计续跑不报 accepted、已交付运行再次进入返回原结果。阶段约束另以真实 `ReadFileTool` / `GrepTool` 输出经 `StageScopeRail` 进入 LH 调查证据校验。
 
 证据对应上表版本。agent-core 的 SwarmFlow facade、`TeamWorkerBackend`、rail 回调优先级或 `_skip_tool` 约定变化时需重验阶段约束与 Worker 行为；LH 提示词或 clarification 包更新时需重跑流程测试。
 
@@ -133,6 +134,7 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 | --- | --- | --- | --- |
 | 真实 Team Code 端到端冒烟未执行 | 未验证 | 模型协议遵循度与权限交互未知 | 在开启 `enable_swarmflow` 的 Team Code 会话中跑一次小任务，核对阶段记录与结果 |
 | 轮次级续跑 | 有意取舍 | 被打断的评审 / 检查调用会重做，消耗少量预算 | 评测显示损失明显时再持久化轮内状态 |
+| 续跑持久性边界 | 已知限制 | 状态写入是尽力而为（失败只记日志）；进程崩溃时以最后一次保存的状态续跑；暂停后立即恢复时，被取消但仍在后台线程运行的快照 / 回滚可能与续跑竞争（快照被移开、回滚判为未知状态，不会误报 accepted） | 真实 Team Code 暂停 / 恢复验证；需要时在续跑前等待后台线程结束 |
 | 续跑信任 artifacts 目录中的状态与快照 | 已知限制 | `state.json` 与快照 manifest 摘要同在运行目录；full 策略的编码 Worker 理论上可改写它们（与现有记录同级的信任边界） | 需要时把状态摘要存到 Worker 不可写的位置 |
 | scratch 依赖目录为指向 live 项目的符号链接 | 有意取舍（避免复制大目录） | 写依赖目录的检查会影响 live 项目 | 评测中观察；需要时改为复制或只读挂载 |
 | 被取消的工具调用可能缺少 `chat.tool_result` 证据 | 已知限制 | 调查证据可能偏少，澄清阶段降级；缺少结果的调用按未知处理，不补成成功 | 评测中观察 |
@@ -171,3 +173,12 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 - 旧结论的效力：已替代，`resume_unsupported` 只用于状态无法加载的情况。
 - 影响与同步：`host/{context,controller,scope,workspace,checks}.py`、`flow/{run,lh,loop,report,governance,implement,resume}.py`、发布版 `workflow.py`（`await lh.start`）、`SKILL.md` 第 4 步，测试 `test_resume.py` 与 `test_flow_p0.py`。
 - 验证：LH 测试 94 passed；邻近套件 1073 passed（续跑主提交时），12 个基线已有失败。
+
+### 2026-12-16 阶段边界续跑评审修复
+
+- 原结论与适用范围：旧 epoch 注销总是调用父类注销；控制器只从注册 inputs 解析 args；审计续跑只在候选树不同时检查未知现场；暂停起点取注销时间；epoch 等元数据转换在恢复失败处理之外；`human()` 使用固定 label。
+- 新证据与原因：独立评审指出旧 epoch 注销会删除新 epoch 的原生控制句柄；不带 args 的冷启动 relaunch 会被判为无任务；未知现场可能被报 accepted；等待旧 epoch 注销的时间被计入预算；错误字段类型会从 `lh.start` 抛出。
+- 最终变化：每个绑定保存自己的 handle，只有父类当前句柄仍是自己时才注销；`lh.start(args)` 在注册未带任务时使用引擎恢复的 args（保留任务一致性校验）；`scene_unsaved` 判断前移；暂停起点不晚于本次注册；所有状态转换纳入恢复失败处理；`human()` 也使用 epoch label。
+- 旧结论的效力：已替代，以上文"阶段边界续跑"为准。
+- 影响与同步：`host/controller.py`、`flow/{run,lh,resume,loop}.py` 与 `test_resume.py`。
+- 验证：LH 测试 98 passed；邻近套件 1078 passed，12 个基线已有失败。
