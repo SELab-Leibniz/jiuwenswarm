@@ -32,7 +32,8 @@ class CodingOutcome:
 
     Attributes:
         stage: Stage name (``p0``, ``p1``, ``r<n>`` ...).
-        status: ``completed`` / ``failed`` / ``timeout`` / ``skipped``.
+        status: ``completed`` / ``failed`` / ``timeout`` / ``skipped``, or
+            ``interrupted`` (a resumed run kept the partial changes).
         candidate: The candidate saved after the worker (``None`` if skipped).
         text: The worker's final reply ('' when it failed).
         ready: The worker flagged the full task ready for acceptance.

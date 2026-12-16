@@ -253,6 +253,17 @@ def _scope_for(run: Any, *, stage: str, root: Path, policy: str, allow_structure
     )
 
 
+def epoch_label(run: Any, label: str) -> str:
+    """The SwarmFlow label of a call; a resumed epoch gets its own.
+
+    The label is part of the SwarmFlow journal signature, so no call of a
+    resumed epoch can replay a cached result of the interrupted epoch: every
+    stage that runs again runs live (finished stages are skipped by the flow).
+    """
+    epoch = int(getattr(run, "epoch", 1) or 1)
+    return label if epoch <= 1 else f"{label} [resume {epoch - 1}]"
+
+
 async def scoped_agent(run: Any, *, stage: str, prompt: str, root: Path, policy: str,
                        schema: Any = None, phase: str | None = None, label: str | None = None,
                        timeout: float | None = None, trusted_dirs: tuple[str, ...] = (),
@@ -282,7 +293,7 @@ async def scoped_agent(run: Any, *, stage: str, prompt: str, root: Path, policy:
     with stage_scope(scope):
         record.begin_turn()
         result = await _bounded(
-            _facade().agent(prompt, label=label or record.call_id, phase=phase, schema=schema),
+            _facade().agent(prompt, label=epoch_label(run, label or record.call_id), phase=phase, schema=schema),
             timeout,
         )
     return result, record
@@ -305,7 +316,7 @@ class ScopedSession:
         # submission tool available because any later turn may ask for a schema.
         self._scope = _scope_for(run, stage=stage, root=root, policy=policy, allow_structured_output=True,
                                  record=self.record, trusted_dirs=trusted_dirs, extra_tools=extra_tools)
-        self._session = _facade().agent_session(label=label or self.record.call_id, phase=phase)
+        self._session = _facade().agent_session(label=epoch_label(run, label or self.record.call_id), phase=phase)
         self.closed = False
 
     @property
@@ -344,6 +355,7 @@ __all__ = [
     "POLICY_REVIEW",
     "STRUCTURED_OUTPUT_TOOL",
     "ScopedSession",
+    "epoch_label",
     "StageScope",
     "active_scope",
     "policy_tools",

@@ -9,8 +9,8 @@ Statuses:
 * ``partial`` -- the run produced changes but no acceptance;
 * ``blocked`` -- the run could not start or needs a user decision;
 * ``stopped`` -- an unexpected error ended the run early;
-* ``resume_unsupported`` -- SwarmFlow re-entered a paused / relaunched run,
-  which this version does not continue.
+* ``resume_unsupported`` -- SwarmFlow resumed a paused / relaunched run whose
+  saved state could not be loaded (a resumable run simply continues).
 
 SwarmFlow marks the run itself ``completed`` whenever the script returns;
 the ``status`` field here is the LH outcome. Detailed records stay under the
@@ -31,9 +31,9 @@ _SUMMARY_CHARS = 1500
 # Result summaries the Leader relays to the user (run language).
 SUMMARIES = {
     "en": {
-        "resume": ("This Long Horizon run was paused or relaunched. This version does not continue an "
-                   "interrupted run: the project keeps the changes made so far and nothing was rolled back. "
-                   "Start a new run to continue the task."),
+        "resume": ("This Long Horizon run could not continue after it was paused or relaunched ({reason}). The "
+                   "project keeps the changes made so far and nothing was rolled back. Start a new run to "
+                   "continue the task."),
         "unavailable": "Long Horizon Coding could not start: {reason}.",
         "accepted": "The delivered candidate was independently accepted.",
         "partial": ("The project holds candidate {stage!r} (worker status: {status}). It was not independently "
@@ -52,12 +52,13 @@ SUMMARIES = {
                         "holds the accepted candidate."),
         "accepted_drift": ("Candidate {candidate!r} was independently accepted, but the project was changed outside "
                            "this run afterwards: the live project is not the accepted candidate."),
+        "audit_interrupted": ("The candidate was accepted; the later coverage audit was interrupted and the project "
+                              "holds the accepted candidate."),
         "conflict_changed_outside_run": "the project changed outside this run",
         "conflict_unknown_state": "the project state after an error is unknown",
     },
     "cn": {
-        "resume": ("该长程编码运行被暂停或重新启动过。本版本不支持接着执行被中断的运行：项目保留目前已做的修改，"
-                   "没有回滚。如需继续，请重新发起一次运行。"),
+        "resume": "该长程编码运行在暂停或重新启动后无法继续（{reason}）。项目保留目前已做的修改，没有回滚。如需继续，请重新发起一次运行。",
         "unavailable": "长程编码无法启动：{reason}。",
         "accepted": "交付的候选已通过独立验收。",
         "partial": "项目当前为候选 {stage!r}（Worker 状态：{status}），尚未通过独立验收；请查看改动文件和 Worker 总结。",
@@ -69,6 +70,7 @@ SUMMARIES = {
         "restore_conflict": "候选 {candidate!r} 已通过验收，但覆盖审计之后无法把项目恢复到该候选（{reason}）。使用前请先检查项目状态。",
         "audit_error": "候选已通过验收；之后的覆盖审计因错误中止，项目保持为已验收的候选。",
         "accepted_drift": "候选 {candidate!r} 已通过独立验收，但之后项目在本次运行之外被修改：当前项目不等于已验收的候选。",
+        "audit_interrupted": "候选已通过验收；之后的覆盖审计被中断，项目保持为已验收的候选。",
         "conflict_changed_outside_run": "项目在本次运行之外被修改",
         "conflict_unknown_state": "出错后的项目状态未知",
     },
@@ -142,6 +144,8 @@ def build_report(run: LHRun, *, status: str, summary: str, stop_reason: str | No
             for item in run.assumptions
         ],
         "external_changes": run.external_changes,
+        "resumed": max(0, run.ctx.epoch - 1),
+        "paused_seconds": round(float(run.paused_seconds or 0.0)),
         "worker_summary": strip_protocol(run.last_worker_text, _SUMMARY_CHARS),
         "stages": [{"name": stage.name, "status": stage.status, "candidate": stage.candidate}
                    for stage in run.stages],
@@ -149,7 +153,8 @@ def build_report(run: LHRun, *, status: str, summary: str, stop_reason: str | No
     }
     if error:
         report["error"] = error
-    run.write_json("run.json", run.snapshot())
+    run.outcomes["delivered"] = report
+    run.checkpoint()
     run.write_json("result.json", report)
     return report
 
@@ -167,13 +172,14 @@ def _previous_record(run: LHRun) -> dict[str, Any]:
 
 
 def early_report(run: LHRun) -> dict[str, Any] | None:
-    """Report for a run that must not start (resume, unavailable), else ``None``."""
-    if run.is_resume:
+    """Report for a run that must not go on (resume failure, delivered, unavailable), else ``None``."""
+    if run.is_resume and run.resume_error is not None:
         previous = _previous_record(run)
         return {
             "schema": REPORT_SCHEMA,
             "status": "resume_unsupported",
-            "summary": summary_text(run, "resume"),
+            "summary": summary_text(run, "resume", reason=run.resume_error),
+            "resume_error": run.resume_error,
             "stop_reason": "resume_unsupported",
             "last_saved_candidate": previous.get("latest_candidate"),
             "completed_stages": [
@@ -182,6 +188,10 @@ def early_report(run: LHRun) -> dict[str, Any] | None:
             ],
             "artifacts_dir": str(run.ctx.artifacts_root),
         }
+    delivered = run.outcomes.get("delivered")
+    if run.is_resume and isinstance(delivered, dict):
+        # The interrupted epoch already delivered; return the same result.
+        return delivered
     reason = run.unavailable_reason()
     if reason is not None:
         return {

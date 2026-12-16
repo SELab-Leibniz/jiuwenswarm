@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
@@ -47,7 +48,7 @@ from jiuwenswarm.long_horizon.host.scope import (
     ScopedSession,
     scoped_agent,
 )
-from jiuwenswarm.long_horizon.host.workspace import Candidate, changed_paths
+from jiuwenswarm.long_horizon.host.workspace import Candidate, RestoreOutcome, changed_paths
 
 REVIEW_INTERVAL = 2
 SIDE_CALL_SECONDS = 600.0
@@ -611,7 +612,7 @@ async def review_loop(run: LHRun, p1: CodingOutcome) -> LoopOutcome:
     first_purpose = ("acceptance" if run.ready and verification.passed
                      else "feedback" if verification.passed else "diagnostic")
     stop, review = await _reviewed(run, candidate, verification, first_purpose, first=True)
-    number = 0
+    number = stage_number(run, "r")
     while stop is None:
         stop = _loop_stop(run)
         if stop is not None:
@@ -714,6 +715,27 @@ def _loop_stop(run: LHRun) -> str | None:
 # early acceptance audit
 # ----------------------------------------------------------------------
 
+def stage_number(run: LHRun, prefix: str) -> int:
+    """Highest ``<prefix><n>`` candidate number saved so far (0 when none)."""
+    pattern = re.compile(re.escape(prefix) + r"(\d+)")
+    numbers = [int(match.group(1)) for match in map(pattern.fullmatch, run.ws.candidates) if match]
+    return max(numbers, default=0)
+
+
+async def restore_candidate(run: LHRun, candidate: Candidate) -> RestoreOutcome:
+    """Restore the project to ``candidate``; saved as pending until it finished.
+
+    The marker stays set when the restore is interrupted, so a resumed epoch
+    can tell a finished, an unfinished and a disturbed restore apart.
+    """
+    run.pending_restore = candidate.name
+    run.checkpoint()
+    outcome = await run.ws.restore(candidate)
+    run.pending_restore = None
+    run.checkpoint()
+    return outcome
+
+
 async def _project_is_latest(run: LHRun) -> bool:
     latest = run.latest
     if latest is None:
@@ -755,7 +777,7 @@ async def early_audit(run: LHRun, accepted: Candidate) -> str:
     try:
         stalled = 0
         last_gaps: frozenset[str] | None = None
-        number = 0
+        number = stage_number(run, "a")
         while _soft_remaining(run) > MIN_TURN_SECONDS:
             number += 1
             current = run.latest or accepted
@@ -835,7 +857,7 @@ async def early_audit(run: LHRun, accepted: Candidate) -> str:
         if drift or status == "audit_external_change":
             run.acceptance = {**fallback_acceptance, "restore_conflict": "changed_outside_run"}
         else:
-            outcome = await run.ws.restore(fallback)
+            outcome = await restore_candidate(run, fallback)
             if not outcome.restored:
                 run.note(f"could not restore the accepted candidate: {outcome.reason}")
                 run.acceptance = {**fallback_acceptance, "restore_conflict": "changed_outside_run"}
@@ -854,8 +876,10 @@ __all__ = [
     "early_audit",
     "implement_p1",
     "resolve_questions",
+    "restore_candidate",
     "review_candidate",
     "review_loop",
     "reviewer_timeout",
+    "stage_number",
     "worker_timeout",
 ]

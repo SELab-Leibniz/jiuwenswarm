@@ -16,8 +16,8 @@ import hashlib
 import json
 import re
 import time
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import asdict, dataclass, field
+from typing import Any, Mapping
 
 # LH review governance constants.
 DIAGNOSIS_LIMIT = 64
@@ -254,6 +254,21 @@ class ReviewAdmissions:
         self.epoch += 1
         self.consecutive = {"diagnosis": 0, "acceptance": 0}
 
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-ready form (resume state)."""
+        return {"epoch": self.epoch, "consecutive": dict(self.consecutive),
+                "per_input": [[key, category, epoch, count]
+                              for (key, category, epoch), count in self.per_input.items()]}
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "ReviewAdmissions":
+        """Rebuild from :meth:`to_dict`."""
+        consecutive = {"diagnosis": 0, "acceptance": 0}
+        consecutive.update({str(key): int(count) for key, count in (value.get("consecutive") or {}).items()})
+        per_input = {(str(key), str(category), int(epoch)): int(count)
+                     for key, category, epoch, count in value.get("per_input") or []}
+        return cls(epoch=int(value.get("epoch") or 0), consecutive=consecutive, per_input=per_input)
+
 
 def review_input_key(tree: str, checks_digest: str, decisions: list[dict]) -> str:
     """Admission identity of a review input (tree, checks, user decisions)."""
@@ -313,6 +328,28 @@ class ProgressGuard:
         self.diagnosis_paused = False
         self.stop = None
 
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-ready form (resume state)."""
+        value = asdict(self)
+        value["last_gaps"] = sorted(self.last_gaps) if self.last_gaps is not None else None
+        return value
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "ProgressGuard":
+        """Rebuild from :meth:`to_dict`."""
+        gaps = value.get("last_gaps")
+        failures = value.get("last_failures")
+        return cls(
+            last_gaps=frozenset(str(item) for item in gaps) if gaps is not None else None,
+            last_failures=int(failures) if failures is not None else None,
+            last_tree=value.get("last_tree"),
+            no_progress_rounds=int(value.get("no_progress_rounds") or 0),
+            same_gap_rounds=int(value.get("same_gap_rounds") or 0),
+            diagnosis_streak=int(value.get("diagnosis_streak") or 0),
+            diagnosis_paused=bool(value.get("diagnosis_paused")),
+            stop=value.get("stop"),
+        )
+
 
 # ----------------------------------------------------------------------
 # time
@@ -325,6 +362,12 @@ class Timings:
     worker: list[float] = field(default_factory=list)
     checks: list[float] = field(default_factory=list)
     acceptance: list[float] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "Timings":
+        """Rebuild from :func:`dataclasses.asdict` output (resume state)."""
+        return cls(**{name: [float(item) for item in value.get(name) or []]
+                      for name in ("worker", "checks", "acceptance")})
 
 
 def _recent_mean(values: list[float], default: float) -> float:

@@ -115,6 +115,19 @@ class Verification:
         """JSON-ready form for run records and prompts."""
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, value: dict) -> "Verification":
+        """Rebuild a verification saved with :meth:`to_dict` (resume)."""
+        return cls(
+            candidate=str(value["candidate"]),
+            candidate_tree=str(value["candidate_tree"]),
+            checks_digest=str(value["checks_digest"]),
+            status=str(value["status"]),
+            results=[CheckResult(**row) for row in value.get("results") or []],
+            started_at=float(value.get("started_at") or 0.0),
+            duration_seconds=float(value.get("duration_seconds") or 0.0),
+        )
+
     def summary(self, limit: int = 8000) -> str:
         """Compact text for prompts (untrusted diagnostic data)."""
         lines = [f"Public checks on candidate {self.candidate}: {self.status}"]

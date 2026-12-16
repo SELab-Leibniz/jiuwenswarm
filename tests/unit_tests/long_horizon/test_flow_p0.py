@@ -171,21 +171,19 @@ async def test_unexpected_error_returns_a_stopped_report_without_rollback(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_relaunched_run_returns_resume_unsupported_before_any_call(tmp_path):
+async def test_a_resumed_delivered_run_returns_its_result_before_any_call(tmp_path):
     async def behave(scope, number):
-        raise AssertionError("no worker may run on resume")
+        raise AssertionError("no worker may run again after delivery")
 
     async def first(scope, number):
         (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
         return "done"
 
-    await _run_workflow(tmp_path, _Provider(first), _handle(tmp_path))
+    delivered = await _run_workflow(tmp_path, _Provider(first), _handle(tmp_path))
     provider = _Provider(behave)
     report = await _run_workflow(tmp_path, provider, _handle(tmp_path, relaunch="resume"))
-    assert report["status"] == "resume_unsupported"
+    assert report == delivered
     assert provider.calls == []
-    assert report["last_saved_candidate"]["name"] == "p0"
-    assert report["completed_stages"][:3] == ["s0", "p0", "understand"]
 
 
 @pytest.mark.asyncio

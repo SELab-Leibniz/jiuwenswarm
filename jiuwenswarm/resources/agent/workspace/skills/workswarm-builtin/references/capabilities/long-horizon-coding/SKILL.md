@@ -27,13 +27,13 @@ A built-in SwarmFlow workflow that runs one substantial coding task on the curre
    {"task": "<the user's original request>", "time_budget_minutes": 90, "notes": "<optional context>"}
    ```
 3. **While it runs**, do not edit the project and do not dispatch team members to edit it; the workflow owns the project until it returns. Progress appears in the SwarmFlow Monitor.
-4. **Pause and resume.** Pausing works as for any SwarmFlow run. This version does not continue an interrupted Long Horizon run: after a pause, resuming returns a `resume_unsupported` result and ends the run, keeping the changes made so far. Tell the user before they pause.
+4. **Pause and resume.** Pause and resume the run as any SwarmFlow run (`resume_id` with `action`). A resumed run continues from where it was interrupted: finished stages are not repeated, an interrupted coding stage keeps its partial changes and the run goes on from them, and an interrupted understanding, planning or public-check stage starts again. Paused time does not count against the time budget. If the saved state of the run cannot be loaded, resuming returns `resume_unsupported`; the project keeps the changes made so far.
 5. **Report the result.** The SwarmFlow run shows `completed` whenever the workflow returns; the Long Horizon outcome is the `status` field of the returned result:
    - `accepted`: an independent reviewer accepted the delivered changes after the public checks passed;
    - `partial`: changes are in the project but were not accepted;
    - `blocked`: the run could not start or needs a user decision;
    - `stopped`: an error or the token budget ended the run early (nothing was rolled back);
-   - `resume_unsupported`: see step 4.
+   - `resume_unsupported`: a resumed run could not load its saved state (see step 4).
 
    Summarize `summary`, `changed_files`, `public_checks`, `acceptance`, `open_questions` and `assumptions` for the user in their language, and mention `artifacts_dir` for the detailed records. When `project_state` is `changed_outside_run`, say that the project was changed outside the run and no longer equals the reported candidate.
 

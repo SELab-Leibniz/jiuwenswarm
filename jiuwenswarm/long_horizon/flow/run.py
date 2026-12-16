@@ -8,17 +8,20 @@ scratch copies), worker handoffs, public checks and verifications, review and
 acceptance records, and the time windows derived from the run deadline.
 
 Everything here lives in the workflow's own task; records are written under
-``<artifacts_root>/records`` so a run can be inspected after it ends.
+``<artifacts_root>/records`` so a run can be inspected after it ends, and
+``records/state.json`` holds what a resumed epoch needs (see
+:mod:`jiuwenswarm.long_horizon.flow.resume`).
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from jiuwenswarm.long_horizon.errors import LongHorizonHostError
 from jiuwenswarm.long_horizon.flow.governance import ProgressGuard, ReviewAdmissions, Timings
@@ -33,6 +36,17 @@ logger = logging.getLogger(__name__)
 # goal contract replaces it.
 ORIGINAL_REQUIREMENT_ID = ORIGINAL_TASK_CRITERION
 _UNBOUNDED_SECONDS = 365 * 24 * 3600.0
+STATE_SCHEMA = "jiuwenswarm/long-horizon-state/v1"
+STATE_FILE = "state.json"
+# JSON-native LHRun fields saved as they are; typed fields are converted in
+# :meth:`LHRun.state` / :meth:`LHRun.apply_state`.
+_STATE_FIELDS = (
+    "contract", "assumptions", "handoff_diagnostics", "external_changes", "reviews", "acceptance", "brief",
+    "plan", "preparation", "planning_deadline", "clarification_delta", "public_review", "passed_candidates",
+    "user_decisions", "last_acceptance_input", "last_ready_failure_input", "last_feedback_turn", "audit_status",
+    "worker_turns", "last_worker_text", "ready", "milestone_ready", "stop_reason", "notes_log", "scene_unsaved",
+    "project_drift", "outcomes", "pending_restore", "paused_seconds",
+)
 
 
 def facade() -> Any:
@@ -141,6 +155,15 @@ class LHRun:
     notes_log: list[str] = field(default_factory=list)
     scene_unsaved: bool = False
     project_drift: bool = False
+    # Stage outcomes a resumed epoch reuses instead of running the stage again.
+    outcomes: dict[str, Any] = field(default_factory=dict)
+    # Candidate a restore was moving the project to (set until it finished).
+    pending_restore: str | None = None
+    paused_seconds: float = 0.0
+    # Per epoch (not saved): why a resume could not continue, and whether the
+    # project changed while the run was paused.
+    resume_error: str | None = None
+    resume_drift: bool = False
 
     # ------------------------------------------------------------------
     # construction
@@ -227,9 +250,10 @@ class LHRun:
         return [item for item in self.assumptions if item.get("material") and item.get("resolution") == "unresolved"]
 
     def begin_stage(self, name: str) -> StageRecord:
-        """Start recording a stage."""
+        """Start recording a stage (saved at once, so a resume knows what was running)."""
         record = StageRecord(name=name, status="running", started_at=time.time())
         self.stages.append(record)
+        self.checkpoint()
         return record
 
     @staticmethod
@@ -303,7 +327,7 @@ class LHRun:
             "handoff_diagnostics": self.handoff_diagnostics,
             "external_changes": self.external_changes,
             "checks": [asdict(check) for check in self.checks],
-            "verifications": [verification.to_dict() for verification in self.verifications],
+            "verifications": [_compact(verification) for verification in self.verifications],
             "reviews": self.reviews,
             "public_review": self.public_review,
             "passed_candidates": self.passed_candidates,
@@ -315,13 +339,81 @@ class LHRun:
         }
 
     def checkpoint(self) -> None:
-        """Persist ``records/run.json`` (also read by a later resume report)."""
+        """Persist ``records/run.json`` (for people) and ``records/state.json`` (for a resume)."""
         self.write_json("run.json", self.snapshot())
+        self.write_state()
+
+    def state(self) -> dict[str, Any]:
+        """Everything a resumed epoch of this run needs, JSON-ready."""
+        value: dict[str, Any] = {name: getattr(self, name) for name in _STATE_FIELDS}
+        value.update({
+            "schema": STATE_SCHEMA,
+            "run_id": self.run_id,
+            "task": self.task,
+            "language": self.language,
+            "epoch": self.ctx.epoch,
+            "saved_at": time.time(),
+            "deadline_unix": self.ctx.deadline_unix,
+            "windows": asdict(self.windows),
+            "workspace": self.workspace.manifest() if self.workspace is not None else None,
+            "stages": [asdict(stage) for stage in self.stages],
+            "checks": [asdict(check) for check in self.checks],
+            "verifications": [_compact(verification) for verification in self.verifications],
+            "timings": asdict(self.timings),
+            "admissions": self.admissions.to_dict(),
+            "guard": self.guard.to_dict(),
+        })
+        return value
+
+    def apply_state(self, state: Mapping[str, Any]) -> None:
+        """Restore the flow state an earlier epoch saved (the workspace is reloaded separately).
+
+        Raises:
+            KeyError, TypeError, ValueError: The state is malformed.
+        """
+        for name in _STATE_FIELDS:
+            if name in state:
+                setattr(self, name, state[name])
+        self.windows = TimeWindows(**state["windows"])
+        self.stages = [StageRecord(**row) for row in state.get("stages") or []]
+        self.checks = [CheckSpec(**row) for row in state.get("checks") or []]
+        self.verifications = [Verification.from_dict(row) for row in state.get("verifications") or []]
+        self.timings = Timings.from_dict(state.get("timings") or {})
+        self.admissions = ReviewAdmissions.from_dict(state.get("admissions") or {})
+        self.guard = ProgressGuard.from_dict(state.get("guard") or {})
+        if not isinstance(self.outcomes, dict):
+            raise TypeError("saved stage outcomes must be an object")
+        if state.get("language") in ("cn", "en"):
+            self.ctx.language = state["language"]
+
+    def write_state(self) -> None:
+        """Atomically replace ``records/state.json`` (best effort, logged)."""
+        path = self.records_dir / STATE_FILE
+        temporary = path.with_name(f".{STATE_FILE}.{os.getpid()}.tmp")
+        try:
+            payload = json.dumps(self.state(), ensure_ascii=False, sort_keys=True, default=str)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(payload, encoding="utf-8")
+            os.replace(temporary, path)
+        except (OSError, TypeError, ValueError):
+            logger.warning("[long_horizon] resume state not written for %s", self.run_id, exc_info=True)
 
     def note(self, message: str) -> None:
         """Log a control decision to the Monitor and keep it in the record."""
         self.notes_log.append(message)
         log(message)
+
+
+_RECORDED_TAIL_CHARS = 3000
+
+
+def _compact(verification: Verification) -> dict[str, Any]:
+    """A verification for the records, with output tails cut to what prompts use."""
+    value = verification.to_dict()
+    for row in value["results"]:
+        row["stdout_tail"] = row["stdout_tail"][-_RECORDED_TAIL_CHARS:]
+        row["stderr_tail"] = row["stderr_tail"][-_RECORDED_TAIL_CHARS:]
+    return value
 
 
 def start_run() -> LHRun:

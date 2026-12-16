@@ -26,7 +26,7 @@ import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from jiuwenswarm.long_horizon.clarification.compat import Workspace
 from jiuwenswarm.long_horizon.clarification.snapshot import (
@@ -180,6 +180,13 @@ def materialize(candidate: Candidate, destination: Path, *, link_from: Path | No
     return destination.resolve()
 
 
+def _set_aside(path: Path) -> None:
+    """Rename an unrecorded capture out of the way of a new save under its name."""
+    if not (path.exists() or path.is_symlink()):
+        return
+    path.rename(path.with_name(f"{path.name}.unrecorded-{os.urandom(4).hex()}"))
+
+
 class RunWorkspace:
     """S0, candidates and scratch copies for one bound run.
 
@@ -263,6 +270,71 @@ class RunWorkspace:
         await asyncio.to_thread(self._snapshotter.restore, candidate.snapshot)
         self.latest = candidate
         return RestoreOutcome(True)
+
+    # -- resume ---------------------------------------------------------
+
+    def manifest(self) -> dict[str, Any]:
+        """Persistable identity of S0 and the saved candidates, in save order."""
+        def row(candidate: Candidate) -> dict[str, str]:
+            return {
+                "name": candidate.name,
+                "snapshot": os.path.relpath(candidate.snapshot.artifact_root, self.artifacts_root),
+                "manifest_hash": candidate.snapshot.manifest_hash,
+                "tree": candidate.tree,
+            }
+
+        return {
+            "s0": row(self.s0) if self.s0 is not None else None,
+            "candidates": [row(candidate) for candidate in self.candidates.values()],
+            "latest": self.latest.name if self.latest is not None else None,
+        }
+
+    def load_manifest(self, manifest: Mapping[str, Any]) -> None:
+        """Reload S0 and the candidates an earlier epoch of this run saved.
+
+        Every snapshot must still match its recorded manifest digest and tree.
+        Captures that were never recorded (interrupted mid-save) and all
+        scratch copies are discarded, so their names can be used again.
+
+        Args:
+            manifest: A value returned by :meth:`manifest`.
+
+        Raises:
+            WorkspaceSnapshotError: A recorded snapshot is missing or changed.
+        """
+        base = self.artifacts_root.resolve()
+
+        def load(row: Mapping[str, Any]) -> Candidate:
+            root = (base / str(row["snapshot"])).resolve()
+            if not root.is_relative_to(base):
+                raise WorkspaceSnapshotError(f"candidate {row['name']!r} lies outside the run artifacts")
+            snapshot = WorkspaceSnapshotter.load(root, expected_manifest_hash=str(row["manifest_hash"]))
+            tree, files = tree_digest(snapshot)
+            if tree != row["tree"]:
+                raise WorkspaceSnapshotError(f"candidate {row['name']!r} changed after it was saved")
+            return Candidate(name=str(row["name"]), snapshot=snapshot, tree=tree, files=files)
+
+        s0_row = manifest.get("s0")
+        self.s0 = load(s0_row) if s0_row else None
+        self.candidates = {}
+        for row in manifest.get("candidates") or []:
+            candidate = load(row)
+            self.candidates[candidate.name] = candidate
+        latest = manifest.get("latest")
+        self.latest = self.s0 if latest in (None, "s0") else self.candidates.get(str(latest))
+        if latest not in (None, "s0") and self.latest is None:
+            raise WorkspaceSnapshotError(f"latest candidate {latest!r} was not recorded")
+        # Unrecorded captures are moved aside, not deleted: they may be the only
+        # copy when an earlier state could not be written.
+        if self.s0 is None:
+            _set_aside(self.artifacts_root / "s0")
+        candidates_dir = self.artifacts_root / "candidates"
+        if candidates_dir.is_dir():
+            for child in list(candidates_dir.iterdir()):
+                if child.name not in self.candidates and ".unrecorded-" not in child.name:
+                    _set_aside(child)
+        shutil.rmtree(self.artifacts_root / "scratch", ignore_errors=True)
+        self._scratch_counter = 0
 
     # -- scratch --------------------------------------------------------
 

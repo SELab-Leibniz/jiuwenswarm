@@ -12,6 +12,7 @@ published Long Horizon workflow. Every other run is untouched.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from contextvars import Token
@@ -29,6 +30,7 @@ from jiuwenswarm.long_horizon.host.context import (
     LongHorizonConfig,
     bind_run,
     compute_deadline,
+    current_run,
     parse_run_args,
     reset_run,
     resolve_artifacts_root,
@@ -105,16 +107,20 @@ class LongHorizonAwareController(BackgroundTaskController):
     and defers to the parent. Run results and interruption records are handled
     by the workflow itself because ``deregister`` does not know whether the run
     completed, failed or was paused.
+
+    A resumed run registers again under the same run id. While an earlier
+    registration (epoch) of that run is still bound -- it is still unwinding
+    -- the new one does not take the project lock; it waits in ``lh.start``
+    until :meth:`_take_over` succeeds (see ``LHRunContext.take_over``).
     """
 
     def __init__(self) -> None:
         super().__init__()
-        self._lh_bindings: dict[str, tuple[Token, LHRunContext]] = {}
+        self._lh_bindings: dict[str, list[tuple[Token, LHRunContext]]] = {}
 
     def register(self, handle: SwarmflowRunHandle) -> None:
         """Register the handle, then bind the LH context when applicable."""
         super().register(handle)
-        self._unbind(handle.run_id)
         try:
             context = build_run_context(handle)
         except Exception:  # noqa: BLE001 - never break SwarmFlow registration
@@ -122,7 +128,11 @@ class LongHorizonAwareController(BackgroundTaskController):
             return
         if context is None:
             return
-        if context.unavailable_reason is None and context.project_dir is not None:
+        if self._lh_bindings.get(handle.run_id) and context.unavailable_reason is None:
+            context.waiting_for_previous = True
+            context.take_over = lambda: self._take_over(context)
+        if (context.unavailable_reason is None and context.project_dir is not None
+                and not context.waiting_for_previous):
             if locks.try_acquire(context.project_dir, context.run_id):
                 context.lock_held = True
             else:
@@ -130,7 +140,7 @@ class LongHorizonAwareController(BackgroundTaskController):
                     "another Long Horizon run is active on this project "
                     f"(run {locks.holder(context.project_dir)})"
                 )
-        self._lh_bindings[handle.run_id] = (bind_run(context), context)
+        self._lh_bindings.setdefault(handle.run_id, []).append((bind_run(context), context))
         logger.info(
             "[long_horizon] bound run %s (resume=%s, project=%s, unavailable=%s)",
             context.run_id, context.is_resume, context.project_dir, context.unavailable_reason,
@@ -141,20 +151,74 @@ class LongHorizonAwareController(BackgroundTaskController):
         self._unbind(run_id)
         super().deregister(run_id)
 
+    def _take_over(self, context: LHRunContext) -> bool:
+        """Take the project lock once no earlier registration of the run is bound."""
+        bindings = self._lh_bindings.get(context.run_id) or []
+        if any(other is not context for _token, other in bindings) or context.project_dir is None:
+            return False
+        if not locks.try_acquire(context.project_dir, context.run_id):
+            return False
+        context.lock_held = True
+        context.waiting_for_previous = False
+        return True
+
     def bound_context(self, run_id: str) -> LHRunContext | None:
-        """Return the LH context bound for ``run_id`` (diagnostics and tests)."""
-        binding = self._lh_bindings.get(run_id)
-        return binding[1] if binding is not None else None
+        """Return the latest LH context bound for ``run_id`` (diagnostics and tests)."""
+        bindings = self._lh_bindings.get(run_id)
+        return bindings[-1][1] if bindings else None
 
     def _unbind(self, run_id: str) -> None:
-        binding = self._lh_bindings.pop(run_id, None)
-        if binding is None:
+        """Unbind the registration of the calling run task (the oldest one otherwise)."""
+        bindings = self._lh_bindings.get(run_id)
+        if not bindings:
             return
-        token, context = binding
+        mine = current_run()
+        index = next((number for number, (_token, context) in enumerate(bindings) if context is mine), 0)
+        token, context = bindings.pop(index)
+        if not bindings:
+            del self._lh_bindings[run_id]
         reset_run(token)
         if context.lock_held and context.project_dir is not None:
             locks.release(context.project_dir, run_id)
             context.lock_held = False
+        if context.unavailable_reason is None:
+            record_unbound(context)
 
 
-__all__ = ["LongHorizonAwareController", "build_run_context"]
+LIFECYCLE_RECORD = "lifecycle.json"
+
+
+def record_unbound(context: LHRunContext, *, now: float | None = None) -> None:
+    """Append when this registration of the run ended (pause, stop, error or completion).
+
+    A resumed epoch reads the last entry to leave the paused time out of the
+    run's time budget. Best effort: a missing record only makes the resumed
+    run count the time since its last saved state as paused.
+    """
+    path = context.artifacts_root / "records" / LIFECYCLE_RECORD
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+        if not isinstance(entries, list):
+            entries = []
+        entries.append({"epoch": context.epoch, "bound_at": context.bound_at,
+                        "unbound_at": time.time() if now is None else now})
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
+    except (OSError, ValueError):
+        logger.warning("[long_horizon] lifecycle record not written for %s", context.run_id, exc_info=True)
+
+
+def last_unbound_at(artifacts_root: Path) -> float | None:
+    """When the latest registration of the run ended, if recorded."""
+    path = artifacts_root / "records" / LIFECYCLE_RECORD
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    times = [float(entry["unbound_at"]) for entry in entries if isinstance(entry, dict)
+             and isinstance(entry.get("unbound_at"), (int, float))] if isinstance(entries, list) else []
+    return max(times) if times else None
+
+
+__all__ = ["LIFECYCLE_RECORD", "LongHorizonAwareController", "build_run_context", "last_unbound_at",
+           "record_unbound"]

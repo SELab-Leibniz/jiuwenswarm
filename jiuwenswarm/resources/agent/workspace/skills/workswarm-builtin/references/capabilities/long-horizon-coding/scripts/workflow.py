@@ -3,6 +3,8 @@
 This script only orchestrates. Every stage, prompt and policy lives in the
 built-in ``jiuwenswarm.long_horizon`` package; the host binds a run to its
 project only when this exact published script is launched (digest-checked).
+A resumed run calls the same stages again: each returns its saved outcome
+when it already finished, so the run continues where it was interrupted.
 """
 
 from swarmflow import phase
@@ -26,7 +28,7 @@ META = {
 
 
 async def run(args):
-    state = lh.start(args)
+    state = await lh.start(args)
     early = lh.early_report(state)
     if early is not None:
         return early

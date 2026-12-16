@@ -7,7 +7,7 @@ The workflow script only orchestrates; every stage lives here::
     from jiuwenswarm.long_horizon.flow import lh
 
     async def run(args):
-        run = lh.start(args)
+        run = await lh.start(args)
         early = lh.early_report(run)
         if early is not None:
             return early
@@ -21,30 +21,39 @@ The workflow script only orchestrates; every stage lives here::
 
 ``lh.start`` raises a host error when the script was not launched as the
 trusted built-in workflow (no bound host context), so an unpublished copy can
-never reach the host layer.
+never reach the host layer. On a SwarmFlow resume it reloads the saved state;
+every stage then returns its saved outcome instead of running again (see
+:mod:`.resume`).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Any
 
 from jiuwenswarm.long_horizon.errors import RECOVERABLE
 from jiuwenswarm.long_horizon.errors import BudgetExhausted as _BudgetExhausted
-from jiuwenswarm.long_horizon.flow.implement import CodingOutcome, implement_p0, save_failure_scene
-from jiuwenswarm.long_horizon.flow.loop import LoopOutcome, audit_triggered, early_audit, implement_p1, review_loop
+from jiuwenswarm.long_horizon.flow import resume
+from jiuwenswarm.long_horizon.flow.implement import CodingOutcome, save_failure_scene
+from jiuwenswarm.long_horizon.flow.implement import implement_p0 as _implement_p0
+from jiuwenswarm.long_horizon.flow.loop import LoopOutcome, audit_triggered, early_audit, review_loop
+from jiuwenswarm.long_horizon.flow.loop import implement_p1 as _implement_p1
 from jiuwenswarm.long_horizon.flow.public_checks import PublicChecks, adopt_checks, verify
 from jiuwenswarm.long_horizon.flow.public_checks import public_checks as _public_checks
 from jiuwenswarm.long_horizon.flow.report import build_report, early_report, restore_conflict_text, summary_text
 from jiuwenswarm.long_horizon.flow.run import LHRun, start_run
-from jiuwenswarm.long_horizon.flow.understand import Understanding, plan, understand
-from jiuwenswarm.long_horizon.host.workspace import Candidate
+from jiuwenswarm.long_horizon.flow.understand import Understanding
+from jiuwenswarm.long_horizon.flow.understand import plan as _plan
+from jiuwenswarm.long_horizon.flow.understand import understand as _understand
+from jiuwenswarm.long_horizon.host.workspace import Candidate, view_identity
 
 logger = logging.getLogger(__name__)
 
 
-def start(args: Any) -> LHRun:
-    """Bind the flow to the host context of this run.
+async def start(args: Any) -> LHRun:
+    """Bind the flow to the host context of this run; on a resume, reload its saved state.
 
     Args:
         args: The workflow ``args`` (already parsed by the host binding; kept
@@ -55,25 +64,92 @@ def start(args: Any) -> LHRun:
             built-in workflow inside a Team Code session.
     """
     _ = args
-    return start_run()
+    run = start_run()
+    if run.ctx.waiting_for_previous:
+        await _wait_for_previous(run)
+    if run.unavailable_reason() is None:
+        if run.is_resume:
+            await resume.resume_run(run)
+        else:
+            run.checkpoint()
+    return run
+
+
+PREVIOUS_EPOCH_WAIT_SECONDS = 120.0
+_PREVIOUS_EPOCH_POLL_SECONDS = 0.5
+
+
+async def _wait_for_previous(run: LHRun) -> None:
+    """A resume arrived while the interrupted epoch was still unwinding: wait for it."""
+    deadline = time.monotonic() + PREVIOUS_EPOCH_WAIT_SECONDS
+    take_over = run.ctx.take_over
+    while take_over is not None and not take_over():
+        if time.monotonic() >= deadline:
+            run.ctx.unavailable_reason = (
+                "the interrupted run did not stop in time, or another Long Horizon run holds the project"
+            )
+            return
+        await asyncio.sleep(_PREVIOUS_EPOCH_POLL_SECONDS)
 
 
 async def freeze(run: LHRun) -> Candidate:
     """Freeze S0 (the pre-run project state and its read-only view)."""
+    if run.ws.s0 is not None and "s0" in run.outcomes:
+        return run.ws.s0
     record = run.begin_stage("s0")
     s0 = await run.ws.freeze_s0()
+    identity = await asyncio.to_thread(view_identity, run.ws.s0_view())
     run.end_stage(record, "completed", candidate=s0.name)
     run.note(f"S0 frozen: {len(s0.files)} files")
-    run.checkpoint()
+    resume.mark_done(run, "s0", {"view_identity": identity})
     return s0
+
+
+async def implement_p0(run: LHRun, s0: Candidate) -> CodingOutcome:
+    """P0: the first implementation draft on the live project."""
+    saved = resume.coding_outcome(run, "p0")
+    if saved is not None:
+        return saved
+    outcome = await _implement_p0(run, s0)
+    resume.store_coding_outcome(run, "p0", outcome)
+    return outcome
+
+
+async def understand(run: LHRun, s0: Candidate) -> Understanding | None:
+    """Clarification, recall and localization on S0 (``None`` when Plan already finished)."""
+    if "plan" in run.outcomes:
+        return None
+    return await _understand(run, s0)
+
+
+async def plan(run: LHRun, s0: Candidate, understanding: Understanding | None) -> None:
+    """Goal Contract, Initial Plan and the brief (skipped when already finished)."""
+    if "plan" in run.outcomes or understanding is None:
+        return
+    await _plan(run, s0, understanding)
+    resume.mark_done(run, "plan")
 
 
 async def public_checks(run: LHRun, s0: Candidate) -> PublicChecks:
     """Generate and independently review public checks; adopt them when P1 may use them."""
+    saved = resume.public_checks_outcome(run)
+    if saved is not None:
+        return saved
     result = await _public_checks(run, s0)
     if result.complete or not run.ctx.config.require_complete_public_review:
         adopt_checks(run, result)
+    resume.store_public_checks(run, result)
     return result
+
+
+async def implement_p1(run: LHRun, p0: CodingOutcome) -> CodingOutcome:
+    """P1: the planned implementation on top of P0."""
+    saved = resume.coding_outcome(run, "p1")
+    if saved is not None:
+        return saved
+    outcome = await _implement_p1(run, p0)
+    resume.store_coding_outcome(run, "p1", outcome)
+    return outcome
 
 
 def may_implement(run: LHRun, checks: PublicChecks) -> bool:
@@ -81,7 +157,8 @@ def may_implement(run: LHRun, checks: PublicChecks) -> bool:
     return checks.complete or not run.ctx.config.require_complete_public_review
 
 
-_AUDIT_SUMMARY = {"fallback_retained": "audit_fallback", "audit_error": "audit_error"}
+_AUDIT_SUMMARY = {"fallback_retained": "audit_fallback", "audit_error": "audit_error",
+                  "audit_interrupted": "audit_interrupted"}
 
 
 async def _check_drift(run: LHRun) -> None:
@@ -106,10 +183,26 @@ async def deliver_partial(run: LHRun, p0: CodingOutcome, checks: PublicChecks) -
 
 
 async def review(run: LHRun, p1: CodingOutcome) -> LoopOutcome:
-    """The review loop, then the early coverage audit of an accepted candidate."""
-    outcome = await review_loop(run, p1)
-    if outcome.accepted and outcome.candidate is not None and audit_triggered(run):
+    """The review loop, then the early coverage audit of an accepted candidate.
+
+    After an interruption the loop starts again from the latest candidate; an
+    interrupted audit is not repeated: the accepted candidate is delivered.
+    """
+    outcome = resume.loop_outcome(run)
+    if outcome is None:
+        start, outcome = resume.review_start(run, p1)
+        if outcome is None:
+            outcome = await review_loop(run, start)
+        resume.store_loop_outcome(run, outcome)
+    if not outcome.accepted or outcome.candidate is None or "audit" in run.outcomes:
+        return outcome
+    if resume.audit_interrupted(run):
+        run.audit_status = await resume.recover_audit(run)
+    elif audit_triggered(run):
         run.audit_status = await early_audit(run, run.latest or outcome.candidate)
+    else:
+        return outcome
+    resume.mark_done(run, "audit", run.audit_status)
     return outcome
 
 

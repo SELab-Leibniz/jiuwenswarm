@@ -161,6 +161,13 @@ class LHRunContext:
             raising inside SwarmFlow's synchronous registration callback).
         language: Harness language (``cn`` / ``en``) of the model-visible
             copy, fixed when the run is bound.
+        epoch: 1 for the first registration of the run, then one more for
+            every resumed registration (keeps call ids and SwarmFlow labels
+            of a resumed epoch distinct).
+        waiting_for_previous: An earlier registration of the same run was
+            still bound when this one registered; the project lock is taken
+            through ``take_over`` once it is gone.
+        take_over: Tries to take the project lock for a waiting registration.
     """
 
     run_id: str
@@ -179,6 +186,9 @@ class LHRunContext:
     lock_held: bool = False
     unavailable_reason: str | None = None
     language: str = "en"
+    epoch: int = 1
+    waiting_for_previous: bool = False
+    take_over: Callable[[], bool] | None = field(default=None, repr=False)
     _memo: dict[str, Any] = field(default_factory=dict, repr=False)
     _counters: dict[str, int] = field(default_factory=dict, repr=False)
 
@@ -197,7 +207,11 @@ class LHRunContext:
         """Return a run-unique, deterministic call id for ``stage``."""
         number = self._counters.get(stage, 0) + 1
         self._counters[stage] = number
-        return f"{stage}-{number}"
+        return f"{stage}-{number}" if self.epoch <= 1 else f"{stage}-e{self.epoch}-{number}"
+
+    def remember(self, key: str, value: Any) -> None:
+        """Seed :meth:`once` with a result an earlier epoch of the run computed."""
+        self._memo.setdefault(key, value)
 
     async def once(self, key: str, compute: Callable[[], Awaitable[T]]) -> T:
         """Run a host operation at most once per run for ``key``.
