@@ -14,7 +14,8 @@ replays a cached result. Instead every stage records its outcome in
 * leaves the paused time out of the time budget;
 * skips the finished stages and starts the interrupted one again;
 * keeps the partial changes of an interrupted coding stage as that stage's
-  candidate (status ``interrupted``) and goes on from them;
+  candidate (status ``interrupted``) and goes on from them (P0 / P1 that
+  had not changed the project yet simply run again);
 * restarts the review loop from the latest candidate, keeping the recorded
   reviews, checks, fuses and progress guard;
 * returns the project to the accepted candidate when the coverage audit was
@@ -98,7 +99,11 @@ async def resume_run(run: LHRun) -> None:
     run.paused_seconds = float(run.paused_seconds or 0.0) + paused
     for verification in run.verifications:
         run.ctx.remember(f"verify:{verification.candidate_tree}:{verification.checks_digest}", verification)
-    await _recover_interrupted(run)
+    try:
+        await _recover_interrupted(run)
+    except (OSError, WorkspaceSnapshotError) as exc:
+        run.resume_error = f"the interrupted stage could not be recovered ({type(exc).__name__}: {str(exc)[:200]})"
+        return
     run.note(f"resumed (epoch {run.ctx.epoch}) after {paused:.0f}s; finished stages are not repeated")
     run.checkpoint()
 
@@ -122,10 +127,11 @@ async def _check_s0_view(run: LHRun) -> None:
 
 
 def _paused_seconds(run: LHRun, state: dict[str, Any]) -> float:
-    """Time between the end of the interrupted epoch and this one."""
-    saved_at = float(state.get("saved_at") or run.ctx.bound_at)
+    """Time between the end of the interrupted epoch and now (waiting for it included)."""
+    now = time.time()
+    saved_at = float(state.get("saved_at") or now)
     last_active = max(saved_at, last_unbound_at(run.ctx.artifacts_root) or 0.0)
-    return max(0.0, run.ctx.bound_at - last_active)
+    return max(0.0, now - last_active)
 
 
 def _shift_windows(run: LHRun, state: dict[str, Any], paused: float) -> None:
@@ -169,6 +175,9 @@ async def _recover_interrupted(run: LHRun) -> None:
             run.external_changes.append({"during": "pause", "expected_candidate": latest.name})
             run.resume_drift = True
             run.note("the project changed while the run was paused")
+        return
+    if unchanged and coding.name in ("p0", "p1"):
+        run.note(f"stage {coding.name} was interrupted before it changed the project; it runs again")
         return
     # The interrupted worker's partial result becomes that stage's candidate.
     name = coding.name if coding.name not in run.ws.candidates else f"{coding.name}-interrupted"

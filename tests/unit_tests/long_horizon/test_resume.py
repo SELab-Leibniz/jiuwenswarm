@@ -319,3 +319,19 @@ async def test_a_resume_waits_until_the_interrupted_epoch_is_unbound(tmp_path, m
     await asyncio.gather(first_epoch(), second_epoch())
     assert locks.holder(tmp_path / "project") is None
     assert controller.bound_context("run-1") is None
+
+
+@pytest.mark.asyncio
+async def test_a_p1_interrupted_before_any_change_runs_again(tmp_path, reviewed_checks):
+    async def pause_in_p1(scope, prompt):
+        if scope.stage == "p1":
+            raise WorkflowAborted()
+        (scope.root / "feature.py").write_text("print('draft')\n", encoding="utf-8")
+        return "Draft."
+
+    await _paused(_Provider(coding=pause_in_p1), _handle(tmp_path))
+    resumed = _Provider(coding=_writes("print('ok')\n"))
+    report = await _run(resumed, _handle(tmp_path, relaunch="resume"))
+    assert report["status"] == "accepted", report
+    assert resumed.coding_stages == ["p1"]
+    assert report["acceptance"]["candidate"] == "p1"
