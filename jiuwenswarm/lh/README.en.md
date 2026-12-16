@@ -5,6 +5,11 @@ This package embeds the shared controller from
 `SOURCE.json` records the full revision, file hashes and integration adaptations.
 The native bridge remains in `jiuwenswarm.long_horizon`.
 
+When a task specifies how inputs map to results, the Worker self-check prompt
+asks the author to verify each pairing and its value, distinguish repeated
+items, and check ordering only when required. Reviewer prompts and acceptance
+criteria stay unchanged.
+
 ```bash
 jiuwenswarm --lh "Fix issue #123" --cwd /path/to/repo
 jiuwenswarm-process --lh --task task.md --cwd /path/to/repo --verify "pytest -q"

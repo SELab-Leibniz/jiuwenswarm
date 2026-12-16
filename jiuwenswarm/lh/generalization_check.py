@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-GENERALIZATION_CHECK_GUIDANCE_VERSION = "generalization-self-check/v2"
+GENERALIZATION_CHECK_GUIDANCE_VERSION = "generalization-self-check/v14"
 
 
 def worker_generalization_check_guidance() -> str:
@@ -20,6 +20,8 @@ def worker_generalization_check_guidance() -> str:
         "contract. After adding or changing a helper or contract, exercise the actual existing caller or public entry "
         "point on the final candidate and compare it with that independent expectation. Where the task has a "
         "relevant boundary or transition (multiple callers, error or empty input, before/after state), include it. "
+        "When the contract links inputs to results, verify each required pairing and its value. "
+        "Distinguish repeated items and check their order only where the contract requires it. "
         "For each check, report the command, expected result and observed outcome; report an unavailable, unrun or "
         "failed check honestly.\n"
     )

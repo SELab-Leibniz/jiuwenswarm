@@ -45,7 +45,13 @@ def test_consumer_boundary_guidance_is_generic_scoped_and_versioned():
     worker = worker_generalization_check_guidance()
     reviewer = reviewer_generalization_check_guidance()
 
-    assert GENERALIZATION_CHECK_GUIDANCE_VERSION == "generalization-self-check/v2"
+    assert GENERALIZATION_CHECK_GUIDANCE_VERSION == "generalization-self-check/v14"
+    binding = (
+        "When the contract links inputs to results, verify each required pairing and its value. "
+        "Distinguish repeated items and check their order only where the contract requires it. "
+    )
+    assert worker.count(binding) == 1
+    assert binding not in reviewer
     assert audit_generalization_check_guidance() == reviewer
     for text in (worker, reviewer):
         assert "existing consumer or caller" in text
