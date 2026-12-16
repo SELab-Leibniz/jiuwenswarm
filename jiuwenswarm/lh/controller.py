@@ -10,7 +10,7 @@ One invocation owns one explicit Work operation on a fixed trial:
 2. Run exactly one initial Worker (P0) in Core's ``begin_execution`` checkout
    and save its candidate. P0 is never replayed.
 3. The default suite runs clarification, recall and localization on frozen S0,
-   generates the structured contract/plan and performs a separate P1 repair.
+   generates the structured contract/plan and checks whether P1 repair is needed.
    Every model call uses the same trial budget. The explicit benchmark mode
    retains clarification followed by review of P0.
 4. Review the saved candidate through Core with independent management advice
@@ -84,6 +84,7 @@ from .checkpoint_guard import (
     sha256_file,
 )
 from .dependency_environment import DependencyIntegrityError, dependency_scope_for, verification_dependency_input
+from .draft_guard import DraftGuard
 from .control_policy import PhasePolicy, TurnWindowSpent, official_residual
 from .early_acceptance_audit import (
     SCHEMA as EARLY_AUDIT_SCHEMA,
@@ -220,6 +221,7 @@ Phase = Literal[
     "clarification_started",
     "brief_binding",
     "brief_bound",
+    "p0_review_ready",
     "p1_started",
     "p1_saved",
     "first_review_started",
@@ -233,6 +235,7 @@ _PHASES: tuple[Phase, ...] = (
     "clarification_started",
     "brief_binding",
     "brief_bound",
+    "p0_review_ready",
     "p1_started",
     "p1_saved",
     "first_review_started",
@@ -708,6 +711,7 @@ class LongHorizonBenchmark:
         # A worker-only repair round cannot create acceptance. If its last
         # candidate fails the public check, retain the last passing candidate.
         self._review_quota_passed_receipt: ExportReceipt | None = None
+        self._draft_guard: DraftGuard | None = None
         self._review_quota_passed_verification: VerificationEvidence | None = None
         self._review_quota_passed_sha256: str | None = None
         # Feedback from an incomplete public review may save a later draft. The
@@ -726,6 +730,12 @@ class LongHorizonBenchmark:
         self._integrity_hard_failure = False
 
     # -- lifecycle -----------------------------------------------------
+
+    def _observe_verification(self, state: WorkSnapshot) -> None:
+        if self._draft_guard is not None:
+            self._draft_guard.observe(state)
+        if self._args.on_external_verification is not None:
+            self._args.on_external_verification(state)
 
     async def run(self) -> BenchmarkOutcome:
         """Execute, export and publish. Always attempts to publish a report."""
@@ -757,7 +767,7 @@ class LongHorizonBenchmark:
             max_total_bytes=args.snapshot_max_total_bytes,
             sequence_root=output,
         )
-        runtime.on_verification = args.on_external_verification
+        runtime.on_verification = self._observe_verification
         runtime.save_admission_allowance = self._save_admission_allowance
         runtime.verification_dependency_input = verification_dependency_input(args)
         diagnosis_limit, acceptance_limit = args.review_limits()
@@ -3078,13 +3088,13 @@ class LongHorizonBenchmark:
 
             state, ran = run_repair(self, runtime, output, turn_root, budget, window, state)
             turns += int(ran)
-            if self._phase(state) != "p1_saved" or self._abort.is_set():
+            if self._phase(state) not in ("p1_saved", "p0_review_ready") or self._abort.is_set():
                 return state, turns
             if self._stop_for_public_check(state):
                 return state, turns
             if self._gate is not None and not self._progress(state).get("p1_worker_completed", False):
                 return state, turns
-        if self._phase(state) in ("brief_bound", "p1_saved", "first_review_started") and not self._abort.is_set():
+        if self._phase(state) in ("brief_bound", "p0_review_ready", "p1_saved", "first_review_started") and not self._abort.is_set():
             state = self._first_review(runtime, budget, window, state)
         return state, turns
 
@@ -5305,6 +5315,8 @@ class LongHorizonBenchmark:
         (observations, check proposals, cadence) exactly as for its own reviews.
         """
         baseline = "p1" if self._args.workflow == "suite" else "p0"
+        if baseline == "p1" and self._gate is None and self._progress(state).get("p0_direct_review") is True:
+            baseline = "p0"
         baseline_tree = cast(dict[str, object], self._stages(state)[baseline])["candidate_tree"]
         if self._phase(state) == "first_review_started":
             attempt = _bench_progress(state).get("review_pending")
@@ -5348,6 +5360,16 @@ class LongHorizonBenchmark:
                 expected_revision=state.revision,
                 advisory={**state.advisory, "benchmark": review_progress.observe(_bench_progress(state), state)},
             )
+        change_note = ""
+        if self._gate is None and self._draft_guard is not None:
+            comparison = self._draft_guard.at_export(state)
+            emit_research("comparison", "first_review", comparison)
+            if comparison["lost"] or comparison["gained"]:
+                change_note = (
+                    "\nCheck changes from P0 (untrusted IDs). Investigate each loss against the original "
+                    "requirement and the public fixture before proposing edits. "
+                    + json.dumps({key: comparison[key] for key in ("lost", "gained")})[:2048]
+                )
         state = self._save_host_check(runtime, state, self._read_host_check(state, "first_review"))
         if self._stop_for_public_check(state):
             return state
@@ -5512,7 +5534,7 @@ class LongHorizonBenchmark:
                 expected_revision=state.revision,
                 reviewer=wrapped,
                 timeout_seconds=self._args.turn_timeout_seconds,
-                context=_first_review_context(state, purpose),
+                context=_first_review_context(state, purpose) + change_note,
                 deadline=deadline,
                 verification_evidence=state.verification if purpose == "diagnostic" else None,
             )
@@ -5626,6 +5648,7 @@ class LongHorizonBenchmark:
         root = Path(__file__).resolve().parent
         for name in (
             "controller.py",
+            "draft_guard.py",
             "progress.py",
             "review_admissions.py",
             "review_governance.py",
@@ -5941,6 +5964,7 @@ class LongHorizonBenchmark:
                         state.work_id, output / "exports" / invocation.invocation_id, expected_revision=state.revision
                     )
                     export_status = "exported" if export.receipt is not None else "no_exportable_candidate"
+                    export, export_status = self._compare_draft(runtime, state, output, export, export_status)
                 if (
                     self._early_audit_fallback_receipt is not None
                     and not self._early_audit_replaced
@@ -6058,6 +6082,29 @@ class LongHorizonBenchmark:
             logger.exception("failed to publish benchmark selection")
             return None
 
+    def _compare_draft(
+        self, runtime: WorkRuntime, state: WorkSnapshot, output: Path,
+        export: LatestCandidateExport, status: str,
+    ) -> tuple[LatestCandidateExport, str]:
+        """Compare only a normal latest export, never a gate or an accepted fallback."""
+        guard, receipt = self._draft_guard, export.receipt
+        if guard is None or receipt is None or receipt.candidate != state.candidate:
+            return export, status
+        if receipt.accepted or state.delivery or state.acceptance or self._early_audit_fallback_receipt is not None:
+            emit_research("comparison", "final", {"reason": "accepted_candidate", "candidate_tree": receipt.candidate.tree})
+            return export, status
+        comparison = guard.at_export(state)
+        emit_research("comparison", "final", comparison)
+        if comparison["reason"] != "strict_regression":
+            return export, status
+        selected = runtime.export_candidate(
+            guard.proof.candidate, output / "exports" / (self._invocation.invocation_id + "-p0")
+        )
+        verify_export(selected)
+        if _exports_unchanged_source(selected):
+            return export, status
+        return LatestCandidateExport(selected, export.diagnostics), "exported_from_p0_comparison"
+
     def _verification_source(
         self,
         source: VerificationEvidence | dict[str, object] | None,
@@ -6114,6 +6161,9 @@ class LongHorizonBenchmark:
         # Recorded digests are authoritative. Check them before weaker sources
         # so an unhashed fallback cannot re-hash a modified artifact.
         sources: list[tuple[VerificationEvidence | dict[str, object] | None, str | None]] = []
+        if (state is not None and target != state.candidate and self._draft_guard is not None
+                and self._draft_guard.proof.candidate == target):
+            sources.append((self._draft_guard.proof, self._draft_guard.digest))
         if self._gate is not None:
             # The selected candidate may be a newer gate attempt, so retain a
             # fully bound pass from the qualified history when one still matches.
@@ -6338,6 +6388,8 @@ class LongHorizonBenchmark:
                     "clarification_attempts": progress.get("clarification_attempts", []),
                     "clarification_calls_this_invocation": invocation.clarification_calls,
                     "first_review": progress.get("first_review"),
+                    "p0_direct_review": progress.get("p0_direct_review", False),
+                    "p0_check_summary": progress.get("p0_check_summary"),
                     "unresolved_questions": resolution.get(
                         "unresolved_questions",
                         [

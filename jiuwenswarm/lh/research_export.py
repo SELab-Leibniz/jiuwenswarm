@@ -55,6 +55,9 @@ _TOKEN_PARAMETER = re.compile(r"([,(][ \t]*token[ \t]*):(?=[ \t]*string[ \t]*[,)
 _TOKEN_DECLARATION = re.compile(
     r"^([+ -][ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]+(?:[\w$]+)?[Tt]oken[ \t]*)="
     r"(?=[ \t]*(?:[\w$]+\.(?:trim|slice|substring|split|toLowerCase|toUpperCase)\("
+    # Optional chaining and indexed captures with an empty fallback are
+    # parser expressions. Never exempt a quoted value or an arbitrary RHS.
+    r"|(?:[\w$]+\?|[\w$]+\[\d+\]!?|\([\w$]+\[\d+\][ \t]*\?\?[ \t]*(?:''|\"\")\))\.trim\(\)"
     r"|\([ \t]*[\w$]+[ \t]*:[ \t]*string[ \t]*[,)]))"
 )
 
@@ -312,7 +315,7 @@ class ResearchLog:
         if suite and "initial-plan.json" not in self.files:
             self.planning("contract", suite.get("goal_contract"))
             self.planning("plan", suite.get("initial_plan"))
-        if suite.get("public_verification") and phase in {"p1_started", "p1_saved"}:
+        if suite.get("public_verification") and phase in {"p0_review_ready", "p1_started", "p1_saved"}:
             self._json("verification/public-checks.json", suite["public_verification"])
         marker = updates.get("partial_review_feedback")
         if isinstance(marker, dict):
@@ -328,6 +331,9 @@ class ResearchLog:
                                                   "from_tree", "from_checkpoint", "candidate_tree",
                                                   "candidate_checkpoint", "fixed", "lost", "progress"),
                     })
+
+    def comparison(self, point: str, decision: dict) -> None:
+        self._line("review/candidate-comparisons.jsonl", {"action": point, **decision})
 
     def replan(self, ref: Any, status: str, plan: dict) -> None:
         self._line("review/planning.jsonl", {
@@ -478,7 +484,8 @@ class ResearchLog:
             }
         selection["latest_check_error"] = report.get("latest_check_error")
         horizon = report.get("long_horizon") or {}
-        selection.update(_pick(horizon, "phase", "workflow", "first_review", "resolution_round_count"))
+        selection.update(_pick(horizon, "phase", "workflow", "first_review", "resolution_round_count",
+                               "p0_direct_review", "p0_check_summary"))
         selection["clarification_attempts"] = [
             _pick(item, "status", "admitted_calls", "reason", "started_at", "finished_at")
             for item in horizon.get("clarification_attempts", []) if isinstance(item, dict)

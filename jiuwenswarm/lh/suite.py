@@ -29,6 +29,7 @@ from .budget_origin import validate_cutoff
 from .capacity import model_content_limit
 from .confirmed_behavior import CONFIRMED_BEHAVIOR_CHECK
 from .dependency_environment import DependencyIntegrityError, dependency_scope_for
+from .draft_guard import DraftGuard
 from .evidence import contained, sha256_bytes
 from .harbor_unified.public_check_outcome import POINTER as HOST_RECEIPT_POINTER
 from .harbor_unified.public_check_outcome import RPC_CLIENT, RPC_SOCKET, is_rpc_public_check_command
@@ -1403,6 +1404,10 @@ class ManagedReviewer:
                 "with the check runner's inherited PATH. Use a non-login shell unless login behavior is required. "
                 "Create any private temporary directory the command selects before launching tools that use it. "
                 "Distinguish setup failure from a failed behavioral assertion. "
+                "For a proposed repair, compare each changed expectation to the public contract. "
+                "Preserve any earlier compliant behavior. Probe a fresh context for reversible state and "
+                "test the interaction of defaults and explicit options in every supported order. "
+                "A passing generated example alone cannot settle these cases. "
                 "For a UI hit test, locate the intended element from the public interface and compare the hit "
                 "element with that DOM object (or an intended interactive descendant). Use a specific ID as a "
                 "requirement only if the contract specifies it. Check that a direct hit passes and a genuinely "
@@ -1552,6 +1557,80 @@ async def _prepare_suite_legacy(
     }
 
 
+def _draft_guidance(guard: DraftGuard | None) -> str:
+    observations = (
+        "Recorded P0 outcomes by check ID (diagnostic data): " + json.dumps(guard.summary()) + "\n"
+        if guard is not None else ""
+    )
+    return (
+        observations
+        + "Before editing, reproduce a concrete gap against the original task or public API. "
+        "Check the fixture and expected result independently. A generated assertion, plan or an "
+        "unavailable environment alone cannot establish a defect. Preserve working behavior, including "
+        "compatible representations, round trips and alternate input orders. Make the smallest justified "
+        "fix, then replay previously passing cases. If no gap is established, retain P0 unchanged.\n\n"
+    )
+
+
+def _measure_draft(controller: Any, runtime: Any, state: Any, deadline: float) -> Any:
+    """Run the frozen S0 proposals through Core before opening a P1 workdir."""
+    if controller._gate is not None or controller._args.verify_command or controller._phase(state) != "brief_bound":
+        return state
+    verification = state.advisory["long_horizon_suite"].get("public_verification") or {}
+    checks = verification.get("checks")
+    if verification.get("status") != "ready" or not checks:
+        return state
+    original = {"suite-" + c["id"]: _suite_shell_command(c["command"]) for c in checks}
+    state = register_suite_checks(runtime, state)
+    # A suspended, superseded or supplemental definition needs its own review.
+    if len(state.checks) != len(original) or any(
+        not _active_suite_definition(row, state.contract["goal"])
+        or original.get(row["name"]) != row["command"] for row in state.checks
+    ):
+        return state
+    sealed = controller._stages(state)["p0"]
+    ref = state.candidate
+    if (ref.checkpoint, ref.tree) != (sealed["candidate_checkpoint"], sealed["candidate_tree"]):
+        raise RuntimeStateError("P0 comparison requires the sealed checkpoint")
+    if state.verification is None:
+        state = runtime.verify_candidate(state.work_id, expected_revision=state.revision, deadline=deadline)
+    proof = state.verification
+    if proof is None or proof.candidate != ref or state.candidate != ref:
+        return state
+    guard = DraftGuard.capture(proof, state.contract_revision)
+    if {name: command for name, _, command in guard.outcomes} != original:
+        return state
+    guard.observe(state)
+    controller._draft_guard = guard
+    summary = guard.summary()
+    emit_research("comparison", "before_p1", {
+        "p0_tree": ref.tree, "checks": summary, "reason": "direct_review" if guard.green else "repair",
+    })
+    return controller._advance(runtime, state, "brief_bound", p0_check_summary=summary)
+
+
+def _direct_review(controller: Any, runtime: Any, output: Path, turn_root: Path, state: Any) -> Any:
+    """Hand the real P0 to the independent reviewer without manufacturing P1."""
+    from jiuwenswarm.pact_core.benchmark import review_progress
+
+    record = controller._stages(state)["p0"]
+    suite = state.advisory["long_horizon_suite"]
+    handoff = controller._artifacts.evidence_checkpoint(
+        output_root=output, turn_root=turn_root, stage="pact-handoff",
+        snapshot=controller._artifacts.load_stage_snapshot(output, record),
+        metadata={
+            "work_id": state.work_id, "revision": state.revision, "candidate_tree": state.candidate.tree,
+            "baseline": "p0", "goal_contract_sha256": suite["goal_contract_sha256"],
+            "initial_plan_sha256": suite["initial_plan_sha256"],
+        },
+    )
+    handoff.update(candidate_tree=state.candidate.tree, baseline="p0")
+    return controller._advance(
+        runtime, state, "p0_review_ready", stages={"handoff": handoff}, p0_direct_review=True,
+        benchmark=review_progress.observe(dict(state.advisory["benchmark"]), state),
+    )
+
+
 def _run_repair_legacy(
     controller: Any, runtime: Any, output: Path, turn_root: Path, budget: Any, window: Any, state: Any
 ):
@@ -1564,10 +1643,19 @@ def _run_repair_legacy(
     if stop:
         controller._invocation.stop_reason = stop
         return state, False
+    state = _measure_draft(controller, runtime, state, deadline)
+    guard = controller._draft_guard
+    if guard is not None and guard.green:
+        return _direct_review(controller, runtime, output, turn_root, state), False
+    stop = budget.stop_reason(deadline, purpose="implementation")
+    if stop or _model_window_closed(controller):
+        controller._invocation.stop_reason = stop or "window_budget_exhausted"
+        return state, False
     prompt = (
         "[SUITE_P1_REPAIR]\nRepair the saved P0 using the clarification and Initial Plan below. "
         "This is a separate implementation pass before the first PACT review. Preserve correct P0 behavior. "
         "Run relevant public checks; report PACT_REVIEW_READY on a line of its own when ready.\n\n"
+        + _draft_guidance(guard)
         + state.advisory["long_horizon_suite"]["brief"]
         + _p1_public_checks(state, controller._args.verify_command)
         + (

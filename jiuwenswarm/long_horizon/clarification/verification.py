@@ -781,6 +781,14 @@ find no value in the empty control. These controls exercise the reader; evaluate
 Construct a fixture that satisfies the public preconditions for each named variant. Check for documented exceptions
 that would select a different behavior with the same inputs. A working control for one variant cannot establish
 that a different variant's prerequisites are satisfied.
+For reversible state changes, exercise a round trip in a fresh compatible context when supported. Use distinct
+non-default values, mutate after capture, and compare public observations before and after restoration. Distinguish
+portable data from context-local handles. Require exact identity or encoding only where the public contract does.
+For interacting options, exercise both operation orders where legal, including explicit overrides and defaults.
+Pick inputs for which ignoring either option changes the observed result. Respect specified precedence.
+Use an explicit assertion that executes against the candidate and makes the command fail on a wrong result.
+For JS/TS, verify the local loader, module format and test discovery from the inspected checkout. Run a standalone
+probe through a supported entry point. Avoid unbuilt outputs, silent zero-test success and guessed runner flags.
 When checking agreement with a nonempty set of public records, exercise the applicable claims against candidate
 behavior. Track the number of comparisons and fail on uncovered required claims, including zero comparisons.
 An unrelated control, registered feature or aggregate count cannot stand in for those comparisons. If the public
@@ -839,6 +847,10 @@ needed to audit its assumptions. The draft's claims and expected outputs are NOT
 the original requirement or established public API behavior; check fixtures against the ENTIRE Goal Contract.
 Look especially for unsupported control declarations, contradictory defaults, identity-dependent comparisons,
 unresolved schema references, implementation-detail assertions and checks that pass without exercising the target.
+Trace two compliant implementations with different internal representations through the proposed assertions.
+Remove accidental constraints that reject either one. Then trace a broken implementation that drops a value or
+ignores an option and identify the exact assertion that catches it. Check that import, setup and discovery work
+before that assertion. If a required observation cannot be made reliably, return unavailable for that criterion.
 For a comparison over public records, trace the branch where relevant inputs exist but none match.
 Reject success on that branch unless zero matches is itself the requested behavior.
 For a record extractor, independently inspect the public example or schema used for the control and trace the

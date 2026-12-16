@@ -793,6 +793,8 @@ async def test_action_order_evidence_reaches_native_generation_and_review(
         if "-review-" in stage:
             assert "independently inspect the public example or schema" in prompt
             assert "what the submitted extractor returns for each control" in prompt
+            assert "two compliant implementations" in prompt
+            assert "trace a broken implementation" in prompt
             assert "wrong subject or opposite state" in prompt
             assert "otherwise-correct report in the wrong place or form" in prompt
             assert "a valid statement citing placeholder wording" in prompt
@@ -802,6 +804,9 @@ async def test_action_order_evidence_reaches_native_generation_and_review(
         assert "CHRYS_PACT_SOURCE_WORKSPACE" not in prompt and "JIUWENSWARM_PACT_SOURCE_WORKSPACE" not in prompt
         assert "including zero comparisons" in prompt
         assert "preconditions for each named variant" in prompt
+        assert "round trip in a fresh compatible context" in prompt
+        assert "both operation orders" in prompt
+        assert "an explicit assertion that executes" in prompt
         assert "earlier actions" in prompt and "older reachable revisions" in prompt
         assert "A shared commit leaves their relative order unknown" in prompt
         assert "Require separate commits only when the public requirement explicitly requires them" in prompt

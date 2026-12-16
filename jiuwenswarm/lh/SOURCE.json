@@ -89,7 +89,8 @@
     "Add one typed public-evidence supplement per criterion phase inside the native model; it reuses the original investigation/synthesis sessions, stage receipt, deadline and admission, and never expands the frozen discovered candidate set. A failed optional turn remains failed-attempt audit data with its usage, while completed-turn provenance stays strict.",
     "Project bounded public-review diagnostics (original 1-based criterion index, phase, stop class, completion counts and supplement metrics) into lh.finished; legacy outcome keys and direct --lh stdout stay unchanged. A global timeout clears inherited lane attribution before stamping unknown.",
     "Deliberate local adaptation of the bundled pact_core/benchmark/budget.py from the original `pact-core==0.2.0.dev0+bytes1.deadline1.turns1.checklifecycle1` wheel (named in pact_core.wheel and pinned by pact_core.sha256): the optional public-evidence supplement projects a bounded sequence (its investigation/synthesis plus the criterion's already-known mandatory independent review calls) under the durable ledger lock, and keeps review/candidate capacity for later calls. The source_files digest is the shipped local content; the pact_core.sha256 wheel digest remains the original upstream artifact 190ea348e1897c76159a65dd6e604cfb1e63a9fca5dd0776c092420b5675611f and does not validate adapted installed bytes. The original upstream budget.py digest was b635b2c41b14cd2ec5760905aef43a55ed84e3cbdcf9b5dc972456795513fd76.",
-    "With a finite or opaque shared role-call limit, the native public-review group skips optional public-evidence supplements while another original criterion is unfinished. A fresh per-call validated completion set gates both generation and review before any consumption marker or call; scoped guards are restored per group, and the direct multi-criterion path applies the same pending check. Explicitly uncapped, single/last-criterion and no-admission calls keep the existing optional opportunity, and mandatory repairs and both independent reviews are unchanged."
+    "With a finite or opaque shared role-call limit, the native public-review group skips optional public-evidence supplements while another original criterion is unfinished. A fresh per-call validated completion set gates both generation and review before any consumption marker or call; scoped guards are restored per group, and the direct multi-criterion path applies the same pending check. Explicitly uncapped, single/last-criterion and no-admission calls keep the existing optional opportunity, and mandatory repairs and both independent reviews are unchanged.",
+    "Measure the sealed legacy P0 before repair. Compare identical behavioral checks at unaccepted export and permit independent review of verified P0. Audit public fixtures for portable observations and option interactions. Keep safe TypeScript token transformations replayable in opt-in debug."
   ],
   "companion_wheels": {
     "pathspec": {
@@ -173,7 +174,7 @@
       "source_sha256": "a2ada25efb4c34b53ce977cf30500ae8671e5bd2d6a07e20ea10a2bc94a74484"
     },
     "jiuwenswarm/lh/controller.py": {
-      "sha256": "c20a0d6f33700f4ca2372acad89cd05f9b5446a6210473fc671acd8f35c66df7",
+      "sha256": "d70474bdc437d495840d99c2ab920c30338208bfd86bc8c4a37988fdc2bcdadb",
       "source": "src/long_horizon/controller.py",
       "source_sha256": "a2a623bbcc31fb6a9b36bf245bc7bee34d4ea6a2033c15a96786ef62082a3471"
     },
@@ -185,6 +186,9 @@
     },
     "jiuwenswarm/lh/dependency_layouts.py": {
       "sha256": "a7eaa6a47293f5ab014a3f16979d56bf24f89d732f16878dccb5a652ca4014b0"
+    },
+    "jiuwenswarm/lh/draft_guard.py": {
+      "sha256": "2b0fa44c5838222d13f79c89114dfc6189e93ef749a7bbd059638a4ba7fffa6c"
     },
     "jiuwenswarm/lh/early_acceptance_audit.py": {
       "sha256": "03d4a1d7c70d6883f23cc7bc49b7f5cd333a09efe7eca703051ffdc05ac9b95e",
@@ -361,7 +365,7 @@
       "source_sha256": "66b1bea5c7fdde643d139745083d7e3742dc929ff1a28d35f7c5a2f478a141b1"
     },
     "jiuwenswarm/lh/research_export.py": {
-      "sha256": "6be8c7aa447e3f89571bbd6d3cb0d66f935d887a63fea9690b7de66a954b4040"
+      "sha256": "64f549e88991749e2b22ba88de3fff3ab0be21ef59b81d2a4cd17295baa9d487"
     },
     "jiuwenswarm/lh/review_admissions.py": {
       "sha256": "3272b7f6f3527cc95aade0afe45c1a759ae95b23e0e3b970f96fa82d7a99e884",
@@ -418,7 +422,7 @@
       "source_sha256": "75159a820e82dd918c3c694ebe6639c425accc8854cbe2d5e17a6b8afcf4c0af"
     },
     "jiuwenswarm/lh/suite.py": {
-      "sha256": "99b1bb6f01cd905188cfaa603ca3ac6265c93128c9fe947d18f5c630327a7389",
+      "sha256": "933b8ea607eca43148b03f121f37216d7a81fc91bfe9798aa27e0b62c8ab11f1",
       "source": "src/long_horizon/suite.py",
       "source_sha256": "bbcc073b2a38499294d076c0153a1c05c0614b5d15e481ae10ab8de9e60d9f7b"
     },
@@ -542,7 +546,7 @@
       "source_sha256": "ad417502cd6f5cbbf5807d6f5ad9b59f85aea074cfa4c0eb1993ed99bddcc282"
     },
     "jiuwenswarm/long_horizon/clarification/verification.py": {
-      "sha256": "1c9af4eb01b69ab368527a27bea8c7c7bdbeba6fd35e042559587de90b54fdc8",
+      "sha256": "925e1868aae3c6a976325f2659faccf719bcfa465c7b9176159ae1516a7d7c05",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/verification.py",
       "source_sha256": "2bd8632944cdecef9f40e81557008951a101f019348473bebdeabdeca0fed7c7"
     },

@@ -135,7 +135,12 @@ async def test_research_keeps_the_same_accepted_repair(tmp_path, monkeypatch, en
     assert index[2]["patch"] == index[1]["patch"]
     assert read(root / "verification/repair-001-results.json")["runs"][0]["checkpoint"] == index[2]["checkpoint"]
     assert index[-1]["patch"] == index[1]["patch"]
-    assert read(root / "verification/p0-results.json") == {"status": "not_run"}
+    first = read(root / "verification/p0-results.json")["runs"][0]
+    assert first["checkpoint"] == index[0]["checkpoint"]
+    assert first["status"] == "failed"
+    assert {row["command_sha256"] for row in first["checks"]} == {
+        row["command_sha256"] for row in read(root / "verification/p1-results.json")["runs"][0]["checks"]
+    }
     assert read(root / "verification/p1-results.json")["runs"][0]["status"] == "passed"
     assert read(root / "review/acceptance.json")["accepted"]
     selection = read(root / "selection.json")
@@ -150,6 +155,46 @@ async def test_research_keeps_the_same_accepted_repair(tmp_path, monkeypatch, en
         assert (replay / run.project.draft_path).read_text() == (
             COMPLETE if row["stage"] == "p1" else Script().first_draft
         )
+
+
+@pytest.mark.asyncio
+async def test_hosted_p0_is_published_after_independent_review_with_no_fictitious_p1(tmp_path):
+    logs = tmp_path / "logs"
+    root = logs / "lh-research"
+    run = await run_hosted(
+        tmp_path, BehavioralScript(first_draft=COMPLETE, acceptance_verdict="complete", planner_replies_plan=True),
+        "--max-stalled-turns", "2", "--max-role-calls", "48", "--lh-diagnostics-dir", str(logs), "--debug",
+    )
+    assert run.delivered_words() == COMPLETE
+    assert run.report["internal_accepted"]
+    assert run.report["long_horizon"]["p0_direct_review"]
+    assert verify_manifest(root)["status"] == "finished"
+    index = read(root / "candidates/index.json")
+    assert "p1" not in {entry["stage"] for entry in index}
+    assert index[-1]["tree"] == index[0]["tree"]
+    assert read(root / "verification/p1-results.json") == {"status": "not_run"}
+    assert read(root / "verification/p0-results.json")["runs"][0]["status"] == "passed"
+    decisions = [json.loads(row) for row in (root / "review/candidate-comparisons.jsonl").read_text().splitlines()]
+    assert any(d.get("reason") == "direct_review" and d["p0_tree"] == index[0]["tree"] for d in decisions)
+
+
+@pytest.mark.asyncio
+async def test_hosted_export_replays_the_stronger_unaccepted_p0(tmp_path):
+    logs = tmp_path / "logs"
+    root = logs / "lh-research"
+    run = await run_hosted(
+        tmp_path, BehavioralScript(
+            first_draft=SUFFIX_REPAIRED, later_drafts=(Script().first_draft,), planner_replies_plan=True,
+        ),
+        "--max-stalled-turns", "2", "--max-role-calls", "48", "--lh-diagnostics-dir", str(logs), "--debug",
+    )
+    assert run.delivered_words() == SUFFIX_REPAIRED
+    assert not run.report["internal_accepted"]
+    index = read(root / "candidates/index.json")
+    assert index[0]["tree"] != index[1]["tree"]
+    assert index[-1]["tree"] == index[0]["tree"]
+    decisions = [json.loads(row) for row in (root / "review/candidate-comparisons.jsonl").read_text().splitlines()]
+    assert any(d.get("reason") == "strict_regression" and d["lost"] and not d["gained"] for d in decisions)
 
 
 def test_debug_requires_an_exact_switch_and_never_a_directory_alone(tmp_path):
@@ -172,6 +217,10 @@ def test_typescript_parameter_and_string_operations_keep_replayable_patches(tmp_
         "+const parseToken = (token: string): Unit => {\n"
         "+    const firstToken = text.slice(index + 1).trim();\n"
         "+    const token = text.trim().toLowerCase();\n"
+        "+    const endToken = rawEnd?.trim().toLowerCase();\n"
+        "+    const maxToken = (minmaxMatch[2] ?? '').trim();\n"
+        "+    const rawToken = parts[2]!.trim();\n"
+        "+    const moreToken = (parts[2] ?? \"\").trim().toLowerCase();\n"
         "+};\n"
     )
     with research.recording(True, tmp_path / "logs", tmp_path / "repo") as log:
@@ -183,6 +232,12 @@ def test_typescript_parameter_and_string_operations_keep_replayable_patches(tmp_
             "+const token = 'sample-value-here';",
             "+const accessToken = 'sample-value-here';",
             "+const token = raw_sample_value;",
+            "+const accessToken = (parts[2] ?? 'sample-value-here').trim();",
+            "+const maxToken = (parts[2] ?? '').trim(); const token = 'abc123';",
+            "+const maxToken = parts[2]!.trim(); // private-example-value",
+            "+const accessToken = 'value'.trim();",
+            "+const token = env['SECRET'];",
+            "+const token = abc?.trim(); const password = 'sample-value';",
             "+const token = text.trim(); const secret = 'other-value';",
             "+const token = text.trim(); // private-example-value",
             "+const token = text.trim(); // ghp_" + "a" * 24,

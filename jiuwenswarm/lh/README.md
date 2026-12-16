@@ -174,9 +174,16 @@ partial 候选的 `verified_workspace_tree` 仍为 `null`，也不会被标记�
 已转给其他所有者，拒绝路径只释放自己的句柄，不改动该标记。
 
 默认工作流为 `suite`：S0 → P0 → S0 上澄清/定位 → Goal Contract / Initial Plan →
-P1 → 审查与修复循环 → 验收与交付，由 PACT Core 管理公开检查与接纳。各阶段
+按需执行 P1 → 审查与修复循环 → 验收与交付，由 PACT Core 管理公开检查与接纳。各阶段
 模型调用通过 `jiuwenswarm-process --run-json -` 进入原生机器接口
 （`jiuwenswarm.long_horizon.worker.JiuwenWorker`）。
+
+legacy 路径在没有外部 `--verify` 且生成的公开检查完整时，先对封存的 P0 跑同一套检查。
+若每项均有可确认的通过证据，P0 直接进入独立评审，P1 记为 `not_run`。评审仍可要求继续修复。
+否则 P1 先核实缺口，并复查原先通过的行为。若本次运行结束时尚未验收，且最新稿在同一契约、
+同一组公开行为检查上有退步、无新增通过项，控制器可改为导出 P0。检查变更、环境问题、
+证据缺失或结果不明时不据此回选。此比较不会授予验收或覆盖宿主门禁。调试模式下
+`review/candidate-comparisons.jsonl` 记录比较依据。
 
 bounded 和 legacy 两条路径都会把可复现的公开命令交给 P1。由公开复审准备好的检查同时列出 ID
 和目标准则。若 Core 已暂停同名检查，或当前命令与该准则已审过的方法不同，P1 会省略这条方法。

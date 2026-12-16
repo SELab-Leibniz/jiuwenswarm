@@ -387,6 +387,70 @@ async def test_generated_public_checks_are_reviewed_and_run_on_real_candidate(tm
     assert report["public_verification"]["status"] == "passed"
 
 
+@pytest.mark.asyncio
+async def test_public_green_p0_reaches_independent_review_without_speculative_edit(tmp_path, git_repo_factory):
+    class WorkingDraft(SuiteAgent):
+        def run_turn(self, request):
+            if request.prompt.startswith("[SUITE_P1_REPAIR]"):
+                self.calls.append(("[SUITE_P1_REPAIR]", request.workdir, request.prompt))
+                (request.workdir / "greeting.txt").write_text("hello\n\n")
+                return TurnResult(status="completed", final_text="PACT_REVIEW_READY\n", output_source="scripted", exit_code=0)
+            if self.role == "worker" and "first implementation" in request.prompt:
+                self.calls.append(("draft", request.workdir, request.prompt))
+                (request.workdir / "greeting.txt").write_text("hello\n")
+                return TurnResult(status="completed", final_text="PACT_REVIEW_READY\n", output_source="scripted", exit_code=0)
+            return super().run_turn(request)
+
+    args, calls = replace(trial(tmp_path, git_repo_factory), verify_command=None), []
+    outcome = await LongHorizonBenchmark(args, plugin=plugin(calls, agent_factory=WorkingDraft)).run()
+    report = json.loads(outcome.selection.read_text())
+    assert not outcome.internal_failure, report["internal_failure"]
+    assert "reviewer" in [label for label, _, _ in calls]
+    assert "[SUITE_P1_REPAIR]" not in [label for label, _, _ in calls]
+    stages = report["long_horizon"]["stages"]
+    assert "p1" not in stages
+    assert stages["handoff"]["baseline"] == "p0"
+    assert report["candidate"]["tree"] == stages["p0"]["candidate_tree"]
+    assert report["public_verification"]["candidate"] == report["candidate"]
+    assert (args.workdir / "greeting.txt").read_text() == "hello\n"
+
+
+@pytest.mark.asyncio
+async def test_p0_survives_a_strict_regression_without_inheriting_acceptance(tmp_path, git_repo_factory):
+    class RegressingWorker(SuiteAgent):
+        def run_turn(self, request):
+            if request.prompt.startswith("[SUITE_PLANNER]"):
+                return TurnResult(status="completed", final_text=json.dumps(PLAN), output_source="scripted", exit_code=0)
+            reply = super().run_turn(request)
+            if request.prompt.startswith("[SUITE_PUBLIC_VERIFICATION]"):
+                proposal = json.loads(reply.final_text)
+                proposal["checks"].append({
+                    "id": "nonempty",
+                    "target_ac_ids": ["greeting"],
+                    "command": shlex.join([sys.executable, "-c", "from pathlib import Path; "
+                                            "assert Path('greeting.txt').read_text().strip()"]),
+                    "rationale": "The requested greeting is nonempty.",
+                })
+                return replace(reply, final_text=json.dumps(proposal))
+            if self.role == "worker" and "first implementation" not in request.prompt and (
+                request.prompt.startswith("[SUITE_P1_REPAIR]") or not request.prompt.startswith("[SUITE_")
+            ):
+                (request.workdir / "greeting.txt").write_text("")
+            return reply
+
+    args = replace(trial(tmp_path, git_repo_factory), verify_command=None, max_turns=2)
+    outcome = await LongHorizonBenchmark(args, plugin=plugin([], agent_factory=RegressingWorker)).run()
+    report = json.loads(outcome.selection.read_text())
+    stages = report["long_horizon"]["stages"]
+    assert report["core_candidate"]["tree"] == stages["p1"]["candidate_tree"]
+    assert report["candidate"]["tree"] == stages["p0"]["candidate_tree"]
+    assert report["public_verification"]["candidate"] == report["candidate"]
+    assert report["public_verification"]["status"] == "failed"
+    assert not report["internal_accepted"] and not report["delivered"]
+    assert (Path(report["export"]["snapshot"]) / "greeting.txt").read_text() == "draft\n"
+    assert not (args.workdir / "greeting.txt").exists()
+
+
 def test_p1_check_budget_includes_the_complete_rendered_section(monkeypatch):
     from jiuwenswarm.lh import suite as suite_module
 

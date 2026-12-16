@@ -173,9 +173,17 @@ Work's operation marker passed to another owner while the save waited, the
 refusal releases its own handle and leaves that marker untouched.
 
 The default `suite` workflow freezes S0, runs P0, investigates the original
-requirements on S0, constructs a Goal Contract and Initial Plan, runs P1, and
+requirements on S0, constructs a Goal Contract and Initial Plan, runs P1 when needed, and
 enters PACT's review, repair, acceptance and delivery loop. The `benchmark`
 workflow remains available as an explicit alternative.
+
+With a complete generated suite and no external `--verify`, legacy measures the sealed P0 first.
+If all checks verifiably pass, P0 goes straight to independent review and P1 is recorded as `not_run`.
+Review can still request repairs. Otherwise P1 must establish a concrete gap and retest working behavior.
+At normal export in the same invocation, an unaccepted latest candidate can yield to P0 if it loses
+passes and gains none under the same contract and identical behavioral checks. Method changes, missing
+evidence, setup failures or ambiguous results prevent this choice. The comparison conveys no acceptance
+and cannot override a host gate. Debug logs the reason in `review/candidate-comparisons.jsonl`.
 
 Both bounded and legacy P1 requests include reproducible public commands.
 Methods prepared by public review include their check ID and target criteria.
