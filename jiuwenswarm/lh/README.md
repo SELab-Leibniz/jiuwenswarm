@@ -210,6 +210,9 @@ benchmark、unhosted 和直接 `--lh` 不受影响。
 `--lh-diagnostics-dir <目录>` 在运行结束时向该目录原子写入 `lh-public-review.json`（不超过 1 MB）：Goal Contract 的各条标准、
 公开评审如何结束及模型给出的 unavailable 理由、每条标准的结局与公开检查数、supplement 补读的相对路径；不含 prompt、证据、文件内容、
 命令输出或补丁。写入失败不影响运行，只体现在 `lh.finished.diagnostics` 中；不传时行为不变。
+在 hosted LH 运行中，显式传入 `--debug` 或 `--lh-debug` 才会在诊断目录（默认 `/logs/agent`）下增量写入
+`lh-research/`。每次运行使用独立目录。候选补丁按内容去重，重放时按 `candidates/index.json` 的顺序读取，
+并核对 `manifest.json` 的哈希。敏感信息过滤或 50 MiB 总量上限可能导致补丁缺失，缺失的阶段不可推断得分。
 `--dependency-parity verifier`（只在 hosted suite 下生效）把任务镜像原地安装的依赖树逐字节交给检查，与 verifier 运行补丁时使用的树一致：
 不看布局与 lock，只要求每个外层 `node_modules` 是真实目录、其下没有入库文件、其中的每个文件和链接都被入库规则忽略（目录本身不必，
 `git status` 不会列出它，例如 `**/node_modules/**`）；指向工作区内（包括 arena 所拷贝的调用方

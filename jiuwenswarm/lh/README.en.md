@@ -634,6 +634,12 @@ exits nonzero.
   read. No prompt, evidence, file content, command output or patch is included. A
   failed write never affects the run and shows only in `lh.finished.diagnostics`;
   without the option nothing changes.
+- Hosted LH writes incremental evidence to `lh-research/` only with the explicit
+  `--debug` or `--lh-debug` switch. Use a separate diagnostics directory for
+  each trial (default `/logs/agent`). Follow `candidates/index.json` in order
+  and verify hashes in `manifest.json` before replaying deduplicated patches.
+  Sensitive data filters and the 50 MiB limit can omit patches. Leave scores
+  unknown for stages without replayable evidence.
 - `--dependency-parity verifier` (hosted suite only) hands the checks the
   dependency tree the task image installed, byte for byte and in place, as the
   verifier runs the delivered patch against it: whatever the layout or lock, each

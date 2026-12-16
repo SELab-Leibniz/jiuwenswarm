@@ -14,6 +14,8 @@ from uuid import uuid4
 
 from jiuwenswarm.pact_core.runtime import RuntimeContractError
 
+from .research_export import emit as emit_research
+
 
 def _bytes(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
@@ -145,3 +147,4 @@ class PlanningCheckpoint:
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
+        emit_research("planning", stage, payload)

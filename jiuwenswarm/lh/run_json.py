@@ -57,6 +57,7 @@ from .partial_review_feedback import sanitize_projection
 from .public_review_export import export_public_review
 from .publication import apply_candidate, caller_tracked, git_env
 from .public_review import sanitize_review_diagnostics
+from .research_export import emit, recording
 from .runtime_error_diagnostics import sanitize_runtime_error_category
 
 LH_EVENT_ENABLED = "lh.enabled"
@@ -132,7 +133,13 @@ def parse_lh_arguments(argv: list[str]) -> argparse.Namespace:
     # accepted abbreviation such as ``--clarification-budget-rat``. Only this
     # run-json parser gets the sentinel default; the direct CLI keeps 0.20.
     parser.set_defaults(clarification_budget_ratio=None)
+    parser.add_argument(
+        "--lh-debug", "--debug", dest="lh_debug", action="store_true",
+        help="Archive bounded research evidence under --lh-diagnostics-dir (default /logs/agent).",
+    )
     options = parser.parse_args(argv)
+    if options.lh_debug and not {"--lh-debug", "--debug"}.intersection(argv):
+        raise LHArgumentError("spell --lh-debug in full to enable research evidence")
     ratio = options.clarification_budget_ratio
     options.clarification_budget_ratio_explicit = ratio is not None
     if ratio is None:
@@ -866,7 +873,11 @@ async def run_lh_document(
     options.trial_id = options.trial_id or "1"
     options.task_id = options.task_id or f"run-{writer.request_id}"
     writer.session_id = f"lh-{writer.request_id}"
-    with tempfile.TemporaryDirectory(prefix="jiuwenswarm-lh-arena-") as scratch:
+    debug = getattr(options, "lh_debug", False)
+    with (
+        recording(debug, getattr(options, "lh_diagnostics_dir", None), target) as research,
+        tempfile.TemporaryDirectory(prefix="jiuwenswarm-lh-arena-") as scratch,
+    ):
         scratch_path = Path(scratch)
         capture = _prepare_hosted_arena(options, target, scratch_path, budget)
         # The arena's committed tree: the capture moves only ignored roots out of it.
@@ -930,6 +941,7 @@ async def run_lh_document(
                     await asyncio.gather(publication, return_exceptions=True)
                     raise
             except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                emit("error", exc, "publication")
                 detail = exc.stderr.decode(errors="replace") if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.stderr, bytes) else str(exc)
                 apply_error = f"{type(exc).__name__}: {detail}"[:2000]
         usage = collect_usage(options.output)
@@ -1012,6 +1024,14 @@ async def run_lh_document(
             and outcome.stop_reason == "memory_pressure"
         ):
             finished_payload["memory_pressure"] = memory_pressure
+        if debug:
+            emit("finish", finished_payload, usage)
+            finished_payload["research"] = {
+                "written": bool(research and research.final_size),
+                "bytes": research.final_size if research else 0,
+                "truncated": bool(research and research.omitted),
+                "write_errors": research.errors if research else 1,
+            }
         _event(writer, LH_EVENT_FINISHED, finished_payload)
     code = outcome_exit_code(outcome)
     if code == 0 and apply_error is not None:

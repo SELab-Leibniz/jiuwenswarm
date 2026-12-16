@@ -293,6 +293,7 @@ def load_plugin(options: argparse.Namespace) -> Any:
     from jiuwenswarm.long_horizon.worker import JiuwenWorker
 
     from .plugins.jiuwen import JiuwenPlugin
+    from .research_export import native_usage_observer
 
     args = arguments_from_namespace(options)
     worker = JiuwenWorker(
@@ -301,6 +302,7 @@ def load_plugin(options: argparse.Namespace) -> Any:
         source_commit=os.environ.get("JIUWENSWARM_SUITE_COMMIT", ""),
         default_timeout_seconds=args.turn_timeout_seconds,
     )
+    worker.usage_observer = native_usage_observer()
     return JiuwenPlugin(worker=worker, transport_recovery=options.native_transport_recovery)
 
 
