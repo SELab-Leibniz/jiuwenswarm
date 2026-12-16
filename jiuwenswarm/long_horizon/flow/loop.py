@@ -504,6 +504,8 @@ def _parse_resolutions(text: str | None, rows: list[dict]) -> list[dict]:
 
 async def _ask_user(run: LHRun, rows: list[dict]) -> str | None:
     """Ask through ``human()``: the configured timeout, at most half the time beyond the acceptance reserve."""
+    if run.ctx.unattended:
+        return None
     share = (_soft_remaining(run) - _acceptance_reserve(run)) / 2
     if share < MIN_TURN_SECONDS / 2:
         return None

@@ -144,7 +144,9 @@ async def _execute_duplex(writer: OneShotWriter) -> OneShotRunResult:
         raise MachineInputError(str(error)) from error
 
 
-async def _execute_document(source: str, writer: OneShotWriter) -> OneShotRunResult:
+async def _execute_document(
+    source: str, writer: OneShotWriter, *, skill_name: str | None = None
+) -> OneShotRunResult:
     if source == "-":
         from jiuwenswarm.channels.process_cli.duplex_input import (
             DuplexInputError,
@@ -162,6 +164,20 @@ async def _execute_document(source: str, writer: OneShotWriter) -> OneShotRunRes
     writer.request_id = run_input.request_id or writer.request_id
     run_input = prepare_workspace(run_input)
     await asyncio.sleep(0)
+    if skill_name is not None:
+        # Configure core logging before importing Runtime. Its default log
+        # directory is cwd, which here is also the evaluated source tree.
+        from jiuwenswarm.common.utils import (
+            configure_openjiuwen_core_logging,
+            configure_openjiuwen_runtime_logging,
+        )
+
+        configure_openjiuwen_runtime_logging()
+        configure_openjiuwen_core_logging()
+        from jiuwenswarm.channels.process_cli.swarm_skill_runner import run_swarm_skill
+
+        return await run_swarm_skill(run_input, writer, skill_name=skill_name)
+
     from jiuwenswarm.channels.process_cli.machine import run_with_signals
     from jiuwenswarm.channels.process_cli.duplex_control import DuplexController
 
@@ -215,21 +231,30 @@ def _run_async(
 
 
 def execute_source(
-    source: str, *, conflicting_arguments: bool = False, json_lines: bool = False
+    source: str,
+    *,
+    conflicting_arguments: bool = False,
+    json_lines: bool = False,
+    skill_name: str | None = None,
 ) -> int:
     """Read exactly one request and exit; never enter REPL or spawn a worker."""
     with protocol_stdout() as output, command_signals() as signals:
         writer = OneShotWriter(output, request_id=str(uuid.uuid4()))
         try:
-            if conflicting_arguments:
+            if conflicting_arguments or (json_lines and skill_name is not None):
                 option = "--run-jsonl" if json_lines else "--run-json"
                 raise MachineInputError(
-                    f"{option} cannot be combined with legacy execution arguments."
+                    f"{option} cannot be combined with legacy execution arguments or duplicate options."
                 )
+            if skill_name is not None:
+                from jiuwenswarm.long_horizon.host.trust import SKILL_NAME
+
+                if skill_name != SKILL_NAME:
+                    raise MachineInputError(f"Unsupported Swarm Skill. Use --swarm-skill {SKILL_NAME}.")
             if json_lines:
                 result = _run_async(_execute_duplex(writer), signals)
             else:
-                result = _run_async(_execute_document(source, writer), signals)
+                result = _run_async(_execute_document(source, writer, skill_name=skill_name), signals)
         except MachineInputError as error:
             writer.request_id = error.request_id or writer.request_id
             result = _failure(writer, code=error.code, message=str(error), exit_code=2)

@@ -28,6 +28,7 @@ from jiuwenswarm.channels.process_cli.model_options import (
     validate_model_options,
 )
 from jiuwenswarm.common.runtime_model_config import runtime_model_config
+from jiuwenswarm.long_horizon.host.trust import SKILL_NAME as LH_SKILL_NAME
 
 
 def _configure_forwarded_stdio(args: argparse.Namespace) -> None:
@@ -228,6 +229,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="执行一份机器 JSON 请求并输出版本化 JSONL；- 从标准输入读取至 EOF。",
     )
     parser.add_argument(
+        "--swarm-skill",
+        metavar="NAME",
+        help=f"用 Team Code 执行指定的内置 Swarm Skill，仅与 --run-json 配合使用。支持 {LH_SKILL_NAME}。",
+    )
+    parser.add_argument(
+        "--lh",
+        action="store_const",
+        dest="swarm_skill",
+        const=LH_SKILL_NAME,
+        help=f"--swarm-skill {LH_SKILL_NAME} 的简写。",
+    )
+    parser.add_argument(
         "--run-jsonl",
         action="store_true",
         help="一次进程内按行接收 run、answer、cancel；任务结束即退出。",
@@ -338,6 +351,19 @@ def _write_stderr(stream: TextIO, message: str) -> None:
     stream.flush()
 
 
+def _valid_run_json_args(argv: list[str], source: str, skill_name: str | None) -> bool:
+    """Allow one document and at most one exact skill selector, in either order."""
+    documents = (["--run-json", source], [f"--run-json={source}"])
+    if skill_name is None:
+        return argv in documents
+    selectors = (["--lh"], ["--swarm-skill", skill_name], [f"--swarm-skill={skill_name}"])
+    return any(
+        argv == document + selector or argv == selector + document
+        for document in documents
+        for selector in selectors
+    )
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -377,16 +403,17 @@ def main() -> None:
             _report_machine_failure(code, streams.stderr, streams.log_path)
         sys.exit(code)
     if args.run_json is not None:
-        command_args = sys.argv[1:]
-        standalone = command_args == ["--run-json", args.run_json]
-        standalone = standalone or command_args == [f"--run-json={args.run_json}"]
-        conflicting = not standalone
+        valid = _valid_run_json_args(sys.argv[1:], args.run_json, args.swarm_skill)
         with capture_diagnostics(capture_stdout=False, debug=args.debug) as streams:
             from jiuwenswarm.channels.process_cli.machine_entry import execute_source
 
-            code = execute_source(args.run_json, conflicting_arguments=conflicting)
+            code = execute_source(
+                args.run_json, conflicting_arguments=not valid, skill_name=args.swarm_skill
+            )
             _report_machine_failure(code, streams.stderr, streams.log_path)
         sys.exit(code)
+    if args.swarm_skill is not None:
+        parser.error("--swarm-skill 和 --lh 仅支持与 --run-json 配合使用")
     args.work_mode = resolve_cli_work_mode(args.mode, args.work_mode)
     worker_interrupt = _WindowsWorkerInterruptController(
         enabled=bool(getattr(args, "_interactive_worker", False)),

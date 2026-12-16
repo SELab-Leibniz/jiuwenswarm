@@ -913,6 +913,7 @@ python3 scripts/validate_swarmskill.py path/to/<swarmskill-name>/
 
 | 操作 | 命令/方式 |
 |------|----------|
+| [无人值守运行 Long Horizon Coding](Process_CLI_Machine.md) | `jiuwenswarm-process --run-json request.json --lh` |
 | 搜索 Swarm Skills | `/teamskills search <关键词>` |
 | 查看 Swarm Skill 详情 | `/teamskills info <asset_id> --version <x.y.z>` |
 | 安装 Swarm Skill | `/teamskills install <asset_id> --version <x.y.z>` |

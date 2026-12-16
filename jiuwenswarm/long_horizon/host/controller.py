@@ -96,6 +96,14 @@ def build_run_context(handle: SwarmflowRunHandle, *, now: float | None = None) -
         context.unavailable_reason = (
             "Long Horizon Coding needs a Team Code session bound to a project directory"
         )
+    # Only a registered headless session can bypass interactive questions.
+    # Untrusted workflow arguments cannot opt a regular session into this mode.
+    from jiuwenswarm.long_horizon.host.headless import active_launch
+
+    launch = active_launch(context.session_id)
+    if launch is not None:
+        context.unattended = True
+        launch.bound(context)
     return context
 
 

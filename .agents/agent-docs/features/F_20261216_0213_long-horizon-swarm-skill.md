@@ -4,8 +4,16 @@ title: Long Horizon Coding 内置 SwarmFlow 技能接入
 type: F
 author: jaspergu
 author_email: jaspergu62@gmail.com
-modules: [team-agent, builtin-skills]
+modules: [team-agent, builtin-skills, process-cli]
 files:
+  - jiuwenswarm/channels/process_cli
+  - jiuwenswarm/common/utils.py
+  - jiuwenswarm/agents/swarm/assembly.py
+  - jiuwenswarm/agents/swarm/providers/headless_skill.py
+  - tests/unit_tests/process_cli
+  - tests/agents/swarm/test_headless_skill_launch.py
+  - docs/en/Process_CLI_Machine.md
+  - docs/zh/Process_CLI_Machine.md
   - jiuwenswarm/long_horizon
   - jiuwenswarm/agents/swarm/providers/long_horizon_rails.py
   - jiuwenswarm/agents/swarm/registry.py
@@ -31,7 +39,7 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 - 参考实现：LH research 分支 c7a6938（`lh/`、`pact_core/`）。整文件移植的模块在文件头注明来源与改动。
 - spec：未新增，原因见"已知遗留"。
 - 日期：2026-12-16。
-- 实际实施范围：内置能力 `long-horizon-coding`（Leader 通过 `swarmflow` 启动发布版 `workflow.py`），`jiuwenswarm.long_horizon` 宿主层与流程层，阶段约束 rail，Team 会话控制器接入，`long_horizon` 配置段，阶段边界续跑。未落地：轮次级续跑、评测入口适配、真实 Team Code 端到端验证。
+- 实际实施范围包括内置能力 `long-horizon-coding`、宿主与流程、阶段约束、Team 会话控制器、阶段边界续跑和 Process CLI 评测入口。轮次级续跑、线上评测和真实模型全流程验收仍未覆盖。
 
 ## 决策归属与关系
 
@@ -39,9 +47,9 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 
 ## 上下文与跨边界影响
 
-调用链（已由单元测试按真实 loader 与控制器证实，真实模型调用待验证）：
+交互会话和 CLI 共用以下调用链。CLI 的启动方式见下文。
 
-1. Leader 读取内置技能 `SKILL.md`，调用 `swarmflow(script_path=<发布版 workflow.py>, args={"task", "time_budget_minutes"?, "notes"?})`。
+1. 交互会话由 Leader 读取内置技能 `SKILL.md`，CLI 由指定会话的启动 rail 调度。两者均经 Leader 的 `swarmflow` 工具执行发布版 `workflow.py`，参数包括 `task` 和可选的 `time_budget_minutes`、`notes`。
 2. SwarmFlow 在运行任务内同步调用 `controller.register(handle)`。`LongHorizonAwareController` 仅当脚本摘要与发布版一致（或开发开关 `trust_unpublished_scripts`）时，按 `run_id` 绑定 `LHRunContext`：项目目录、团队工作区、配置、截止时间、运行语言、宿主锁。普通 SwarmFlow 运行不绑定。
 3. 脚本 `run(args)` 只编排 `jiuwenswarm.long_horizon.flow.lh` 的阶段；`lh.start` 在未绑定时报错，未发布的副本无法触达宿主层。
 4. 每个阶段通过 SwarmFlow facade（`agent()` / `agent_session()` / `human()` / `phase()`）创建原生 Worker；`TeamWorkerBackend` 从 teammate 规格派生 Worker，保留原有 rails。
@@ -79,7 +87,7 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 
 ### 配置与语言
 
-- `long_horizon` 配置段：`enabled`、`trust_unpublished_scripts`、`default_time_budget_minutes`（默认 120）、`human_question_timeout_seconds`（默认 600）、`require_complete_public_review`（默认 true）、`memgraph`（`command` + `receipt`，默认关闭）。
+- `long_horizon` 配置段包括 `enabled`、`trust_unpublished_scripts`、`default_time_budget_minutes`（默认 600 分钟）、`human_question_timeout_seconds`（默认 600 秒）、`require_complete_public_review`（默认 true）、`memgraph`（`command` + `receipt`，默认关闭）。
 - 运行语言优先取运行时语言 provider，否则取 Leader build context 的语言；续跑沿用首次运行的语言。流程层的模型可见提示词与结果摘要均提供 cn / en；移植的 clarification 包提示词遵照 LH 原版保持英文（2026-12-16 用户确认按原版即可，不再列为遗留）。
 
 ### 阶段边界续跑（2026-12-16 追加）
@@ -91,6 +99,14 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 - 隔离：续跑 epoch 的 call id 与 SwarmFlow label（`agent()`、`agent_session()` 与 `human()`）带 epoch 标记（label 后缀 `[resume n]`），保证不会命中上一 epoch 的 journal 缓存；未记录的半成品快照移到旁边（不删除），scratch 全部清理，已有验证结果按 (树, 检查摘要) 复用。暂停后若旧 epoch 仍在退出、尚未注销，新 epoch 不取项目锁，在 `lh.start` 中最多等待 120 秒再接管，超时则 blocked；旧 epoch 注销时不会删除新 epoch 的原生控制句柄（仍可 pause / stop）。只带 `resume_id` + `script_path`、不带 args 的冷启动 relaunch 使用引擎从 journal 恢复的 args。
 - 预算口径：SwarmFlow 单次 workflow 的 token 账本在续跑时靠 journal 命中重新累计，续跑 epoch 不命中缓存，因此该账本每个 epoch 从 0 开始；团队级 token 预算不受影响。
 - 打断的回滚：回滚前保存目标候选，结束后清除；续跑时若项目已等于目标则补记，仍等于回滚前候选则重做，否则视为未知状态、不再改动项目。
+
+### Process CLI 无人值守入口
+
+- Beacon 保持原有的 `agent.code.normal` 请求和 `--run-json` 命令，通过 `JIUWENSWARM_EXTRA_ARGS=--lh` 选择内置技能，等价于 `--swarm-skill long-horizon-coding`。不传选项时沿用单 Agent 入口。仅接受新会话，不接受外部脚本、角色覆盖或交互式输入。保留 `common.utils` 的两个路径导出，以便现有 Beacon 初始化脚本导入。
+- CLI 创建绑定项目的 `team.code.normal` 会话，仅给该会话的 Leader 装配启动 rail。它在首次模型调用前经 AbilityManager 调用原生工具一次，保留工具权限链。原始题面放入工具参数，避免被当作聊天命令。宿主按会话启用无人值守决策，跳过 `human()`。
+- 未指定超时时使用 LH 配置默认值。已有的 `timeout_seconds` 同时约束 CLI 执行，并将扣除启动开销后的剩余时间传给 LH。Harbor 独立执行题目超时，可能提前终止进程。CLI 不推算题目时限，`max_turns` 也不代表团队总调用上限。
+- CLI 等待原生异步任务，核对运行、会话、题面、项目及结果 schema。成功交付 `accepted` 或 `partial` 且清理成功时退出 0。判断内部验收须读 `output_json.lh_status`。平台评分依赖独立验证器。超时与取消分别退出 124 和 130。用量取会话累计账本，主成员与其他成员各计一次。
+- CLI 保留 JSONL 事件和唯一的终态结果。在 Beacon 环境中把选定的 JSON 记录与评审文本导出到 `/logs/agent/long-horizon/<run_id>/`，不复制 `state.json`、快照或 scratch。原始工作流记录仍保存在团队工作区。
 
 ## 与设计的偏差
 
@@ -110,7 +126,8 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 | 2026-12-16 LH 单元与流程测试 | 阶段边界续跑提交；macOS，uv 环境；假 SwarmFlow provider，不调用模型 | `uv run pytest -q --no-cov tests/unit_tests/long_horizon` | 通过：98 passed（含 `test_resume.py` 14 个） | 真实模型输出、真实 Team Code 会话、真实 SwarmFlow 暂停 / 恢复；公开检查生成与复审、澄清 / 规划成功链（见下） |
 | 2026-12-16 邻近套件回归 | 同上 | `uv run pytest -q --no-cov tests/agents/swarm tests/unit_tests/long_horizon tests/unit_tests/test_builtin_catalog.py tests/unit_tests/resources tests/unit_tests/test_config_template_key_coverage.py tests/unit_tests/test_resource_config.py tests/unit_tests/test_config.py` | 1078 passed，12 failed；12 项在基线 77b7ff1af 上同样失败 | 基线失败：manifest descriptor（`swarm.group_org_lifecycle`）、response_prompt_rail、web_search spec ×2、team_memory_runtime ×7、force_install_preserves_builtin_catalog（`KeyError: 'code'`） |
 | 2026-12-15～16 独立代码评审 | M1 7b0970598、M2 9947019a7、M3/M4 2fec7e95d | 独立评审 Agent 逐里程碑评审 | M1、M2：无阻塞点，建议均已落实；M3/M4：两轮评审共 3 个阻塞点与 8 条建议，均已在后续提交修复，见"实施演进与修订"；第三轮复审（代码 f627b3d88、文档 7fbf8b30c；去掉根索引提交后重写的哈希）结论"评审通过，无阻塞点" | 评审为静态核对，测试计数沿用本表记录 |
-| — 真实 Team Code 端到端 | 未执行 | — | 未执行 | 需要真实模型与开启 `enable_swarmflow` 的 Team Code 会话 |
+| 2026-12-16 交互入口冒烟 | `7ec01fa08`，DeepSeek V4 Flash，Team Code | SWE Marathon VLIW，15 分钟，`wf_737462f8b60f` | 澄清与计划成功，P0 超时，公开复审 0/5，交付 partial | 未进入 P1 或验收。官方容器测得 147,734 cycles，reward 0 |
+| 2026-12-16 CLI 安装包冒烟 | macOS，Python 3.11，`uv sync --frozen --no-dev --no-editable`，本地模拟模型服务 | 用 Beacon 的 `jiuwenswarm_trial.py` 执行 seed、rundoc，运行 `jiuwenswarm-process --run-json run.json --lh` 后执行 usage | `wf_a55d78ac20ed`，预算 36,000 秒，P0 通过真实工具改写 example.py，输出唯一终态 partial，usage 读取到 25 次调用 | 模型未提供公开检查所需的调查证据。未运行 Jenkins、Harbor 或线上模型 |
 
 ### 可见行为、副作用与证据有效范围
 
@@ -122,7 +139,7 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 
 - 已证明范围：宿主绑定与信任、阶段约束、工作区快照与恢复、宿主检查执行、配置解析；完整编排及其后的实现、评审、验收、未决问题、审计与交付治理在假 provider 下的主要分支与停止条件。
 - 未覆盖的承诺：公开检查生成与独立复审、完整澄清 / 规划成功链（流程测试中为桩或降级）；真实模型能否遵循各阶段协议（handoff、verdict JSON、审计报告格式）；真实 Team Code 中的权限交互与时延；长预算下的时间准入表现。
-- 可支持的交付判断：可以进入真实 Team Code 冒烟与评测；不能据此判断解题效果。
+- 可支持的交付判断为可进入平台评测。现有冒烟覆盖入口和部分交付，尚无法判断完整流程的解题效果。
 
 ### 覆盖与资料同步
 
@@ -132,7 +149,8 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 
 | 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
 | --- | --- | --- | --- |
-| 真实 Team Code 端到端冒烟未执行 | 未验证 | 模型协议遵循度与权限交互未知 | 在开启 `enable_swarmflow` 的 Team Code 会话中跑一次小任务，核对阶段记录与结果 |
+| 真实模型全流程验收 | 部分验证 | 交互冒烟止于公开检查，CLI 冒烟使用模拟模型 | 后续在平台核对公开检查、P1、复审、独立评分和长任务退出 |
+| Worker 子会话历史快照 | 既有兼容问题 | 原生子会话 ID 含路径分隔符，产品会话历史拒绝保存部分上下文快照。已观察到 Worker 继续运行 | 后续区分产品会话和子会话的历史记录边界，保留路径校验 |
 | 轮次级续跑 | 有意取舍 | 被打断的评审 / 检查调用会重做，消耗少量预算 | 评测显示损失明显时再持久化轮内状态 |
 | 续跑持久性边界 | 已知限制 | 状态写入是尽力而为（失败只记日志）；进程崩溃时以最后一次保存的状态续跑；暂停后立即恢复时，被取消但仍在后台线程运行的快照 / 回滚可能与续跑竞争；检测到未知现场时不报告 accepted，后台线程与续跑重叠时的一致性尚未验证 | 真实 Team Code 暂停 / 恢复验证；需要时在续跑前等待后台线程结束 |
 | 续跑信任 artifacts 目录中的状态与快照 | 已知限制 | `state.json` 与快照 manifest 摘要同在运行目录；full 策略的编码 Worker 理论上可改写它们（与现有记录同级的信任边界） | 需要时把状态摘要存到 Worker 不可写的位置 |
@@ -182,3 +200,10 @@ design_note: 方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外�
 - 旧结论的效力：已替代，以上文"阶段边界续跑"为准。
 - 影响与同步：`host/controller.py`、`flow/{run,lh,resume,loop}.py` 与 `test_resume.py`。
 - 验证：LH 测试 98 passed；邻近套件 1078 passed，12 个基线已有失败；独立复审（代码 3093154bd、文档 edefd1744）结论"评审通过，无阻塞点"，建议真实 Team Code 冒烟重点验证原生 pause / resume、续跑后再次 pause / stop，以及立即恢复时的后台线程竞争。
+
+### 2026-12-16 Process CLI 指定技能入口
+
+- 保留原有机器请求格式和 Beacon 参数透传机制。显式选择技能时由 Leader rail 直接发起原生工具调用，避免模型自行决定是否启动或改写题面。启动回执和工作流实际结果分开验证。常驻的 Team 流可能在任务结束后继续等待，CLI 以原生任务终态为准并主动释放 Team。
+- 本轮把默认预算从 120 分钟调至 600 分钟。交互会话同样使用新默认值，现有显式配置仍有效。评测入口不新增预算开关。
+- Python 3.13 在锁定依赖下运行 `uv run pytest -q --no-cov tests/unit_tests/process_cli tests/unit_tests/long_horizon tests/agents/swarm/test_headless_skill_launch.py tests/agents/swarm/test_swarm_assembly.py::test_enrich_team_spec_for_swarm_rewrites_spec_in_place tests/agents/swarm/test_manifest_catalog.py::test_catalog_matches_openjiuwen_registries tests/unit_tests/test_config_template_key_coverage.py tests/unit_tests/test_resource_config.py tests/unit_tests/test_config.py`，1,386 项通过，2 项跳过（Windows 信号和手动审批标记）。Python 3.14 的 CLI 与 SDK 各有一项深层 JSON 断言失败，在未修改的 `7ec01fa08` 上独立复现。
+- 本地进程验证覆盖两种选项、真实文件写入、唯一终态、Beacon 用量提取、请求超时和 P0 期间的 SIGTERM。后两项分别返回 124 和 130。模型响应由本地测试服务生成，未用此结果评估解题能力。

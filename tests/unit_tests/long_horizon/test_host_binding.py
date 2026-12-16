@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import json
 import shutil
+from importlib.resources import files
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from openjiuwen.agent_teams.runtime.background_task_controller import SwarmflowRunHandle
 
 from jiuwenswarm.long_horizon.errors import LongHorizonHostError
@@ -54,13 +56,36 @@ def test_parse_run_args_accepts_json_mapping_and_plain_text():
 def test_config_defaults_and_overrides():
     default = LongHorizonConfig.from_mapping(None)
     assert default.enabled and not default.trust_unpublished_scripts
-    assert default.default_time_budget_minutes == 120.0
+    assert default.default_time_budget_minutes == 600.0
+    template = files("jiuwenswarm").joinpath("resources", "config.yaml")
+    packaged = yaml.safe_load(template.read_text(encoding="utf-8"))
+    assert packaged["long_horizon"]["default_time_budget_minutes"] == default.default_time_budget_minutes
     custom = LongHorizonConfig.from_mapping({"long_horizon": {
         "enabled": False, "default_time_budget_minutes": None, "human_question_timeout_seconds": "bad",
     }})
     assert custom.enabled is False
     assert custom.default_time_budget_minutes is None
     assert custom.human_question_timeout_seconds == 600.0
+
+
+def test_default_budget_is_ten_hours_and_unattended_is_session_owned(tmp_path):
+    handle = _handle(tmp_path, args={"task": "add a flag", "unattended": True})
+    context = build_run_context(handle, now=1000.0)
+    assert context.deadline_unix == 1000.0 + 10 * 3600
+    assert context.unattended is False
+
+
+@pytest.mark.asyncio
+async def test_headless_binding_uses_the_matching_team_session_only(tmp_path):
+    from jiuwenswarm.long_horizon.host.headless import HeadlessLaunch, bind_launch
+
+    handle = _handle(tmp_path)
+    handle.session_id = ""
+    with bind_launch("other-session", HeadlessLaunch(inputs=handle.inputs)):
+        assert not build_run_context(handle).unattended
+    with bind_launch(handle.native.build_context.session_id, HeadlessLaunch(inputs=handle.inputs)):
+        assert build_run_context(handle).unattended
+    assert not build_run_context(handle).unattended
 
 
 def test_published_workflow_is_trusted_and_a_modified_copy_is_not(tmp_path):

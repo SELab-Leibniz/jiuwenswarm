@@ -904,6 +904,7 @@ After publishing, you can continuously iterate:
 
 | Operation                       | Command/Method                                                     |
 | ------------------------------- | ------------------------------------------------------------------ |
+| [Run Long Horizon Coding unattended](Process_CLI_Machine.md#long-horizon-coding) | `jiuwenswarm-process --run-json request.json --lh` |
 | Search Swarm Skills             | `/teamskills search <keyword>`                                    |
 | View Swarm Skill details        | `/teamskills info <asset_id> --version <x.y.z>`                   |
 | Install a Swarm Skill           | `/teamskills install <asset_id> --version <x.y.z>`                |

@@ -37,6 +37,7 @@ class NoRuntimeImports(importlib.abc.MetaPathFinder):
         blocked = (
             'jiuwenswarm.runtime',
             'jiuwenswarm.channels.process_cli.machine',
+            'jiuwenswarm.channels.process_cli.swarm_skill_runner',
             'jiuwenswarm.channels.process_cli.client',
             'jiuwenswarm.channels.process_cli.repl',
             'jiuwenswarm.channels.process_cli.app',
@@ -154,7 +155,10 @@ def test_machine_option_dispatches_directly_without_legacy_execution(
 ) -> None:
     calls: list[tuple[str, bool]] = []
 
-    def execute(source: str, *, conflicting_arguments: bool = False) -> int:
+    def execute(
+        source: str, *, conflicting_arguments: bool = False, skill_name: str | None = None
+    ) -> int:
+        assert skill_name is None
         calls.append((source, conflicting_arguments))
         return 7
 
@@ -167,6 +171,92 @@ def test_machine_option_dispatches_directly_without_legacy_execution(
     assert caught.value.code == 7
     source = "-" if len(arguments) == 2 else "run.json"
     assert calls == [(source, False)]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--run-json", "run.json", "--lh"],
+        ["--run-json", "run.json", "--swarm-skill", "long-horizon-coding"],
+        ["--swarm-skill=long-horizon-coding", "--run-json=-"],
+    ],
+)
+def test_skill_selector_dispatches_once_with_normalized_workspace(
+    arguments: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    project = (tmp_path / "repo").resolve()
+    project.mkdir()
+    document = _document(
+        mode="agent.code.normal", max_turns=500, timeout_seconds=2700,
+        workspace={"cwd": "repo", "project_dir": "repo", "trusted_dirs": ["repo"]},
+    )
+    (tmp_path / "run.json").write_text(document, encoding="utf-8")
+    calls: list[tuple[str, OneShotRunInput, Path]] = []
+
+    async def run(
+        run_input: OneShotRunInput, writer: OneShotWriter, *, skill_name: str
+    ) -> OneShotRunResult:
+        calls.append((skill_name, run_input, Path.cwd()))
+        return _success(writer)
+
+    runner = ModuleType("jiuwenswarm.channels.process_cli.swarm_skill_runner")
+    runner.run_swarm_skill = run
+    monkeypatch.setitem(sys.modules, runner.__name__, runner)
+    monkeypatch.setitem(sys.modules, MACHINE_MODULE, None)
+    monkeypatch.setattr(sys, "argv", ["jiuwenswarm-process", *arguments])
+    output = _isolated_stdio(monkeypatch, document)
+    with pytest.raises(SystemExit) as caught:
+        cli_main.main()
+
+    assert caught.value.code == 0
+    [(name, request, cwd)] = calls
+    assert name == "long-horizon-coding"
+    assert cwd == project
+    assert request.workspace == WorkspaceSpec(
+        cwd=str(project), project_dir=str(project), trusted_dirs=(str(project),)
+    )
+    assert (request.input, request.mode, request.max_turns, request.timeout_seconds) == (
+        "hello", "agent.code.normal", 500, 2700,
+    )
+    [result] = decode_jsonl(output.getvalue())
+    assert result.request_id == "external-request"
+    assert result.status == "completed"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--run-json", "-", "--swarm-skill", "/untrusted/workflow.py"],
+        ["--run-json", "-", "--swarm-skill="],
+        ["--run-json", "-", "--lh", "--swarm-skill", "long-horizon-coding"],
+        ["--run-json", "-", "--lh", "--lh"],
+        ["--run-json", "-", "--swarm-skill=a", "--swarm-skill=long-horizon-coding"],
+        ["--run-json", "-", "--lh", "--mode", "agent.code.normal"],
+        ["--run-json", "-", "--lh", "--run-json=-"],
+        ["--run-jsonl", "--lh"],
+    ],
+)
+def test_skill_selector_rejects_conflicts_unknown_and_duplicate_options(
+    arguments: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "jiuwenswarm.channels.process_cli.swarm_skill_runner", None)
+    monkeypatch.setitem(sys.modules, MACHINE_MODULE, None)
+    monkeypatch.setattr(sys, "argv", ["jiuwenswarm-process", *arguments])
+    output = _isolated_stdio(monkeypatch, _document())
+    with pytest.raises(SystemExit) as caught:
+        cli_main.main()
+    assert caught.value.code == 2
+    [result] = decode_jsonl(output.getvalue())
+    assert result.error.code == "INVALID_INPUT"
+    assert "/untrusted/" not in output.getvalue()
+
+
+def test_skill_selector_without_run_document_does_not_start_repl() -> None:
+    result = _run_main(_GUARDED_MAIN, ["--lh"])
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "--run-json" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -209,13 +299,14 @@ def test_machine_option_does_not_change_legacy_parser_defaults_or_help() -> None
 
     assert defaults.prompt is None
     assert defaults.run_json is None
+    assert defaults.swarm_skill is None
     assert defaults.mode == "code.normal"
     assert defaults.work_mode == "code"
     assert defaults.output == "human"
     assert defaults.trusted_dir == []
     assert defaults.timeout is None
     help_text = parser.format_help()
-    for option in ("--run-json", "--session", "--cwd", "--show-tools"):
+    for option in ("--run-json", "--lh", "--swarm-skill", "--session", "--cwd", "--show-tools"):
         assert option in help_text
     assert "--output" not in help_text
     assert "--_interactive-worker" not in help_text

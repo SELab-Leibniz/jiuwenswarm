@@ -97,6 +97,7 @@ generated: true
 | [jiuwenswarm/server/supervisor](#module-jiuwenswarm-server-supervisor) |
 | [jiuwenswarm/server/worker](#module-jiuwenswarm-server-worker) |
 | [packages/ptc-v8-native](#module-packages-ptc-v8-native) |
+| [process-cli](#module-process-cli) |
 | [scripts](#module-scripts) |
 | [team-agent](#module-team-agent) |
 | [tests](#module-tests) |
@@ -955,6 +956,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261202_1605_ptc-mode-p0](F_20261202_1605_ptc-mode-p0.md) | F | PTC 模式 P0 实施（I-01～I-04：模式矩阵、入口闸门、主进程内嵌 V8 运行时与双通道历史隔离） | yangzequ | [D-20261202-1105-ptc-mode](../designs/active/D_20261202_1105_ptc-mode/design.md) |
+
+<a id="module-process-cli"></a>
+
+## process-cli
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261216_0213_long-horizon-swarm-skill](F_20261216_0213_long-horizon-swarm-skill.md) | F | Long Horizon Coding 内置 SwarmFlow 技能接入 | jaspergu | 无独立 D：方案稿 long-horizon-swarmflow-native-design.md（v3）在仓外与独立评审 Agent 迭代至无阻塞点，未登记为仓内 D 资产；本记录引用其结论并归档实际实现。 |
 
 <a id="module-scripts"></a>
 

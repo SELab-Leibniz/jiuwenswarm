@@ -72,7 +72,8 @@ from jiuwenswarm.agents.swarm.context import (
     SwarmBuildContext,
     get_heartbeat_job_service,
 )
-from jiuwenswarm.agents.swarm.registry import register_swarm_providers
+from jiuwenswarm.agents.swarm.registry import HEADLESS_SKILL_LAUNCH, register_swarm_providers
+from jiuwenswarm.long_horizon.host.headless import active_launch
 from jiuwenswarm.common.config import get_config, get_team_code_todo_reminder_disabled
 from jiuwenswarm.common.permission_mode import is_auto_permission_enabled
 from jiuwenswarm.common.mcp_config import (
@@ -811,6 +812,16 @@ def enrich_team_spec_for_swarm(
         install_execution_policy(spec.agents["leader"], include_tools=False)
         teammate.rails = [*(teammate.rails or []), RailSpec(type=GROUP_MEMBER_TEMPLATE,
             params={"initial_names": [member["member_name"] for member in group_members]})]
+    if active_launch(session_id) is not None:
+        from openjiuwen.harness.schema.deep_agent_spec import RailSpec
+
+        # RailSpec skips unknown providers for historical sessions. An explicit
+        # headless request must fail before the leader can run a model instead.
+        launch_rail = RailSpec(type=HEADLESS_SKILL_LAUNCH)
+        if launch_rail.build(language=base.language, context=base.derive(role="leader")) is None:
+            raise RuntimeError("Headless skill launch provider is not registered.")
+        leader = spec.agents["leader"]
+        leader.rails = [*(leader.rails or []), launch_rail]
     # P-B entry-level sandbox injection (design D-20261105-1041 KD1/KD2, §4.0).
     # Runs after every named entry exists (role bases, AgentGroup roster, group
     # members) so the whole spec.agents dict is covered by one pass.

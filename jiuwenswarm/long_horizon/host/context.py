@@ -25,7 +25,7 @@ from jiuwenswarm.long_horizon.errors import LongHorizonHostError
 T = TypeVar("T")
 
 RESUME_RELAUNCH_KINDS = frozenset({"resume", "relaunch"})
-_DEFAULT_TIME_BUDGET_MINUTES = 120.0
+_DEFAULT_TIME_BUDGET_MINUTES = 600.0
 _DEFAULT_HUMAN_TIMEOUT_SECONDS = 600.0
 
 
@@ -167,6 +167,7 @@ class LHRunContext:
         waiting_for_previous: An earlier registration of the same run was
             still bound when this one registered; the project lock is taken
             through ``take_over`` once it is gone.
+        unattended: A headless launch without a human response channel.
         take_over: Tries to take the project lock for a waiting registration.
     """
 
@@ -188,6 +189,7 @@ class LHRunContext:
     language: str = "en"
     epoch: int = 1
     waiting_for_previous: bool = False
+    unattended: bool = field(default=False, kw_only=True)
     take_over: Callable[[], bool] | None = field(default=None, repr=False)
     _memo: dict[str, Any] = field(default_factory=dict, repr=False)
     _counters: dict[str, int] = field(default_factory=dict, repr=False)

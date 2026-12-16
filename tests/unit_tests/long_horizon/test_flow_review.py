@@ -67,6 +67,9 @@ class _Provider:
         if scope.stage == "planner":
             self.side_stages.append("planner")
             return "not json"
+        if scope.stage == "question-resolution":
+            self.side_stages.append(scope.stage)
+            return '{"resolutions":[{"id":"q1","kind":"user_decision","assumption":"Use lower case."}]}'
         self.coding_stages.append(scope.stage)
         return await self.coding(scope, prompt)
 
@@ -191,6 +194,28 @@ async def test_open_questions_are_asked_and_the_answer_unblocks_acceptance(tmp_p
 _COMPLETE = '<pact-gaps>\n[]\n</pact-gaps>\n{"verdict": "complete"}'
 _AUDIT_GAPS = ('<pact-coverage-audit>{"verdict":"gaps","checked":[],"gaps":[{"requirement":"usage",'
                '"expected":"a usage note","observed":"none"}]}</pact-coverage-audit>')
+
+
+@pytest.mark.asyncio
+async def test_headless_questions_use_policy_without_asking_a_human(tmp_path, reviewed_checks):
+    from jiuwenswarm.long_horizon.host.headless import HeadlessLaunch, bind_launch
+
+    async def coding(scope, prompt):
+        (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
+        return _HANDOFF_WITH_QUESTION if scope.stage == "p1" else "Draft."
+
+    provider = _Provider(coding=coding, review_reply=lambda prompt: _COMPLETE, human_answer="Must not be used.")
+    handle = _handle(tmp_path)
+    with bind_launch(handle.session_id, HeadlessLaunch(inputs=handle.inputs)):
+        report = await _run(tmp_path, provider, handle)
+
+    assert report["status"] == "accepted", report
+    assert not provider.human_prompts
+    assert "question-resolution" in provider.side_stages
+    record_path = tmp_path / "team" / "long-horizon" / handle.run_id / "records" / "run.json"
+    decisions = json.loads(record_path.read_text(encoding="utf-8"))["user_decisions"]
+    assert decisions[0]["authority"] == "policy"
+    assert "Use lower case." in decisions[0]["answer"]
 
 
 def _audited(coding_a1):

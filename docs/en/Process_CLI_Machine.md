@@ -3,11 +3,13 @@
 For ordinary terminal commands with a prompt, see
 [model connection flags](Process_CLI_Model.md).
 
-`jiuwenswarm-process --run-json FILE` (noninteractive) and
+By default, `jiuwenswarm-process --run-json FILE` (noninteractive) and
 `jiuwenswarm-process --run-jsonl` (duplex) execute one single-root-Agent request
-through `InProcessRuntimeClient` and the shared Runtime Public API. It does not
-start Gateway, AgentServer, a WebSocket listener, a REPL worker, or a resident
-stdio service. Runtime tools may launch their usual short-lived subprocesses.
+through `InProcessRuntimeClient` and the shared Runtime Public API. For unattended
+Team Code execution, see [Long Horizon Coding](#long-horizon-coding).
+The CLI does not start Gateway, AgentServer, a WebSocket listener, a REPL
+worker, or a resident stdio service. Runtime tools may launch their usual
+short-lived subprocesses.
 
 One invocation owns one Runtime lifecycle. Persistent Session history can outlive
 the process; continuing it starts a **new** CLI invocation with `session_id`.
@@ -48,6 +50,8 @@ keys, unknown fields, unsupported versions/modes and non-finite numbers fail
 before Runtime starts. Do not combine `--run-json` with legacy execution flags;
 put the settings in the document. Legacy prompt, `--output` and REPL entrypoints
 retain their existing formats and behavior.
+
+### Single-Agent options
 
 Supported root modes: `agent.code.normal`, `agent.code.plan`,
 `agent.work.normal`, `agent.work.plan`. Team/Workflow/AutoHarness roots are not
@@ -126,6 +130,46 @@ separate project binding. Omitted workspace fields on resume are left to
 Runtime's persisted-binding rules. Only persisted facts can be inherited:
 today a separately supplied per-invocation `cwd` is not part of the public
 Session descriptor; supply it again when it differs from the project root.
+
+## Long Horizon Coding
+
+[中文](../zh/Process_CLI_Machine.md)
+
+Choose one of these equivalent commands to run the built-in workflow in a
+fresh Team Code session. It can edit files in the supplied project.
+
+```sh
+jiuwenswarm-process --run-json request.json --lh
+jiuwenswarm-process --run-json request.json --swarm-skill long-horizon-coding
+```
+
+On Beacon, set `JIUWENSWARM_EXTRA_ARGS=--lh` and keep
+`JIUWENSWARM_AGENT_MODE=agent.code.normal`. Only `--run-json FILE|-` supports
+these selectors. The CLI launches the published workflow once, handles open
+questions without waiting for a user, and waits for the background result.
+Unknown skill names and script paths are rejected. A launch failure ends the run.
+
+Use a new `agent.code.normal` request with the task in `input` and the project
+in `workspace`. You can supply `model`. Omit `session_id`, `agent`, `skills`,
+`mcp`, `permissions`, `output_schema`, `max_budget_usd`, and `host_tools`.
+The CLI accepts `max_turns` for compatibility. It does not cap total Team calls.
+
+The default workflow budget is 600 minutes (10 hours). If the request sets
+`timeout_seconds`, the remaining request time limits the workflow. Harbor
+enforces its own task timeout and can interrupt the process before final output.
+
+Keep reading JSONL until the terminal `result`, even if the leader has
+already replied. When the workflow returns its report, the result's
+`output_json` identifies the run by `swarm_skill`, `task_id` and `run_id`.
+Inspect `lh_status`, `stop_reason`, `stages`, `project_state` and `public_checks`.
+Both `accepted` and `partial` can exit successfully after cleanup. Only
+`accepted` indicates LH acceptance of the saved candidate. The benchmark
+verifier scores the submitted project independently. Failures exit nonzero,
+including request timeout (124) and cancellation (130).
+
+The workflow keeps its records in `artifacts_dir`. With `BEACON_BENCHMARK` set
+and an existing `/logs/agent` directory, the CLI also exports selected records
+under `/logs/agent/long-horizon/<run_id>/`.
 
 ## Output and lifecycle
 

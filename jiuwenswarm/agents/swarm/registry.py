@@ -56,6 +56,7 @@ from jiuwenswarm.agents.swarm.providers import (
     design_rails as _design_rails,
     designer_tools as _designer_tools,  # noqa: F401  # imported for provider registration
     evolution_rails as _evolution_rails,
+    headless_skill as _headless_skill,
     long_horizon_rails as _long_horizon_rails,
     member_rails as _member_rails,
     team_memory as _team_memory,
@@ -164,6 +165,7 @@ USER_HOOKS = _code_rails.USER_HOOKS
 # Long Horizon Coding stage scope (first Team Code member rail; no-op unless an
 # LH workflow is building one of its own SwarmFlow workers).
 LONG_HORIZON_STAGE_SCOPE = _long_horizon_rails.LONG_HORIZON_STAGE_SCOPE
+HEADLESS_SKILL_LAUNCH = _headless_skill.HEADLESS_SKILL_LAUNCH
 
 # Sub-agent provider names (resolved via SubAgentSpec.factory_name). explore /
 # plan / browser are provided by openjiuwen; code_agent stays swarm-side (reuses
@@ -456,6 +458,7 @@ __all__ = [
     "CODE_AGENT_RAIL",
     "USER_HOOKS",
     "LONG_HORIZON_STAGE_SCOPE",
+    "HEADLESS_SKILL_LAUNCH",
     "CODE_WORKTREE",
     "EXPLORE_AGENT",
     "PLAN_AGENT",

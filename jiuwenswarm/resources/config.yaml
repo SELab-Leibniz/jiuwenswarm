@@ -683,7 +683,7 @@ session_cleanup:
 long_horizon:
   enabled: true                       # false：不挂载阶段约束 rail，也不绑定 LH 运行
   trust_unpublished_scripts: false    # 开发开关：任意脚本都绑定宿主（跳过摘要校验），生产环境勿开
-  default_time_budget_minutes: 120    # args 未给出 time_budget_minutes 时的墙钟预算；null 表示不限
+  default_time_budget_minutes: 600    # args 未给出 time_budget_minutes 时的墙钟预算；null 表示不限
   human_question_timeout_seconds: 600 # 阻塞型澄清问题等待用户回答的秒数，超时按默认假设继续
   require_complete_public_review: true # 公开检查未覆盖全部验收标准时不进入 P1、交付 P0（LH 规则）；false 用已复审的部分继续
   memgraph: {}                        # 可选记忆召回：command（字符串或参数列表）与 receipt（语料收据文件路径）；留空即关闭
