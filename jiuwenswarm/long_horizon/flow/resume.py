@@ -90,13 +90,14 @@ async def resume_run(run: LHRun) -> None:
         run.apply_state(state)
         await asyncio.to_thread(run.ws.load_manifest, state.get("workspace") or {})
         await _check_s0_view(run)
+        epoch = int(state.get("epoch") or 1) + 1
+        paused = _paused_seconds(run, state)
+        _shift_windows(run, state, paused)
+        run.paused_seconds = float(run.paused_seconds or 0.0) + paused
     except (KeyError, TypeError, ValueError, OSError, WorkspaceSnapshotError, RuntimeContractError) as exc:
         run.resume_error = f"{type(exc).__name__}: {str(exc)[:300]}"
         return
-    run.ctx.epoch = int(state.get("epoch") or 1) + 1
-    paused = _paused_seconds(run, state)
-    _shift_windows(run, state, paused)
-    run.paused_seconds = float(run.paused_seconds or 0.0) + paused
+    run.ctx.epoch = epoch
     for verification in run.verifications:
         run.ctx.remember(f"verify:{verification.candidate_tree}:{verification.checks_digest}", verification)
     try:
@@ -127,11 +128,17 @@ async def _check_s0_view(run: LHRun) -> None:
 
 
 def _paused_seconds(run: LHRun, state: dict[str, Any]) -> float:
-    """Time between the end of the interrupted epoch and now (waiting for it included)."""
+    """Time between the end of the interrupted epoch's work and now.
+
+    The work ended at the epoch's last unregistration (or last saved state)
+    but no later than this registration: an epoch that was still unwinding
+    when the resume registered did no more work, so waiting for it to unbind
+    is not charged either.
+    """
     now = time.time()
     saved_at = float(state.get("saved_at") or now)
-    last_active = max(saved_at, last_unbound_at(run.ctx.artifacts_root) or 0.0)
-    return max(0.0, now - last_active)
+    ended = max(saved_at, last_unbound_at(run.ctx.artifacts_root) or 0.0)
+    return max(0.0, now - min(ended, float(run.ctx.bound_at)))
 
 
 def _shift_windows(run: LHRun, state: dict[str, Any], paused: float) -> None:
@@ -315,12 +322,10 @@ async def recover_audit(run: LHRun) -> str:
     acceptance = dict(run.acceptance or {})
     accepted = _candidate(run, acceptance.get("candidate"))
     latest = run.latest
-    if accepted is None:
+    if accepted is None or run.scene_unsaved:
         run.acceptance = {**acceptance, "restore_conflict": "unknown_state"}
     elif latest is not None and latest.tree != accepted.tree:
-        if run.scene_unsaved:
-            run.acceptance = {**acceptance, "restore_conflict": "unknown_state"}
-        elif run.resume_drift:
+        if run.resume_drift:
             run.acceptance = {**acceptance, "restore_conflict": "changed_outside_run"}
         elif not (await restore_candidate(run, accepted)).restored:
             run.acceptance = {**acceptance, "restore_conflict": "changed_outside_run"}

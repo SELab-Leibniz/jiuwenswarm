@@ -27,7 +27,7 @@ from jiuwenswarm.long_horizon.errors import LongHorizonHostError
 from jiuwenswarm.long_horizon.flow.governance import ProgressGuard, ReviewAdmissions, Timings
 from jiuwenswarm.long_horizon.flow.preparation import ORIGINAL_TASK_CRITERION, original_task_pair
 from jiuwenswarm.long_horizon.host.checks import CheckSpec, Verification
-from jiuwenswarm.long_horizon.host.context import LHRunContext, require_run
+from jiuwenswarm.long_horizon.host.context import LHRunContext, compute_deadline, parse_run_args, require_run
 from jiuwenswarm.long_horizon.host.workspace import Candidate, RunWorkspace
 
 logger = logging.getLogger(__name__)
@@ -416,9 +416,22 @@ def _compact(verification: Verification) -> dict[str, Any]:
     return value
 
 
-def start_run() -> LHRun:
-    """Return the flow state of the LH run bound to the current task."""
-    return LHRun.from_context(require_run())
+def start_run(args: Any = None) -> LHRun:
+    """Return the flow state of the LH run bound to the current task.
+
+    Args:
+        args: The ``args`` the engine passed to ``run``. A cold-start relaunch
+            (``resume_id`` + ``script_path``, no ``args``) registers without
+            them; the engine then recovers them from its journal, so they are
+            used when the registration carried no task.
+    """
+    ctx = require_run()
+    if not ctx.args.task.strip() and args is not None:
+        recovered = parse_run_args(args)
+        if recovered.task.strip():
+            ctx.args = recovered
+            ctx.deadline_unix = compute_deadline(recovered, ctx.config, now=ctx.bound_at)
+    return LHRun.from_context(ctx)
 
 
 __all__ = [

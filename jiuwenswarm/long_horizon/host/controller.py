@@ -116,7 +116,7 @@ class LongHorizonAwareController(BackgroundTaskController):
 
     def __init__(self) -> None:
         super().__init__()
-        self._lh_bindings: dict[str, list[tuple[Token, LHRunContext]]] = {}
+        self._lh_bindings: dict[str, list[tuple[Token, LHRunContext, SwarmflowRunHandle]]] = {}
 
     def register(self, handle: SwarmflowRunHandle) -> None:
         """Register the handle, then bind the LH context when applicable."""
@@ -140,21 +140,31 @@ class LongHorizonAwareController(BackgroundTaskController):
                     "another Long Horizon run is active on this project "
                     f"(run {locks.holder(context.project_dir)})"
                 )
-        self._lh_bindings.setdefault(handle.run_id, []).append((bind_run(context), context))
+        self._lh_bindings.setdefault(handle.run_id, []).append((bind_run(context), context, handle))
         logger.info(
             "[long_horizon] bound run %s (resume=%s, project=%s, unavailable=%s)",
             context.run_id, context.is_resume, context.project_dir, context.unavailable_reason,
         )
 
     def deregister(self, run_id: str) -> None:
-        """Reset the binding and release the project lock, then deregister."""
-        self._unbind(run_id)
+        """Reset the binding and release the project lock, then deregister.
+
+        The parent keeps one control handle per run id; when a newer
+        registration of the same run already replaced it (a resume that arrived
+        while this one was unwinding), that handle stays so the resumed run can
+        still be paused and stopped.
+        """
+        handle = self._unbind(run_id)
+        active = getattr(self, "_active", {})
+        if handle is not None and run_id in active and active.get(run_id) is not handle:
+            logger.info("[long_horizon] run %s: a newer registration owns the control handle", run_id)
+            return
         super().deregister(run_id)
 
     def _take_over(self, context: LHRunContext) -> bool:
         """Take the project lock once no earlier registration of the run is bound."""
         bindings = self._lh_bindings.get(context.run_id) or []
-        if any(other is not context for _token, other in bindings) or context.project_dir is None:
+        if any(other is not context for _token, other, _handle in bindings) or context.project_dir is None:
             return False
         if not locks.try_acquire(context.project_dir, context.run_id):
             return False
@@ -167,14 +177,19 @@ class LongHorizonAwareController(BackgroundTaskController):
         bindings = self._lh_bindings.get(run_id)
         return bindings[-1][1] if bindings else None
 
-    def _unbind(self, run_id: str) -> None:
-        """Unbind the registration of the calling run task (the oldest one otherwise)."""
+    def _unbind(self, run_id: str) -> SwarmflowRunHandle | None:
+        """Unbind the registration of the calling run task (the oldest one otherwise).
+
+        Returns:
+            The control handle of the unbound registration, ``None`` when the
+            run had no LH binding.
+        """
         bindings = self._lh_bindings.get(run_id)
         if not bindings:
-            return
+            return None
         mine = current_run()
-        index = next((number for number, (_token, context) in enumerate(bindings) if context is mine), 0)
-        token, context = bindings.pop(index)
+        index = next((number for number, (_token, context, _handle) in enumerate(bindings) if context is mine), 0)
+        token, context, handle = bindings.pop(index)
         if not bindings:
             del self._lh_bindings[run_id]
         reset_run(token)
@@ -183,6 +198,7 @@ class LongHorizonAwareController(BackgroundTaskController):
             context.lock_held = False
         if context.unavailable_reason is None:
             record_unbound(context)
+        return handle
 
 
 LIFECYCLE_RECORD = "lifecycle.json"

@@ -94,13 +94,13 @@ def _handle(tmp_path, *, relaunch=None, budget_minutes=30):
                               session_id="sess-1")
 
 
-async def _run(provider, handle):
+async def _run(provider, handle, *, args=None):
     controller = LongHorizonAwareController()
     controller.register(handle)
     token = use_provider(provider)
     try:
         loaded = load_workflow_source(str(_PUBLISHED_WORKFLOW))
-        return await loaded.module.run(handle.inputs["args"])
+        return await loaded.module.run(handle.inputs["args"] if args is None else args)
     finally:
         seam._provider.reset(token)
         controller.deregister(handle.run_id)
@@ -295,6 +295,7 @@ async def test_a_resume_waits_until_the_interrupted_epoch_is_unbound(tmp_path, m
     monkeypatch.setattr(lh, "_PREVIOUS_EPOCH_POLL_SECONDS", 0.01)
     controller = LongHorizonAwareController()
     first_bound, release = asyncio.Event(), asyncio.Event()
+    handles = {}
 
     async def first_epoch():
         controller.register(_handle(tmp_path))
@@ -304,7 +305,8 @@ async def test_a_resume_waits_until_the_interrupted_epoch_is_unbound(tmp_path, m
 
     async def second_epoch():
         await first_bound.wait()
-        controller.register(_handle(tmp_path, relaunch="resume"))
+        handles["second"] = _handle(tmp_path, relaunch="resume")
+        controller.register(handles["second"])
         context = current_run()
         assert context.waiting_for_previous and not context.lock_held
         waiter = asyncio.create_task(lh._wait_for_previous(SimpleNamespace(ctx=context)))
@@ -314,11 +316,14 @@ async def test_a_resume_waits_until_the_interrupted_epoch_is_unbound(tmp_path, m
         await asyncio.wait_for(waiter, 2)
         assert context.lock_held and context.unavailable_reason is None
         assert locks.holder(tmp_path / "project") == "run-1"
+        # The first epoch's deregister kept the resumed run's control handle.
+        assert controller._active.get("run-1") is handles["second"]
         controller.deregister("run-1")
 
     await asyncio.gather(first_epoch(), second_epoch())
     assert locks.holder(tmp_path / "project") is None
     assert controller.bound_context("run-1") is None
+    assert "run-1" not in controller._active
 
 
 @pytest.mark.asyncio
@@ -335,3 +340,74 @@ async def test_a_p1_interrupted_before_any_change_runs_again(tmp_path, reviewed_
     assert report["status"] == "accepted", report
     assert resumed.coding_stages == ["p1"]
     assert report["acceptance"]["candidate"] == "p1"
+
+
+@pytest.mark.asyncio
+async def test_a_cold_start_relaunch_uses_the_args_the_engine_recovered(tmp_path, reviewed_checks):
+    def pause_on_localization(stage):
+        if stage == "localization":
+            raise WorkflowAborted()
+
+    first = _handle(tmp_path)
+    original_args = first.inputs["args"]
+    await _paused(_Provider(coding=_writes("print('ok')\n"), on_side_call=pause_on_localization), first)
+    relaunch = _handle(tmp_path, relaunch="relaunch")
+    del relaunch.inputs["args"]  # resume_id + script_path only; the engine reads args from its journal
+    resumed = _Provider(coding=_writes("print('ok')\n"))
+    report = await _run(resumed, relaunch, args=original_args)
+    assert report["status"] == "accepted", report
+    assert resumed.coding_stages == ["p1"]
+
+
+@pytest.mark.asyncio
+async def test_a_saved_state_with_bad_field_types_returns_resume_unsupported(tmp_path, reviewed_checks):
+    async def pause_in_p1(scope, prompt):
+        (scope.root / "feature.py").write_text(f"print('{scope.stage}')\n", encoding="utf-8")
+        if scope.stage == "p1":
+            raise WorkflowAborted()
+        return "Draft."
+
+    await _paused(_Provider(coding=pause_in_p1), _handle(tmp_path))
+    path = _records(tmp_path) / "state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["epoch"] = "bad"
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+    async def never(scope, prompt):
+        raise AssertionError("no worker may run")
+
+    report = await _run(_Provider(coding=never), _handle(tmp_path, relaunch="resume"))
+    assert report["status"] == "resume_unsupported"
+    assert (tmp_path / "project" / "feature.py").read_text(encoding="utf-8") == "print('p1')\n"
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_scene_blocks_the_interrupted_audit_from_reporting_accepted(tmp_path, reviewed_checks):
+    def review_reply(prompt):
+        if "[SUITE_COVERAGE_AUDIT]" in prompt:
+            raise WorkflowAborted()
+        return _COMPLETE
+
+    await _paused(_Provider(coding=_writes("print('ok')\n"), review_reply=review_reply),
+                  _handle(tmp_path, budget_minutes=120))
+    path = _records(tmp_path) / "state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["scene_unsaved"] = True  # an earlier failure scene could not be saved
+    path.write_text(json.dumps(state), encoding="utf-8")
+    report = await _run(_Provider(coding=_writes("x")), _handle(tmp_path, relaunch="resume", budget_minutes=120))
+    assert report["status"] == "partial", report
+    assert report["stop_reason"] == "audit_restore_conflict"
+    assert report["project_state"] == "unknown_unsaved_changes"
+
+
+def test_waiting_for_the_previous_epoch_is_not_charged(tmp_path, monkeypatch):
+    from jiuwenswarm.long_horizon.flow import resume
+
+    records = tmp_path / "records"
+    records.mkdir()
+    # The resume registered at t=101; the old epoch only unbound at t=161; loading starts at t=162.
+    (records / "lifecycle.json").write_text(json.dumps([{"epoch": 1, "bound_at": 0, "unbound_at": 161.0}]),
+                                            encoding="utf-8")
+    monkeypatch.setattr(resume.time, "time", lambda: 162.0)
+    run = SimpleNamespace(ctx=SimpleNamespace(artifacts_root=tmp_path, bound_at=101.0))
+    assert resume._paused_seconds(run, {"saved_at": 100.0}) == 61.0

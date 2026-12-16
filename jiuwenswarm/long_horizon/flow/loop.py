@@ -46,6 +46,7 @@ from jiuwenswarm.long_horizon.host.scope import (
     POLICY_READ_ONLY,
     POLICY_REVIEW,
     ScopedSession,
+    epoch_label,
     scoped_agent,
 )
 from jiuwenswarm.long_horizon.host.workspace import Candidate, RestoreOutcome, changed_paths
@@ -510,7 +511,7 @@ async def _ask_user(run: LHRun, rows: list[dict]) -> str | None:
     try:
         async with asyncio.timeout(limit):
             answer = await facade().human(P.user_question_prompt(run.task, rows, run.language),
-                                          label="Long Horizon question", phase="Review")
+                                          label=epoch_label(run.ctx, "Long Horizon question"), phase="Review")
     except (TimeoutError, NotImplementedError, AttributeError):
         return None
     except Exception:  # noqa: BLE001 - no human channel: fall back to the unattended policy

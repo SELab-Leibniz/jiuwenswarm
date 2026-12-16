@@ -56,15 +56,15 @@ async def start(args: Any) -> LHRun:
     """Bind the flow to the host context of this run; on a resume, reload its saved state.
 
     Args:
-        args: The workflow ``args`` (already parsed by the host binding; kept
-            for the script's readability).
+        args: The workflow ``args`` the engine passed to ``run``; used when the
+            registration carried none (a cold-start relaunch recovers them
+            from the SwarmFlow journal).
 
     Raises:
         LongHorizonHostError: The script was not launched as the trusted
             built-in workflow inside a Team Code session.
     """
-    _ = args
-    run = start_run()
+    run = start_run(args)
     if run.ctx.waiting_for_previous:
         await _wait_for_previous(run)
     if run.unavailable_reason() is None:
