@@ -10,13 +10,14 @@ boundary is local to this suite; no Chrys runtime or model is imported.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
 import shutil
 import stat
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
@@ -786,6 +787,26 @@ class WorkspaceSnapshotter:
                     metadata_reason=reason,
                 )
             )
+        # Only the completed view can tell which targets survived filtering.
+        # Keep the live link bytes for recovery, including dangling fixtures.
+        for index, entry in enumerate(entries):
+            if entry.kind != "symlink" or not entry.model_visible:
+                continue
+            link = _safe_view_destination(view_root, entry.relative_path)
+            if os.readlink(link) != entry.model_symlink_target:
+                raise WorkspaceSnapshotError(f"snapshot link changed during capture: {entry.relative_path}")
+            try:
+                link.stat()
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    raise
+                link.unlink()
+                entries[index] = replace(
+                    entry,
+                    model_visible=False,
+                    model_symlink_target=None,
+                    metadata_reason="symlink_target_not_materialized",
+                )
         return entries, total_bytes
 
     def _capture_references(

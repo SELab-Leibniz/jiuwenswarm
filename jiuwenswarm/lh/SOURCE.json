@@ -524,7 +524,7 @@
       "source_sha256": "698cb365c92667a45b74230f4e0cdc2cde7907db775c7cf1311c23e2b13a2b7b"
     },
     "jiuwenswarm/long_horizon/clarification/snapshot.py": {
-      "sha256": "3806bcb5c975a7e84a30ee18b90f76161b5501810da10d2086acfe4ffc827f10",
+      "sha256": "ebf9501d08740830cd6fe44031a79324335eb3817ed07c2e6f0dcb31148471d1",
       "source": "vendor/jiuwen-lh-native/jiuwenswarm/long_horizon/clarification/snapshot.py",
       "source_sha256": "3806bcb5c975a7e84a30ee18b90f76161b5501810da10d2086acfe4ffc827f10"
     },
