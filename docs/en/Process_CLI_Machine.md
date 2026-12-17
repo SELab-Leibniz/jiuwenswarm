@@ -49,11 +49,34 @@ before Runtime starts. Do not combine `--run-json` with legacy execution flags;
 put the settings in the document. Legacy prompt, `--output` and REPL entrypoints
 retain their existing formats and behavior.
 
-Supported root modes: `agent.code.normal`, `agent.code.plan`,
+Supported JSON root modes: `agent.code.normal`, `agent.code.plan`,
 `agent.work.normal`, `agent.work.plan`. Team/Workflow/AutoHarness roots are not
 accepted. New Sessions default to `agent.code.normal`. Supplied `session_id`
 must identify an existing Process CLI Session; missing and foreign Sessions are
 not adopted or deleted. An omitted mode inherits that Session's mode.
+
+**Native SwarmFlow (CLI only).** To run one unattended Team Code round in a
+new session, append the selector after the run document.
+
+```sh
+jiuwenswarm-process --run-json request.json --swarmflow --timeout 10560
+```
+
+Keep `mode` at `agent.code.normal` or omit it. The selector requests
+`team.code.normal`, enables SwarmFlow for that session and asks the native leader
+to orchestrate the task and deliver changes to the specified project. The leader
+chooses the workflow. No persisted switch, fixed script or model override is
+required. The optional positive timeout in seconds can only shorten an existing
+document deadline. `max_turns` is accepted for compatibility and does not impose
+an aggregate limit on all Team workers. Session resumption, per-agent overrides,
+host tools, cost limits, output schemas and duplex input are unsupported here.
+
+Inspect `result.output_json.workflow_runs` for each observed run ID, status and
+worker counts. The CLI waits for the Team round to end. Success requires at
+least one completed run with workers and no unfinished runs. Earlier failures
+remain visible. No run yields `SWARMFLOW_NOT_STARTED`, an incomplete or empty
+workflow yields `SWARMFLOW_INCOMPLETE`, and a human prompt yields
+`INTERACTION_REQUIRED`. Evaluate the actual patch separately.
 
 Optional `agent` uses the existing Agent definition contract, for example:
 

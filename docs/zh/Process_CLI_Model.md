@@ -29,6 +29,24 @@
 工作环境统一通过完整的 `--mode` 选择：`agent.code.normal` 表示编程环境，
 `agent.work.normal` 表示通用工作环境。终端不再接受独立的 `--work-mode` 参数。
 
+### 原生 SwarmFlow 单次执行
+
+```sh
+jiuwenswarm-process --run-json request.json --swarmflow --timeout 10560
+```
+
+使用[单次请求格式](../en/Process_CLI_Machine.md)，保留 `agent.code.normal` 或省略 `mode`。
+将 `--swarmflow` 追加在请求文件之后。CLI 创建独立的 `team.code.normal` 会话，只在本次启用
+SwarmFlow。原版 Leader 收到任务和项目绝对路径，自主设计并调用工作流。模型沿用原配置。
+可选的 `--timeout` 单位为秒，须大于零，与请求内时限取较小值。`max_turns` 兼容单 Agent
+请求格式，不限制全队的累计调用量。该入口不接受历史会话、自定义 Agent、工具和权限覆盖、
+费用上限、输出模板或双工输入。
+
+`result.output_json.workflow_runs` 记录每次运行的 ID、状态和执行者数量。团队回合结束时，
+至少有一次包含执行者的工作流正常完成，且所有运行都已终止，CLI 才报告完成。没有启动、
+未完成或空工作流、需要人工回答分别返回 `SWARMFLOW_NOT_STARTED`、`SWARMFLOW_INCOMPLETE`、
+`INTERACTION_REQUIRED`。代码是否满足任务要求由外部测试独立判断。
+
 ## 2. 完整 CMD 示例
 
 以下示例中的模型名称、服务地址和密钥应换成测试机的真实配置。

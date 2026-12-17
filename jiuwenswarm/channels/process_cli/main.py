@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import math
 import os
 import re
 import signal
@@ -228,6 +229,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="执行一份机器 JSON 请求并输出版本化 JSONL；- 从标准输入读取至 EOF。",
     )
     parser.add_argument(
+        "--swarmflow", action="store_true",
+        help="配合 --run-json 在新 Team Code 会话中请求原生 SwarmFlow 编排。",
+    )
+    parser.add_argument(
         "--run-jsonl",
         action="store_true",
         help="一次进程内按行接收 run、answer、cancel；任务结束即退出。",
@@ -338,9 +343,31 @@ def _write_stderr(stream: TextIO, message: str) -> None:
     stream.flush()
 
 
+def _swarmflow_arguments(argv: list[str], source: str, timeout: float | None) -> bool:
+    """Allow only the explicit machine selector and an optional finite timeout."""
+    if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+        return False
+    remaining = list(argv)
+    if remaining[:2] == ["--run-json", source]:
+        del remaining[:2]
+    elif remaining[:1] == [f"--run-json={source}"]:
+        del remaining[:1]
+    else:
+        return False
+    if remaining[:1] != ["--swarmflow"]:
+        return False
+    if timeout is None:
+        return len(remaining) == 1
+    return (len(remaining) == 3 and remaining[1] == "--timeout") or (
+        len(remaining) == 2 and remaining[1].startswith("--timeout=")
+    )
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    if args.swarmflow and args.run_json is None:
+        parser.error("--swarmflow 仅可与 --run-json 一起使用")
     if (
         args.list_sessions
         or args.latest_session
@@ -384,7 +411,15 @@ def main() -> None:
         with capture_diagnostics(capture_stdout=False, debug=args.debug) as streams:
             from jiuwenswarm.channels.process_cli.machine_entry import execute_source
 
-            code = execute_source(args.run_json, conflicting_arguments=conflicting)
+            if args.swarmflow:
+                code = execute_source(
+                    args.run_json,
+                    conflicting_arguments=not _swarmflow_arguments(command_args, args.run_json, args.timeout),
+                    swarmflow=True,
+                    timeout=args.timeout,
+                )
+            else:
+                code = execute_source(args.run_json, conflicting_arguments=conflicting)
             _report_machine_failure(code, streams.stderr, streams.log_path)
         sys.exit(code)
     args.work_mode = resolve_cli_work_mode(args.mode, args.work_mode)

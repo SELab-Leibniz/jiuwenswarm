@@ -64,6 +64,10 @@ from jiuwenswarm.enterprise import is_enterprise
 from jiuwenswarm.common import paths as _paths
 from jiuwenswarm.common.paths import logger
 
+# Compatibility for installed process launchers that seed the runtime before CLI startup.
+get_config_dir = _paths.get_config_dir
+get_env_file = _paths.get_env_file
+
 _LOG_FILE_MAX_BYTES = 20 * 1024 * 1024
 _LOG_FILE_BACKUP_COUNT = 20
 _JSONL_LOG_LOCK = threading.Lock()

@@ -144,7 +144,9 @@ async def _execute_duplex(writer: OneShotWriter) -> OneShotRunResult:
         raise MachineInputError(str(error)) from error
 
 
-async def _execute_document(source: str, writer: OneShotWriter) -> OneShotRunResult:
+async def _execute_document(
+    source: str, writer: OneShotWriter, *, swarmflow: bool = False, timeout: float | None = None,
+) -> OneShotRunResult:
     if source == "-":
         from jiuwenswarm.channels.process_cli.duplex_input import (
             DuplexInputError,
@@ -160,6 +162,28 @@ async def _execute_document(source: str, writer: OneShotWriter) -> OneShotRunRes
     else:
         run_input = read_run_input(source)
     writer.request_id = run_input.request_id or writer.request_id
+    if swarmflow:
+        from jiuwenswarm.common.paths import get_user_workspace_dir
+
+        if timeout is not None:
+            limit = min(timeout, run_input.timeout_seconds or timeout)
+            run_input = replace(run_input, timeout_seconds=limit)
+        run_input = prepare_workspace(run_input)
+        # Core creates relative log handlers at import. Keep those files out of
+        # the user's project, restoring the requested cwd before any await.
+        data_root = get_user_workspace_dir()
+        data_root.mkdir(parents=True, exist_ok=True)
+        with contextlib.chdir(data_root):
+            from jiuwenswarm.common.utils import (
+                configure_openjiuwen_core_logging,
+                configure_openjiuwen_runtime_logging,
+            )
+
+            configure_openjiuwen_runtime_logging()
+            configure_openjiuwen_core_logging()
+            from jiuwenswarm.channels.process_cli.swarmflow_runner import run_swarmflow
+
+        return await run_swarmflow(run_input, writer)
     run_input = prepare_workspace(run_input)
     await asyncio.sleep(0)
     from jiuwenswarm.channels.process_cli.machine import run_with_signals
@@ -215,7 +239,8 @@ def _run_async(
 
 
 def execute_source(
-    source: str, *, conflicting_arguments: bool = False, json_lines: bool = False
+    source: str, *, conflicting_arguments: bool = False, json_lines: bool = False,
+    swarmflow: bool = False, timeout: float | None = None,
 ) -> int:
     """Read exactly one request and exit; never enter REPL or spawn a worker."""
     with protocol_stdout() as output, command_signals() as signals:
@@ -228,6 +253,8 @@ def execute_source(
                 )
             if json_lines:
                 result = _run_async(_execute_duplex(writer), signals)
+            elif swarmflow:
+                result = _run_async(_execute_document(source, writer, swarmflow=True, timeout=timeout), signals)
             else:
                 result = _run_async(_execute_document(source, writer), signals)
         except MachineInputError as error:

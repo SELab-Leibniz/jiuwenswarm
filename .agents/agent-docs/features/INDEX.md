@@ -101,6 +101,7 @@ generated: true
 | [jiuwenswarm/server/worker](#module-jiuwenswarm-server-worker) |
 | [mcpApps](#module-mcpApps) |
 | [packages/ptc-v8-native](#module-packages-ptc-v8-native) |
+| [process-cli](#module-process-cli) |
 | [scripts](#module-scripts) |
 | [tenant-management](#module-tenant-management) |
 | [tests](#module-tests) |
@@ -992,6 +993,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261202_1605_ptc-mode-p0](F_20261202_1605_ptc-mode-p0.md) | F | PTC 模式 P0 与跨脚本状态、输出治理特性实施 | yangzequ | [D-20261202-1105-ptc-mode](../designs/active/D_20261202_1105_ptc-mode/design.md) |
+
+<a id="module-process-cli"></a>
+
+## process-cli
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261217_2141_swarmflow-process-baseline](F_20261217_2141_swarmflow-process-baseline.md) | F | Process CLI 原生 SwarmFlow 单次执行入口 | jaspergu | 无独立 D：本次为既有 Team Code 与单次请求的入口适配，沿用原生编排，无独立设计。 |
 
 <a id="module-scripts"></a>
 

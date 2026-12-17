@@ -528,8 +528,19 @@ async def run_machine(
     The caller writes it after asyncio's own shutdown, not while Runtime is
     still active. A broken pipe is a failed run whose cleanup still happens.
     """
-    run = _MachineRun(run_input, writer, control=control)
+    return await execute_machine_run(
+        _MachineRun(run_input, writer, control=control), client_factory
+    )
+
+
+async def execute_machine_run(
+    run: _MachineRun,
+    client_factory: Callable[[], InProcessRuntimeClient],
+) -> OneShotRunResult:
+    """Share deadlines, cancellation and cleanup across one-shot runners."""
     from jiuwenswarm.runtime.run_context import CURRENT_RUN_CONTEXT
+
+    run_input, writer, control = run.run_input, run.writer, run.control
     context_token = CURRENT_RUN_CONTEXT.set(run.run_context)
     deadline = asyncio.timeout(run_input.timeout_seconds)
     try:
