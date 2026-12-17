@@ -149,6 +149,13 @@ these selectors. The CLI launches the published workflow once, handles open
 questions without waiting for a user, and waits for the background result.
 Unknown skill names and script paths are rejected. A launch failure ends the run.
 
+To leave four minutes for cleanup under a three-hour outer limit, for example, set
+`JIUWENSWARM_EXTRA_ARGS=--lh --coding-reasoning-level max --timeout 10560`.
+The reasoning level applies only to coding workers in this run. Choose a level
+supported by the model and gateway and leave `long_horizon.coding_max_tokens`
+unset. The timeout must be a finite positive number of seconds. When the request
+also supplies `timeout_seconds`, the shorter limit wins. Both flags are optional.
+
 Use a new `agent.code.normal` request with the task in `input` and the project
 in `workspace`. You can supply `model`. Omit `session_id`, `agent`, `skills`,
 `mcp`, `permissions`, `output_schema`, `max_budget_usd`, and `host_tools`.
@@ -170,6 +177,8 @@ including request timeout (124) and cancellation (130).
 The workflow keeps its records in `artifacts_dir`. With `BEACON_BENCHMARK` set
 and an existing `/logs/agent` directory, the CLI also exports selected records
 under `/logs/agent/long-horizon/<run_id>/`.
+The exported report is named `lh-result.json` to avoid a collision with Harbor
+trial results. The workflow keeps its original `records/result.json`.
 
 ### Verification environment and coding budgets
 

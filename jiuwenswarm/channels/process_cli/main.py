@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import math
 import os
 import re
 import signal
@@ -27,6 +28,7 @@ from jiuwenswarm.channels.process_cli.model_options import (
     prepare_model_options,
     validate_model_options,
 )
+from jiuwenswarm.common.reasoning_config import SUPPORTED_REASONING_LEVELS
 from jiuwenswarm.common.runtime_model_config import runtime_model_config
 from jiuwenswarm.long_horizon.host.trust import SKILL_NAME as LH_SKILL_NAME
 
@@ -241,6 +243,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"--swarm-skill {LH_SKILL_NAME} 的简写。",
     )
     parser.add_argument(
+        "--coding-reasoning-level",
+        choices=SUPPORTED_REASONING_LEVELS,
+        help="仅覆盖本次 Long Horizon Coding 编码阶段的推理强度。 / Override coding effort for this LH run only.",
+    )
+    parser.add_argument(
         "--run-jsonl",
         action="store_true",
         help="一次进程内按行接收 run、answer、cancel；任务结束即退出。",
@@ -352,10 +359,21 @@ def _write_stderr(stream: TextIO, message: str) -> None:
 
 
 def _valid_run_json_args(argv: list[str], source: str, skill_name: str | None) -> bool:
-    """Allow one document and at most one exact skill selector, in either order."""
+    """Allow one document, one optional selector and unique LH-only options."""
     documents = (["--run-json", source], [f"--run-json={source}"])
     if skill_name is None:
         return argv in documents
+    # Strip each exact option once, preserving duplicate and unknown flags
+    # for the strict machine-argument check below.
+    argv = argv.copy()
+    for option in ("--coding-reasoning-level", "--timeout"):
+        for index, value in enumerate(argv):
+            if value == option:
+                del argv[index:index + 2]
+                break
+            if value.startswith(option + "="):
+                del argv[index]
+                break
     selectors = (["--lh"], ["--swarm-skill", skill_name], [f"--swarm-skill={skill_name}"])
     return any(
         argv == document + selector or argv == selector + document
@@ -404,15 +422,18 @@ def main() -> None:
         sys.exit(code)
     if args.run_json is not None:
         valid = _valid_run_json_args(sys.argv[1:], args.run_json, args.swarm_skill)
+        if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+            valid = False
         with capture_diagnostics(capture_stdout=False, debug=args.debug) as streams:
             from jiuwenswarm.channels.process_cli.machine_entry import execute_source
 
             code = execute_source(
-                args.run_json, conflicting_arguments=not valid, skill_name=args.swarm_skill
+                args.run_json, conflicting_arguments=not valid, skill_name=args.swarm_skill,
+                coding_reasoning_level=args.coding_reasoning_level, skill_timeout=args.timeout,
             )
             _report_machine_failure(code, streams.stderr, streams.log_path)
         sys.exit(code)
-    if args.swarm_skill is not None:
+    if args.swarm_skill is not None or args.coding_reasoning_level is not None:
         parser.error("--swarm-skill 和 --lh 仅支持与 --run-json 配合使用")
     args.work_mode = resolve_cli_work_mode(args.mode, args.work_mode)
     worker_interrupt = _WindowsWorkerInterruptController(

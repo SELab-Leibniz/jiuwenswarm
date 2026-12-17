@@ -241,12 +241,14 @@ async def test_whole_stage_deadline_cancels_native_worker_and_writes_record(tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tokens,level", [(98304, None), (None, "low"), (None, None)])
+@pytest.mark.parametrize("tokens,level", [(98304, None), (None, "low"), (None, "max"), (None, None)])
 async def test_native_wire_request_is_coding_local(tmp_path, monkeypatch, tokens, level):
     import httpx
 
     run = _run(tmp_path, LongHorizonConfig(coding_max_tokens=tokens, coding_reasoning_level=level))
     model = _model()
+    if level == "max":
+        model.model_request_config.model_name = "deepseek-v4-1-flash-standard"
     model.model_client_config.endpoint_profile = "deepseek"
     requests = []
 

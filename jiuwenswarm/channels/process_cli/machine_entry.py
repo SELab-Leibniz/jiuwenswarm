@@ -145,7 +145,8 @@ async def _execute_duplex(writer: OneShotWriter) -> OneShotRunResult:
 
 
 async def _execute_document(
-    source: str, writer: OneShotWriter, *, skill_name: str | None = None
+    source: str, writer: OneShotWriter, *, skill_name: str | None = None,
+    coding_reasoning_level: str | None = None, skill_timeout: float | None = None,
 ) -> OneShotRunResult:
     if source == "-":
         from jiuwenswarm.channels.process_cli.duplex_input import (
@@ -176,7 +177,13 @@ async def _execute_document(
         configure_openjiuwen_core_logging()
         from jiuwenswarm.channels.process_cli.swarm_skill_runner import run_swarm_skill
 
-        return await run_swarm_skill(run_input, writer, skill_name=skill_name)
+        if skill_timeout is not None:
+            # A CLI override may tighten the caller's deadline, never extend it.
+            limit = min(skill_timeout, run_input.timeout_seconds or skill_timeout)
+            run_input = replace(run_input, timeout_seconds=limit)
+        return await run_swarm_skill(
+            run_input, writer, skill_name=skill_name, coding_reasoning_level=coding_reasoning_level,
+        )
 
     from jiuwenswarm.channels.process_cli.machine import run_with_signals
     from jiuwenswarm.channels.process_cli.duplex_control import DuplexController
@@ -236,6 +243,8 @@ def execute_source(
     conflicting_arguments: bool = False,
     json_lines: bool = False,
     skill_name: str | None = None,
+    coding_reasoning_level: str | None = None,
+    skill_timeout: float | None = None,
 ) -> int:
     """Read exactly one request and exit; never enter REPL or spawn a worker."""
     with protocol_stdout() as output, command_signals() as signals:
@@ -254,7 +263,10 @@ def execute_source(
             if json_lines:
                 result = _run_async(_execute_duplex(writer), signals)
             else:
-                result = _run_async(_execute_document(source, writer, skill_name=skill_name), signals)
+                result = _run_async(_execute_document(
+                    source, writer, skill_name=skill_name,
+                    coding_reasoning_level=coding_reasoning_level, skill_timeout=skill_timeout,
+                ), signals)
         except MachineInputError as error:
             writer.request_id = error.request_id or writer.request_id
             result = _failure(writer, code=error.code, message=str(error), exit_code=2)

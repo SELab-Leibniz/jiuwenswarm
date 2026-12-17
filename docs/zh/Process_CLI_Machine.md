@@ -14,6 +14,12 @@ jiuwenswarm-process --run-json request.json --swarm-skill long-horizon-coding
 `JIUWENSWARM_EXTRA_ARGS=--lh`。留空时保持原有单 Agent 行为。
 两个选项仅支持 `--run-json FILE|-`，不能混用。未知技能、任意脚本路径和工作流启动失败都会报错退出。
 
+可在技能选择器后指定本次编码强度和总时限。例如，外层限时三小时且需要留四分钟给平台收尾时，可使用
+`JIUWENSWARM_EXTRA_ARGS=--lh --coding-reasoning-level max --timeout 10560`。
+推理强度仅覆盖本次编码 Worker，模型和网关需支持所选档位。使用该参数时请将
+`long_horizon.coding_max_tokens` 留空。`--timeout` 以秒为单位，必须为有限正数。
+如果请求中还有 `timeout_seconds`，两者取较小值。两项都省略时沿用已有配置。
+
 ## 请求文件
 
 在项目根目录执行时，`request.json` 可以写成下面这样。
@@ -47,6 +53,7 @@ jiuwenswarm-process --run-json request.json --swarm-skill long-horizon-coding
 
 原始记录保存在工作流的 `artifacts_dir` 中。设置了 `BEACON_BENCHMARK` 且
 `/logs/agent` 目录存在时，CLI 还会将选定的记录导出到 `/logs/agent/long-horizon/<run_id>/`。
+导出的工作流报告名为 `lh-result.json`，避免与 Harbor 试次结果重名。内部 `records/result.json` 保持不变。
 
 ### 验证环境与编码预算
 

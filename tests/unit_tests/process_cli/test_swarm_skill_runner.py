@@ -17,7 +17,8 @@ from jiuwenswarm.channels.process_cli import machine, swarm_skill_runner as runn
 from jiuwenswarm.channels.process_cli.machine_io import MachineInputError, OneShotWriter
 from jiuwenswarm.channels.process_cli.protocol import OneShotRunInput, WorkspaceSpec
 from jiuwenswarm.long_horizon.flow.report import REPORT_SCHEMA
-from jiuwenswarm.long_horizon.host.headless import active_launch
+from jiuwenswarm.long_horizon.host.context import LongHorizonConfig
+from jiuwenswarm.long_horizon.host.headless import HeadlessLaunch, active_launch
 from jiuwenswarm.long_horizon.host.trust import SKILL_NAME, published_workflow_path
 from jiuwenswarm.runtime.events import RuntimeEvent
 
@@ -127,6 +128,31 @@ async def test_waits_after_leader_final_and_reports_native_delivery(team, status
     assert active_launch(result.session_id) is None
 
 
+def test_coding_effort_preserves_a_conflicting_output_limit_and_blocks_launch():
+    host = SimpleNamespace(config=LongHorizonConfig(coding_max_tokens=131072))
+    launch = HeadlessLaunch(inputs={}, coding_reasoning_level="max")
+    launch.bound(host)
+    assert "mutually exclusive" in host.unavailable_reason
+    assert host.config.coding_max_tokens == 131072
+    assert host.config.coding_reasoning_level is None
+
+
+@pytest.mark.asyncio
+async def test_coding_effort_only_overrides_the_bound_run(team):
+    original = LongHorizonConfig(coding_reasoning_level="high")
+    team.host.config = original
+    request = replace(team.request, timeout_seconds=10560)
+    result = await runner.run_swarm_skill(request, team.writer, skill_name=SKILL_NAME, coding_reasoning_level="max")
+    assert result.exit_code == 0
+    assert team.host.config.coding_reasoning_level == "max"
+    assert team.host.config.coding_max_tokens is None
+    assert original.coding_reasoning_level == "high"
+    assert "coding_reasoning_level" not in team.params
+    args = json.loads(team.inputs["args"])
+    assert set(args) == {"task", "time_budget_minutes"}
+    assert 175 < args["time_budget_minutes"] <= 176
+
+
 @pytest.mark.asyncio
 async def test_persistent_team_stream_does_not_hold_a_completed_workflow_open(team):
     stream = team.client.stream
@@ -222,7 +248,9 @@ def test_export_omits_state_snapshots_and_symlinks(tmp_path):
     records = tmp_path / "records"
     reviews = records / "reviews"
     reviews.mkdir(parents=True)
-    (records / "result.json").write_text("{}", encoding="utf-8")
+    result = b'{"status": "partial"}\r\n'
+    (records / "result.json").write_bytes(result)
+    (records / "run.json").write_bytes(b"{}")
     (records / "state.json").write_text("private", encoding="utf-8")
     (reviews / "decision.md").write_text("decision", encoding="utf-8")
     (tmp_path / "scratch").mkdir()
@@ -234,5 +262,9 @@ def test_export_omits_state_snapshots_and_symlinks(tmp_path):
     runner._export_records(tmp_path, "wf_1", tmp_path / "logs")
     export = tmp_path / "logs" / "long-horizon" / "wf_1"
     assert {p.relative_to(export).as_posix() for p in export.rglob("*") if p.is_file()} == {
-        "result.json", "reviews/decision.md",
+        "lh-result.json", "run.json", "reviews/decision.md",
     }
+    assert (export / "lh-result.json").read_bytes() == result
+    assert (records / "result.json").read_bytes() == result
+    assert not (records / "lh-result.json").exists()
+    assert not list((tmp_path / "logs").rglob("result.json"))

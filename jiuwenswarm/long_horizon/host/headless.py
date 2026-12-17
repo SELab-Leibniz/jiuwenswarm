@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Iterator
 
 if TYPE_CHECKING:
@@ -38,6 +38,7 @@ class HeadlessLaunch:
     started_monotonic: float | None = None
     timeout_seconds: float | None = None
     offline_policy: OfflinePolicy | None = None
+    coding_reasoning_level: str | None = None
 
     def started(self, native: Any, task_id: str, run_id: str) -> None:
         """Remember the native async tool, never a model-authored receipt."""
@@ -54,6 +55,11 @@ class HeadlessLaunch:
         if self.context is not None:
             self.fail("Duplicate workflow binding.")
             return
+        if self.coding_reasoning_level is not None:
+            if context.config.coding_max_tokens is not None:
+                context.unavailable_reason = "coding_max_tokens and coding_reasoning_level are mutually exclusive"
+            else:
+                context.config = replace(context.config, coding_reasoning_level=self.coding_reasoning_level)
         self.context = context
 
     def fail(self, message: str) -> None:

@@ -156,9 +156,11 @@ def test_machine_option_dispatches_directly_without_legacy_execution(
     calls: list[tuple[str, bool]] = []
 
     def execute(
-        source: str, *, conflicting_arguments: bool = False, skill_name: str | None = None
+        source: str, *, conflicting_arguments: bool = False, skill_name: str | None = None,
+        coding_reasoning_level: str | None = None, skill_timeout: float | None = None,
     ) -> int:
         assert skill_name is None
+        assert coding_reasoning_level is None and skill_timeout is None
         calls.append((source, conflicting_arguments))
         return 7
 
@@ -177,6 +179,9 @@ def test_machine_option_dispatches_directly_without_legacy_execution(
     "arguments",
     [
         ["--run-json", "run.json", "--lh"],
+        ["--run-json", "run.json", "--lh", "--coding-reasoning-level", "max", "--timeout", "10560"],
+        ["--run-json", "run.json", "--lh", "--timeout=10560"],
+        ["--swarm-skill=long-horizon-coding", "--timeout=900", "--run-json=-", "--coding-reasoning-level=high"],
         ["--run-json", "run.json", "--swarm-skill", "long-horizon-coding"],
         ["--swarm-skill=long-horizon-coding", "--run-json=-"],
     ],
@@ -188,15 +193,18 @@ def test_skill_selector_dispatches_once_with_normalized_workspace(
     project = (tmp_path / "repo").resolve()
     project.mkdir()
     document = _document(
-        mode="agent.code.normal", max_turns=500, timeout_seconds=2700,
+        mode="agent.code.normal", max_turns=500, timeout_seconds=None if "--timeout=10560" in arguments else 2700,
         workspace={"cwd": "repo", "project_dir": "repo", "trusted_dirs": ["repo"]},
     )
     (tmp_path / "run.json").write_text(document, encoding="utf-8")
     calls: list[tuple[str, OneShotRunInput, Path]] = []
 
     async def run(
-        run_input: OneShotRunInput, writer: OneShotWriter, *, skill_name: str
+        run_input: OneShotRunInput, writer: OneShotWriter, *, skill_name: str,
+        coding_reasoning_level: str | None = None,
     ) -> OneShotRunResult:
+        expected = "max" if "max" in arguments else "high" if "--coding-reasoning-level=high" in arguments else None
+        assert coding_reasoning_level == expected
         calls.append((skill_name, run_input, Path.cwd()))
         return _success(writer)
 
@@ -216,9 +224,9 @@ def test_skill_selector_dispatches_once_with_normalized_workspace(
     assert request.workspace == WorkspaceSpec(
         cwd=str(project), project_dir=str(project), trusted_dirs=(str(project),)
     )
-    assert (request.input, request.mode, request.max_turns, request.timeout_seconds) == (
-        "hello", "agent.code.normal", 500, 2700,
-    )
+    expected_timeout = 10560 if "--timeout=10560" in arguments else 900 if "--timeout=900" in arguments else 2700
+    assert (request.input, request.mode, request.max_turns) == ("hello", "agent.code.normal", 500)
+    assert request.timeout_seconds == expected_timeout
     [result] = decode_jsonl(output.getvalue())
     assert result.request_id == "external-request"
     assert result.status == "completed"
@@ -231,6 +239,12 @@ def test_skill_selector_dispatches_once_with_normalized_workspace(
         ["--run-json", "-", "--swarm-skill="],
         ["--run-json", "-", "--lh", "--swarm-skill", "long-horizon-coding"],
         ["--run-json", "-", "--lh", "--lh"],
+        ["--run-json", "-", "--coding-reasoning-level", "max"],
+        ["--run-json", "-", "--lh", "--timeout=10", "--timeout", "12"],
+        ["--run-json", "-", "--lh", "--timeout=0"],
+        ["--run-json", "-", "--lh", "--timeout=nan"],
+        ["--run-json", "-", "--lh", "--timeout=inf"],
+        ["--run-json", "-", "--lh", "--coding-reasoning-level=high", "--coding-reasoning-level=max"],
         ["--run-json", "-", "--swarm-skill=a", "--swarm-skill=long-horizon-coding"],
         ["--run-json", "-", "--lh", "--mode", "agent.code.normal"],
         ["--run-json", "-", "--lh", "--run-json=-"],

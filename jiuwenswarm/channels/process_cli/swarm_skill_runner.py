@@ -53,7 +53,9 @@ def _export_records(root: Path, run_id: str, destination: Path) -> None:
         if path.is_symlink():
             continue
         if path.is_file() and path.suffix == ".json" and path.name != "state.json":
-            shutil.copyfile(path, target / path.name)
+            # Beacon treats every nested result.json as a Harbor trial.
+            export_name = "lh-result.json" if path.name == "result.json" else path.name
+            shutil.copyfile(path, target / export_name)
         elif path.name == "reviews" and path.is_dir():
             reviews = target / "reviews"
             reviews.mkdir()
@@ -283,6 +285,7 @@ class _SkillRun(_MachineRun):
 
 async def run_swarm_skill(
     run_input: OneShotRunInput, writer: OneShotWriter, *, skill_name: str,
+    coding_reasoning_level: str | None = None,
 ) -> OneShotRunResult:
     """Execute the explicit skill selector without widening the SDK mode enum."""
     if skill_name != SKILL_NAME or run_input.mode != "agent.code.normal":
@@ -292,4 +295,6 @@ async def run_swarm_skill(
             or run_input.output_schema is not None or run_input.max_budget_usd is not None
             or run_input.host_tools):
         raise MachineInputError("Swarm Skills require a fresh run without single-Agent overrides.")
-    return await execute_machine_run(_SkillRun(run_input, writer), InProcessRuntimeClient)
+    command = _SkillRun(run_input, writer)
+    command.launch.coding_reasoning_level = coding_reasoning_level
+    return await execute_machine_run(command, InProcessRuntimeClient)
