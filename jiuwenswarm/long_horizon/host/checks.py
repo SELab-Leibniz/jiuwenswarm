@@ -9,9 +9,8 @@ hosts the run and stays alive for its whole duration, while a SwarmFlow
 worker's ``sys_operation`` is torn down with the worker. Without a Leader
 shell (tests, detached runs) a local subprocess is used.
 
-A :class:`Verification` binds its results to the candidate tree and to the
-digest of the check definitions, so a new candidate or a changed definition
-makes an old verification stale.
+A :class:`Verification` binds its results to a checkpoint, tree, runtime
+contract and check definitions. Identical trees can have different histories.
 """
 
 from __future__ import annotations
@@ -32,6 +31,14 @@ logger = logging.getLogger(__name__)
 _TAIL_CHARS = 12_000
 _MIN_CHECK_SECONDS = 5.0
 DEFAULT_CHECK_TIMEOUT_SECONDS = 1800.0
+VERIFICATION_RUNTIME = "detached-checkpoint-v1"
+
+
+def verification_key(commit: str, tree: str, digest: str) -> str:
+    """Bind history-sensitive checks to this version of the checkout contract."""
+    if not commit:
+        raise ValueError("a verification cache key requires a candidate commit")
+    return f"verify:{VERIFICATION_RUNTIME}:{commit}:{tree}:{digest}"
 
 
 @dataclass(frozen=True)
@@ -101,15 +108,18 @@ class Verification:
     results: list[CheckResult] = field(default_factory=list)
     started_at: float = 0.0
     duration_seconds: float = 0.0
+    candidate_commit: str = ""
+    runtime_contract: str = VERIFICATION_RUNTIME
 
     @property
     def passed(self) -> bool:
         """Whether every active check passed."""
         return self.status == "passed"
 
-    def bound_to(self, candidate_tree: str, digest: str) -> bool:
-        """Whether this verification is current for the tree and definitions."""
-        return self.candidate_tree == candidate_tree and self.checks_digest == digest
+    def bound_to(self, candidate_tree: str, digest: str, *, commit: str = "") -> bool:
+        """Check every input, including the history visible to git log."""
+        return (self.runtime_contract == VERIFICATION_RUNTIME and self.candidate_commit == commit
+                and self.candidate_tree == candidate_tree and self.checks_digest == digest)
 
     def to_dict(self) -> dict:
         """JSON-ready form for run records and prompts."""
@@ -121,6 +131,8 @@ class Verification:
         return cls(
             candidate=str(value["candidate"]),
             candidate_tree=str(value["candidate_tree"]),
+            candidate_commit=str(value.get("candidate_commit") or ""),
+            runtime_contract=str(value.get("runtime_contract") or ""),
             checks_digest=str(value["checks_digest"]),
             status=str(value["status"]),
             results=[CheckResult(**row) for row in value.get("results") or []],
@@ -250,6 +262,7 @@ async def run_command(command: str, cwd: Path, *, timeout: float, leader: Any = 
 
 async def run_checks(checks: list[CheckSpec], *, cwd: Path, candidate: str, candidate_tree: str,
                      deadline_unix: float | None, leader: Any = None,
+                     candidate_commit: str = "",
                      environment: dict[str, str] | None = None,
                      timeout_seconds: float = DEFAULT_CHECK_TIMEOUT_SECONDS) -> Verification:
     """Run every active check in ``cwd`` and bind the results to the candidate.
@@ -263,7 +276,7 @@ async def run_checks(checks: list[CheckSpec], *, cwd: Path, candidate: str, cand
     digest = checks_digest(checks)
     started = time.time()
     verification = Verification(candidate=candidate, candidate_tree=candidate_tree, checks_digest=digest,
-                                status="unavailable", started_at=started)
+                                status="unavailable", started_at=started, candidate_commit=candidate_commit)
     if not active:
         return verification
     end = started + float(timeout_seconds)
@@ -308,4 +321,5 @@ __all__ = [
     "checks_digest",
     "run_checks",
     "run_command",
+    "verification_key",
 ]

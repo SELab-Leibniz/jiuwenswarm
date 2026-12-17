@@ -24,6 +24,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from jiuwenswarm.long_horizon.clarification.budget import (
@@ -33,8 +34,11 @@ from jiuwenswarm.long_horizon.clarification.budget import (
 )
 from jiuwenswarm.long_horizon.errors import RuntimeContractError
 from jiuwenswarm.long_horizon.flow.preparation import original_task_pair, task_brief, validate_pair
+from jiuwenswarm.long_horizon.flow.process_evidence import evidence_plan
+from jiuwenswarm.long_horizon.flow.prompts import command_receipt_guidance, process_contract_guidance
 from jiuwenswarm.long_horizon.flow.run import LHRun
 from jiuwenswarm.long_horizon.host.admission import RunAdmission
+from jiuwenswarm.long_horizon.host.context import ROLE_TURN_SECONDS
 from jiuwenswarm.long_horizon.host.scope import POLICY_NONE, scoped_agent
 from jiuwenswarm.long_horizon.host.worker import SwarmflowWorker
 from jiuwenswarm.long_horizon.host.workspace import Candidate, view_identity
@@ -48,8 +52,6 @@ _DEGRADABLE = (RuntimeContractError, ValueError, SideCallBudgetExhausted, Worker
 # LH ``clarification_budget_ratio``: clarification, localization and planning
 # share this part of the run.
 CLARIFICATION_SHARE = 0.20
-# One localization round never takes longer than this.
-LOCALIZATION_CALL_SECONDS = 600.0
 MIN_CALL_SECONDS = 5.0
 # Structured synthesis stages answer from the material in their prompt; they
 # get no file tools (design: selector, contract and plan are tool-free).
@@ -83,7 +85,8 @@ def _session_dir(run: LHRun):
     return run.ctx.artifacts_root / "clarification"
 
 
-def build_model(run: LHRun, s0: Candidate, worker: SwarmflowWorker, deadline: float) -> Any:
+def build_model(run: LHRun, s0: Candidate, worker: SwarmflowWorker, deadline: float,
+                *, output_dir: Path | None = None) -> Any:
     """A LH clarification model over the SwarmFlow worker transport."""
     from jiuwenswarm.long_horizon.clarification.model import JiuwenClarificationModel
 
@@ -91,7 +94,7 @@ def build_model(run: LHRun, s0: Candidate, worker: SwarmflowWorker, deadline: fl
     return JiuwenClarificationModel(
         worker=worker,
         snapshot=s0.snapshot,
-        output_dir=session_dir / "native-attempts" / uuid.uuid4().hex,
+        output_dir=output_dir if output_dir is not None else session_dir / "native-attempts" / uuid.uuid4().hex,
         timeout_seconds=max(1.0, deadline - time.time()),
         side_call_admission=RunAdmission(deadline),
         checkpoint_identity={"scope": "own-work-stages/v1", "work_scope": str(session_dir)},
@@ -158,7 +161,7 @@ async def _localize(run: LHRun, view: str, s0_identity: str, deadline: float) ->
             raise SideCallBudgetExhausted("localization deadline elapsed")
         result, _record = await scoped_agent(
             run.ctx, stage="localization", prompt=prompt, root=Path(view), policy=POLICY_NONE,
-            phase="Understand", label=f"Localization {number}", timeout=min(remaining, LOCALIZATION_CALL_SECONDS),
+            phase="Understand", label=f"Localization {number}", timeout=min(remaining, ROLE_TURN_SECONDS),
         )
         if result is None:
             raise RuntimeError("localization model call failed")
@@ -230,7 +233,8 @@ async def plan(run: LHRun, s0: Candidate, understanding: Understanding) -> dict[
     try:
         model = build_model(run, s0, worker, deadline)
         pair_input, _usage = await ClarificationService(model).generate_pact_input(
-            result=understanding.clarification, revision=_revision(run.task), background="",
+            result=understanding.clarification, revision=_revision(run.task),
+            background=process_contract_guidance(run.language) if run.ctx.config.process_evidence_enabled else "",
             snapshot=s0.snapshot, localization_hints=_hints(understanding), generate_public_verification=False,
         )
         pair = validate_pair({
@@ -261,8 +265,12 @@ async def plan(run: LHRun, s0: Candidate, understanding: Understanding) -> dict[
     run.contract = pair["goal_contract"]
     run.plan = pair["initial_plan"]
     run.preparation = preparation
+    if run.ctx.config.process_evidence_enabled:
+        preparation["evidence_plan"] = evidence_plan(run)
     run.clarification_delta = str(getattr(understanding.clarification, "delta", "") or "")
     run.brief = task_brief(run.task, getattr(understanding.clarification, "delta", ""), preparation, run.language)
+    if any(item.get("source") == "command" for item in preparation.get("evidence_plan", [])):
+        run.brief += command_receipt_guidance(run.language)
     run.write_json("suite-preparation.json", preparation)
     run.write_json("goal-contract.json", pair["goal_contract"])
     run.write_json("initial-plan.json", pair["initial_plan"])

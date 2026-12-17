@@ -47,3 +47,43 @@ jiuwenswarm-process --run-json request.json --swarm-skill long-horizon-coding
 
 原始记录保存在工作流的 `artifacts_dir` 中。设置了 `BEACON_BENCHMARK` 且
 `/logs/agent` 目录存在时，CLI 还会将选定的记录导出到 `/logs/agent/long-horizon/<run_id>/`。
+
+### 验证环境与编码预算
+
+运行环境需要 Git。源项目可以没有 Git 历史。每次运行从初始快照创建独立的单根 S0 仓库，
+在候选提交的 detached worktree 中执行检查。检查可使用冻结提交 ID 和候选历史，
+无法据此推断原仓库的分支或 reflog。缺少候选提交身份的旧版中断运行不能续跑。
+
+以下选项写在 `config.yaml` 的 `long_horizon` 下。CLI 请求格式不变。
+
+| 配置项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `retry_unchanged_draft` | `false` | P0 正常结束且项目无变化时，允许在原截止时间内再复查一次。 |
+| `coding_round_timeout_seconds` | `null` | 编码 Worker 的每个外层 round 默认服从本次调用的剩余时间。可用正数设置更短上限。 |
+| `recover_failed_p1` | `false` | 实验选项。P1 失败后，在 Worker 已停止、候选已保存且工作区可信时允许继续诊断和返工。 |
+| `coding_max_tokens` | `null` | 可单独设置编码模型的输出上限，例如 `98304`。 |
+| `coding_reasoning_level` | `null` | 可单独设置编码模型的推理强度，例如 `low`。两个模型选项互斥。 |
+| `process_evidence_enabled` | `false` | 将可识别的过程要求交给宿主取证。代码要求仍需公开检查，缺少强制过程证据会阻止验收。 |
+| `partial_review_feedback` | `true` | 严格公开复审不完整时，允许原生 Worker 根据已复审的检查补写已完成的 P0。只交付草稿，不能由此进入 P1 或通过验收。 |
+| `protect_acceptance_reserve` | `false` | 从常规工作窗口中预留完整验收时间。 |
+
+P0 和 P1 共用工作流的软截止。单次角色调用最长 6 小时，阶段剩余时间更短时按剩余时间执行。
+默认只向 P1 提供已复审的检查命令。编码 Worker 一旦开始执行，失败后由 LH 保存现场，
+引擎不会直接重试。若失败请求明确返回 `length` 或 `max_tokens`、Worker 已停止且现场可信，
+下一次获准执行的编码 Worker 会收到分步执行提示，先核实现场，每次完成一项小改动并验证。
+原预算内还剩至少 60 秒且 P0 未改动时，可补跑一次。P1 截断后可进入验证和返工，
+缺失有效交接的候选不能通过验收。`records/coding-calls/` 中的 `recovery_from` 指向触发恢复的调用。
+
+其他 P1 失败默认恢复已封存的 P0 并以 `partial` 结束。若无法确认 Worker 已停止或项目与候选不符，
+宿主保留现场，查看 `stop_reason` 和 `project_state` 后再使用项目。主动暂停后续跑沿用阶段恢复规则。
+
+公开复审与规划共享初始截止。只有符合延期条件且新增了已复审的标准，才会继续给本批任务时间。
+同一次运行暂停后，宿主校验每项检查的输入和收据，只重新生成缺失或校验不通过的部分。
+独立验收始终重新执行全部活跃检查。
+
+`records/coding-calls/` 按调用记录构建尝试、实际单轮上限和模型用量。启用过程取证时，
+查看终态 `output_json.cli_timing` 和 `process_evidence`。只有宿主提供覆盖整个任务的可信隔离记录才能确认离线工作。
+
+若进入补写分支，`output_json.partial_review_feedback` 给出轮数、选中的草稿、停止原因和恢复冲突。
+复测与选稿证据在 `records/partial-review-feedback.json`。即使子集全部通过，公开复审仍为不完整。
+如有恢复冲突，先核对当前项目与所选草稿的差异。

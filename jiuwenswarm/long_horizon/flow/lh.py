@@ -36,10 +36,11 @@ from typing import Any
 from jiuwenswarm.long_horizon.errors import RECOVERABLE
 from jiuwenswarm.long_horizon.errors import BudgetExhausted as _BudgetExhausted
 from jiuwenswarm.long_horizon.flow import resume
-from jiuwenswarm.long_horizon.flow.implement import CodingOutcome, save_failure_scene
+from jiuwenswarm.long_horizon.flow.implement import CodingOutcome, save_failure_scene, truncation_source
 from jiuwenswarm.long_horizon.flow.implement import implement_p0 as _implement_p0
-from jiuwenswarm.long_horizon.flow.loop import LoopOutcome, audit_triggered, early_audit, review_loop
+from jiuwenswarm.long_horizon.flow.loop import LoopOutcome, audit_triggered, early_audit, restore_candidate, review_loop
 from jiuwenswarm.long_horizon.flow.loop import implement_p1 as _implement_p1
+from jiuwenswarm.long_horizon.flow.partial_feedback import improve_draft
 from jiuwenswarm.long_horizon.flow.public_checks import PublicChecks, adopt_checks, verify
 from jiuwenswarm.long_horizon.flow.public_checks import public_checks as _public_checks
 from jiuwenswarm.long_horizon.flow.report import build_report, early_report, restore_conflict_text, summary_text
@@ -147,13 +148,26 @@ async def implement_p1(run: LHRun, p0: CodingOutcome) -> CodingOutcome:
     saved = resume.coding_outcome(run, "p1")
     if saved is not None:
         return saved
+    # Freeze the policy when P1 starts. A relaunch cannot reclassify a
+    # failed repair after a newer candidate has already entered review.
+    if not run.outcomes.setdefault("recover_failed_p1", run.ctx.config.recover_failed_p1):
+        run.save_handoff("p0_handoff")
     outcome = await _implement_p1(run, p0)
+    # Persist the routing decision with P1. Rework replaces last_coding_failure
+    # and a resumed review must never restore P0 over the newer candidate.
+    source = truncation_source(run)
+    if (source and outcome.status == "failed" and outcome.candidate is not None
+            and (not outcome.changed or outcome.candidate.tree != run.ws.s0.tree)):
+        run.outcomes["p1_length_recovery"] = source
     resume.store_coding_outcome(run, "p1", outcome)
     return outcome
 
 
 def may_implement(run: LHRun, checks: PublicChecks) -> bool:
     """LH all-or-nothing rule (configurable): P1 needs a complete public review."""
+    if "partial_review_feedback" in run.outcomes:
+        # A cold relaunch must finish selecting the draft even if configuration changed.
+        return False
     return checks.complete or not run.ctx.config.require_complete_public_review
 
 
@@ -173,13 +187,44 @@ async def _check_drift(run: LHRun) -> None:
 
 
 async def deliver_partial(run: LHRun, p0: CodingOutcome, checks: PublicChecks) -> dict[str, Any]:
-    """Incomplete public review: keep P0 and report the reviewed checks' results on it."""
+    """Improve the retained draft if possible, without opening P1 or acceptance."""
     adopt_checks(run, checks)
     if p0.candidate is not None and run.checks:
-        await verify(run, p0.candidate, label="p0-partial")
+        if "partial_review_feedback" not in run.outcomes:
+            await verify(run, p0.candidate, label="p0-partial")
+        await improve_draft(run, p0, checks)
     await _check_drift(run)
-    return build_report(run, status="partial", summary=summary_text(run, "review_incomplete"),
+    feedback = run.outcomes.get("partial_review_feedback") or {}
+    summary = summary_text(run, "review_incomplete")
+    if feedback.get("restore_conflict") or run.scene_unsaved or run.project_drift:
+        summary = summary_text(run, "feedback_conflict")
+    elif feedback.get("rounds") and run.latest is not None:
+        summary = summary_text(run, "feedback_retained", stage=run.latest.name)
+    return build_report(run, status="partial", summary=summary,
                         stop_reason="public_review_incomplete")
+
+
+async def _retain_p0(run: LHRun, p1: CodingOutcome) -> LoopOutcome:
+    """Keep a failed repair inspectable, restoring only its own verified parent."""
+    draft = resume.coding_outcome(run, "p0")
+    base = draft.candidate if draft else None
+    failed = p1.candidate
+    failure = run.last_coding_failure or {}
+    if (base is None or failed is None or not base.commit or failed.parent_commit != base.commit
+            or (run.outcomes.get("p0_handoff") or {}).get("candidate_commit") != base.commit
+            or run.scene_unsaved or run.resume_drift or run.project_drift or run.external_changes):
+        return LoopOutcome(False, "worker_scene_untrusted", run.latest)
+    if failure.get("commit") != failed.commit or not failure.get("worker_stopped"):
+        return LoopOutcome(False, "worker_stop_unconfirmed", run.latest)
+    # An interrupted restore may have already returned the project to P0.
+    if run.latest == failed:
+        restored = await restore_candidate(run, base)
+        if not restored.restored:
+            return LoopOutcome(False, "worker_scene_drift", run.latest)
+    elif run.latest != base or not await run.ws.project_matches(base):
+        return LoopOutcome(False, "worker_scene_drift", run.latest)
+    run.restore_handoff("p0_handoff")
+    return LoopOutcome(False, f"repair_{p1.status}_retained_p0", base)
 
 
 async def review(run: LHRun, p1: CodingOutcome) -> LoopOutcome:
@@ -189,6 +234,10 @@ async def review(run: LHRun, p1: CodingOutcome) -> LoopOutcome:
     interrupted audit is not repeated: the accepted candidate is delivered.
     """
     outcome = resume.loop_outcome(run)
+    if (outcome is None and p1.status in ("failed", "timeout")
+            and run.outcomes.get("recover_failed_p1") is False and not run.outcomes.get("p1_length_recovery")):
+        outcome = await _retain_p0(run, p1)
+        resume.store_loop_outcome(run, outcome)
     if outcome is None:
         start, outcome = resume.review_start(run, p1)
         if outcome is None:
@@ -225,8 +274,13 @@ async def deliver(run: LHRun, outcome: CodingOutcome | LoopOutcome | None = None
     latest = run.latest
     stage = latest.name if latest is not None else "s0"
     if isinstance(outcome, LoopOutcome):
+        key = "not_accepted"
+        if run.scene_unsaved or run.project_drift or outcome.stop_reason == "worker_stop_unconfirmed":
+            key = "worker_uncertain"
+        elif outcome.stop_reason in ("repair_failed_retained_p0", "repair_timeout_retained_p0"):
+            key = "draft_restored"
         return build_report(run, status="partial",
-                            summary=summary_text(run, "not_accepted", stage=stage, reason=outcome.stop_reason),
+                            summary=summary_text(run, key, stage=stage, reason=outcome.stop_reason),
                             stop_reason=outcome.stop_reason)
     if isinstance(outcome, CodingOutcome):
         stage, status = outcome.stage, outcome.status

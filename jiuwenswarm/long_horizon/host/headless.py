@@ -13,6 +13,16 @@ if TYPE_CHECKING:
     from jiuwenswarm.long_horizon.host.context import LHRunContext
 
 
+@dataclass(frozen=True)
+class OfflinePolicy:
+    """Trusted host attestation for project execution, never populated from workflow arguments."""
+
+    source: str
+    target: str
+    started_monotonic: float
+    enforced_until_monotonic: float
+
+
 @dataclass
 class HeadlessLaunch:
     """One session's launch receipt and host binding, in either arrival order."""
@@ -25,6 +35,9 @@ class HeadlessLaunch:
     run_id: str = ""
     context: LHRunContext | None = None
     error: str = ""
+    started_monotonic: float | None = None
+    timeout_seconds: float | None = None
+    offline_policy: OfflinePolicy | None = None
 
     def started(self, native: Any, task_id: str, run_id: str) -> None:
         """Remember the native async tool, never a model-authored receipt."""

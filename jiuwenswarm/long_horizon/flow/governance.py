@@ -14,10 +14,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from jiuwenswarm.long_horizon.flow.run import LHRun
 
 # LH review governance constants.
 DIAGNOSIS_LIMIT = 64
@@ -27,6 +31,7 @@ PROGRESSION_STOP_ROUNDS = 3
 DIAGNOSIS_PAUSE_ROUNDS = 2
 DEFAULT_WORKER_SECONDS = 300.0
 DEFAULT_CHECK_SECONDS = 120.0
+RECENT_SAMPLES = 3
 
 _GAP_BLOCK = re.compile(r"<pact-gaps\b[^>]*>\s*(.*?)\s*</pact-gaps\s*>", re.DOTALL | re.IGNORECASE)
 _LIST_PREFIX = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
@@ -355,19 +360,45 @@ class ProgressGuard:
 # time
 # ----------------------------------------------------------------------
 
+def acceptance_scope(run: LHRun) -> str:
+    """Compare full acceptances only for the same obligations and active checks."""
+    methods = [(check.fingerprint(), check.version, check.disposition)
+               for check in run.checks if check.disposition != "suspended"]
+    payload = [run.contract, run.brief, run.user_decisions, run.material_questions, methods]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 @dataclass
 class Timings:
     """Observed durations used for time admission (seconds)."""
 
     worker: list[float] = field(default_factory=list)
     checks: list[float] = field(default_factory=list)
-    acceptance: list[float] = field(default_factory=list)
+    acceptance: list[float] = field(default_factory=list)  # all attempts, including failed or interrupted ones
+    reviewer: list[float] = field(default_factory=list)  # completed acceptance reviews, including verdict repair
+    full_acceptance: list[tuple[str, str, float]] = field(default_factory=list)  # scope, accepted tree, seconds
+
+    def record_acceptance(self, scope: str, tree: str, seconds: float) -> None:
+        """Repeated confirmation of one tree contributes only its slowest cost."""
+        if not scope or not tree or not math.isfinite(seconds) or seconds <= 0:
+            return
+        for index, (previous_scope, previous_tree, previous_seconds) in enumerate(self.full_acceptance):
+            if (previous_scope, previous_tree) == (scope, tree):
+                seconds = max(seconds, previous_seconds)
+                self.full_acceptance.pop(index)
+                break
+        self.full_acceptance.append((scope, tree, seconds))
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "Timings":
         """Rebuild from :func:`dataclasses.asdict` output (resume state)."""
-        return cls(**{name: [float(item) for item in value.get(name) or []]
-                      for name in ("worker", "checks", "acceptance")})
+        timings = cls(**{name: [float(item) for item in value.get(name) or []]
+                         for name in ("worker", "checks", "acceptance", "reviewer")})
+        if "reviewer" not in value:  # Legacy observations have no comparable tree identity.
+            timings.reviewer = timings.acceptance.copy()
+        for scope, tree, seconds in value.get("full_acceptance") or []:
+            timings.record_acceptance(scope, tree, float(seconds))
+        return timings
 
 
 def _recent_mean(values: list[float], default: float) -> float:
@@ -375,11 +406,12 @@ def _recent_mean(values: list[float], default: float) -> float:
     return sum(recent) / len(recent) if recent else default
 
 
-def acceptance_reserve(total: float, timings: Timings) -> float:
-    """Time kept for one acceptance (LH ``A``, scaled to the run budget)."""
-    floor = min(600.0, max(120.0, 0.10 * total))
-    observed = 1.25 * max(timings.acceptance[-3:]) if timings.acceptance else 0.0
-    return max(floor, observed)
+def acceptance_reserve(total: float, timings: Timings, *, scope: str = "") -> float:
+    """Keep 5% of T until three distinct trees have completed comparable acceptances."""
+    full = [seconds for key, _, seconds in timings.full_acceptance if key == scope][-RECENT_SAMPLES:]
+    recent = [seconds for seconds in timings.reviewer if math.isfinite(seconds) and seconds > 0][-RECENT_SAMPLES:]
+    cold = 0.05 * total if len(full) < RECENT_SAMPLES else 0.0
+    return max(600.0, cold, 1.25 * max(full + recent, default=0.0))
 
 
 def worker_round_estimate(timings: Timings) -> float:
@@ -398,10 +430,11 @@ class TimeAdmission:
     round_estimate: float
 
 
-def time_admission(soft_deadline: float, total: float, timings: Timings, *, now: float | None = None) -> TimeAdmission:
+def time_admission(soft_deadline: float, total: float, timings: Timings, *,
+                   now: float | None = None, scope: str = "") -> TimeAdmission:
     """LH time admission: ``S - now > W + A`` for work, ``S - now >= A`` for acceptance."""
     remaining = soft_deadline - (time.time() if now is None else now)
-    reserve = acceptance_reserve(total, timings)
+    reserve = acceptance_reserve(total, timings, scope=scope)
     estimate = worker_round_estimate(timings)
     return TimeAdmission(
         worker_allowed=remaining > estimate + reserve,
@@ -421,6 +454,7 @@ __all__ = [
     "TimeAdmission",
     "Timings",
     "acceptance_reserve",
+    "acceptance_scope",
     "extract_gap_ids",
     "normalize_gap_id",
     "parse_check_decisions",

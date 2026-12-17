@@ -15,6 +15,7 @@ Everything here lives in the workflow's own task; records are written under
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -38,6 +39,8 @@ ORIGINAL_REQUIREMENT_ID = ORIGINAL_TASK_CRITERION
 _UNBOUNDED_SECONDS = 365 * 24 * 3600.0
 STATE_SCHEMA = "jiuwenswarm/long-horizon-state/v1"
 STATE_FILE = "state.json"
+_HANDOFF_FIELDS = ("last_worker_text", "handoff_commit", "worker_output_missing", "last_coding_failure",
+                   "assumptions", "handoff_diagnostics", "ready", "milestone_ready")
 # JSON-native LHRun fields saved as they are; typed fields are converted in
 # :meth:`LHRun.state` / :meth:`LHRun.apply_state`.
 _STATE_FIELDS = (
@@ -46,6 +49,7 @@ _STATE_FIELDS = (
     "user_decisions", "last_acceptance_input", "last_ready_failure_input", "last_feedback_turn", "audit_status",
     "worker_turns", "last_worker_text", "ready", "milestone_ready", "stop_reason", "notes_log", "scene_unsaved",
     "project_drift", "outcomes", "pending_restore", "paused_seconds",
+    "worker_output_missing", "handoff_commit", "unchanged_worker_failures", "last_coding_failure",
 )
 
 
@@ -149,6 +153,10 @@ class LHRun:
     audit_status: str | None = None
     worker_turns: int = 0
     last_worker_text: str = ""
+    worker_output_missing: bool = False
+    handoff_commit: str = ""
+    unchanged_worker_failures: int = 0
+    last_coding_failure: dict[str, Any] | None = None
     ready: bool = False
     milestone_ready: bool = False
     stop_reason: str | None = None
@@ -264,6 +272,31 @@ class LHRun:
         record.candidate = candidate
         record.detail = detail
 
+    def save_handoff(self, slot: str) -> None:
+        """Bind a summary and questions to a recoverable candidate, including drafts without a handoff."""
+        self.outcomes[slot] = {
+            "candidate_commit": self.latest.commit if self.latest else "",
+            **{key: copy.deepcopy(getattr(self, key)) for key in _HANDOFF_FIELDS},
+        }
+
+    def save_accepted_handoff(self) -> None:
+        """Keep the accepted candidate's own handoff across a failed or interrupted audit."""
+        self.save_handoff("accepted_handoff")
+
+    def restore_accepted_handoff(self) -> None:
+        """Restore the delivery summary and open questions only after a successful rollback."""
+        self.restore_handoff("accepted_handoff")
+
+    def restore_handoff(self, slot: str) -> None:
+        """Restore only the last selected candidate's own metadata."""
+        saved = self.outcomes.get(slot)
+        if not saved or self.latest is None:
+            return
+        if self.latest.commit != saved.get("candidate_commit", saved.get("handoff_commit")):
+            return
+        for key in _HANDOFF_FIELDS:
+            setattr(self, key, copy.deepcopy(saved[key]))
+
     def record_handoff(self, text: str, *, stage: str) -> None:
         """Merge a worker handoff's assumptions into the run (dedup by text)."""
         from jiuwenswarm.long_horizon.flow.protocol import parse_handoff
@@ -288,7 +321,7 @@ class LHRun:
             return None
         digest = checks_digest(self.checks)
         for verification in reversed(self.verifications):
-            if verification.bound_to(latest.tree, digest):
+            if verification.bound_to(latest.tree, digest, commit=latest.commit):
                 return verification
         return None
 
@@ -322,7 +355,12 @@ class LHRun:
             "plan": self.plan,
             "windows": asdict(self.windows),
             "stages": [asdict(stage) for stage in self.stages],
-            "latest_candidate": None if latest is None else {"name": latest.name, "tree": latest.tree},
+            "latest_candidate": None if latest is None else {
+                "name": latest.name, "tree": latest.tree, "commit": latest.commit,
+            },
+            "worker_output_missing": self.worker_output_missing,
+            "unchanged_worker_failures": self.unchanged_worker_failures,
+            "last_coding_failure": self.last_coding_failure,
             "assumptions": self.assumptions,
             "handoff_diagnostics": self.handoff_diagnostics,
             "external_changes": self.external_changes,
@@ -338,10 +376,10 @@ class LHRun:
             "notes": self.notes_log,
         }
 
-    def checkpoint(self) -> None:
+    def checkpoint(self) -> bool:
         """Persist ``records/run.json`` (for people) and ``records/state.json`` (for a resume)."""
         self.write_json("run.json", self.snapshot())
-        self.write_state()
+        return self.write_state()
 
     def state(self) -> dict[str, Any]:
         """Everything a resumed epoch of this run needs, JSON-ready."""
@@ -386,7 +424,7 @@ class LHRun:
         if state.get("language") in ("cn", "en"):
             self.ctx.language = state["language"]
 
-    def write_state(self) -> None:
+    def write_state(self) -> bool:
         """Atomically replace ``records/state.json`` (best effort, logged)."""
         path = self.records_dir / STATE_FILE
         temporary = path.with_name(f".{STATE_FILE}.{os.getpid()}.tmp")
@@ -395,8 +433,10 @@ class LHRun:
             path.parent.mkdir(parents=True, exist_ok=True)
             temporary.write_text(payload, encoding="utf-8")
             os.replace(temporary, path)
+            return True
         except (OSError, TypeError, ValueError):
             logger.warning("[long_horizon] resume state not written for %s", self.run_id, exc_info=True)
+            return False
 
     def note(self, message: str) -> None:
         """Log a control decision to the Monitor and keep it in the record."""

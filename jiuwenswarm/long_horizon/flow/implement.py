@@ -11,19 +11,57 @@ candidate, so the run always knows what the worker left behind.
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 
 from jiuwenswarm.long_horizon.flow.protocol import milestone_ready, review_ready
-from jiuwenswarm.long_horizon.flow.run import LHRun
+from jiuwenswarm.long_horizon.flow.process_evidence import capture_coding_evidence
+from jiuwenswarm.long_horizon.flow.run import LHRun, facade
 from jiuwenswarm.long_horizon.guidance import worker_evidence_guidance
-from jiuwenswarm.long_horizon.host.scope import POLICY_FULL, scoped_agent
-from jiuwenswarm.long_horizon.host.workspace import Candidate
+from jiuwenswarm.long_horizon.host.context import ROLE_TURN_SECONDS
+from jiuwenswarm.long_horizon.host.scope import POLICY_FULL, CallRecord, scoped_agent
+from jiuwenswarm.long_horizon.host.workspace import Candidate, changed_paths
 from jiuwenswarm.long_horizon.pact.prompts import build_runtime_handoff_instructions
 
-# P0 gets a bounded share of the run so the understanding, planning and review
-# stages keep their time (LH runs P0 before any of them).
-P0_SHARE = 0.30
-MIN_STAGE_SECONDS = 120.0
+MIN_DRAFT_RETRY_SECONDS = 60.0
+
+_RECOVERY = {
+    "en": (
+        "The last coding response reached the output limit. Resume from the files on disk. "
+        "Use a tool now to check the latest edit or measure one specific problem. "
+        "Choose one small change based on that evidence. Save it, run the smallest relevant check, "
+        "and use the result to choose the next step. Repeat this cycle within the original budget. "
+        "Do not work out the whole solution before acting or replay incomplete tool arguments. "
+        "Preserve useful changes and all acceptance criteria. Report verified progress and unfinished work."
+    ),
+    "cn": (
+        "上一次编码响应达到输出上限。请从磁盘上的现有文件继续，先用工具核实最近的修改或测量一个具体问题。"
+        "根据结果选一个小改动，写入文件，运行最小相关检查，再根据结果决定下一步。在原预算内重复这个过程。"
+        "不要等到推演完整个方案才动手，也不要重放残缺的工具参数。保留已有的有效修改和全部验收标准，"
+        "交接时说明已验证的进展和尚未完成的工作。"
+    ),
+}
+
+
+def truncation_source(run: LHRun) -> str | None:
+    """Bind L1 only to the last stopped worker and its unchanged checkpoint identity."""
+    failure = run.last_coding_failure
+    if (not run.worker_output_missing or not failure or failure.get("status") != "failed"
+            or failure.get("reason") != "length" or failure.get("finish_reason") not in ("length", "max_tokens")
+            or not failure.get("worker_started") or not failure.get("worker_stopped")
+            or run.latest is None or not run.latest.commit or run.latest.commit != failure.get("commit")
+            or run.scene_unsaved or run.pending_restore or run.resume_drift or run.project_drift or run.external_changes):
+        return None
+    return failure.get("call_id")
+
+
+def coding_budget_exhausted() -> bool:
+    """Honor the native ledger when the workflow provider exposes one."""
+    try:
+        tokens = facade().budget.remaining()
+    except AttributeError:
+        return False
+    return tokens is not None and tokens <= 0
 
 
 @dataclass
@@ -98,14 +136,6 @@ def p0_prompt(run: LHRun, *, unchanged_draft_retry: bool = False) -> str:
     )
 
 
-def stage_timeout(run: LHRun, share: float) -> float | None:
-    """Seconds a stage may use: ``share`` of the run, capped by the soft deadline."""
-    remaining = run.windows.soft_remaining()
-    if remaining <= 0:
-        return None
-    return max(min(remaining, MIN_STAGE_SECONDS), min(remaining, run.windows.total * share))
-
-
 async def _detect_external_change(run: LHRun, stage: str) -> None:
     latest = run.latest
     if latest is None:
@@ -115,21 +145,75 @@ async def _detect_external_change(run: LHRun, stage: str) -> None:
         run.note(f"project changed outside the run before {stage}; continuing on the live project")
 
 
+def _record_output(run: LHRun, stage: str, candidate: Candidate, before: Candidate | None,
+                   call: CallRecord, status: str, text: str, changed: bool) -> None:
+    """Keep the checkpoint inspectable without promoting a synthetic summary to a handoff."""
+    run.worker_output_missing = status != "completed" or not text.strip()
+    run.handoff_commit = "" if run.worker_output_missing else candidate.commit
+    run.last_coding_failure = None
+    if stage == "p1" or stage.startswith("r"):
+        if run.worker_output_missing and not changed:
+            run.unchanged_worker_failures += 1
+        else:
+            run.unchanged_worker_failures = 0
+    if run.worker_output_missing:
+        reason = "stage_timeout" if status == "timeout" else call.failure_reason or "unknown"
+        requests = call.attempts[-1]["requests"] if call.attempts else []
+        terminal = requests[-1] if requests else {}
+        delta = changed_paths(before, candidate) if before else {}
+        run.last_coding_failure = {
+            "stage": stage, "status": status, "candidate": candidate.name, "commit": candidate.commit,
+            "reason": reason, "changed": changed, "call_id": call.call_id, "builds": call.builds,
+            "worker_started": call.worker_started, "worker_stopped": call.worker_stopped,
+            "finish_reason": terminal.get("finish_reason") if terminal.get("failed") else None,
+        }
+        notice = ("宿主记录：本轮没有有效的 Worker 交接。已保存现场，本轮禁止验收。"
+                  if run.language == "cn" else
+                  "Host record. No usable worker handoff. The checkpoint is partial and cannot be accepted this round.")
+        run.last_worker_text = f"{notice}\n{stage} ({reason}) {candidate.commit}\n{json.dumps(delta, ensure_ascii=False)}"
+        run.write_json(f"{stage}-failure.json", {**run.last_coding_failure, "paths": delta})
+    else:
+        run.last_worker_text = text
+        run.record_handoff(text, stage=stage)
+    run.write_text(f"{stage}.md", run.last_worker_text)
+
+
 async def run_coding_stage(run: LHRun, *, stage: str, prompt: str, phase: str, label: str,
-                           timeout: float | None) -> CodingOutcome:
+                           timeout: float | None, expected_base: Candidate | None = None) -> CodingOutcome:
     """Run one coding worker on the project and save the resulting candidate."""
+    started = time.monotonic()
     record = run.begin_stage(stage)
+    recovery_from = None
+    if stage in ("p0-retry", "p1") or (stage.startswith("r") and stage[1:].isdigit()):
+        recovery_from = truncation_source(run)
+        if recovery_from:
+            # Recheck the exact base after planning, even for ordinary rework stages.
+            expected_base = expected_base or run.latest
+    if timeout is not None and timeout > 0:
+        if expected_base is not None:
+            if run.latest != expected_base or not await run.ws.project_matches(expected_base):
+                run.external_changes.append({"before_stage": stage, "expected_candidate": expected_base.name})
+                run.project_drift = True
+                run.end_stage(record, "skipped", detail="coding base changed outside this run")
+                return CodingOutcome(stage=stage, status="skipped", candidate=None)
+        else:
+            await _detect_external_change(run, stage)
+        timeout = min(ROLE_TURN_SECONDS, timeout - (time.monotonic() - started))
     if timeout is None or timeout <= 0:
         run.end_stage(record, "skipped", detail="no time left before the soft deadline")
         return CodingOutcome(stage=stage, status="skipped", candidate=None)
-    await _detect_external_change(run, stage)
     before = run.latest
     status = "completed"
     text = ""
+    call = CallRecord(run.ctx.next_call_id(stage), stage)
+    if recovery_from:
+        call.recovery_from = recovery_from
+        hint = _RECOVERY["cn" if run.language == "cn" else "en"]
+        prompt = f"[OUTPUT_LIMIT_RECOVERY]\n{hint}\n\n{prompt}"
     try:
-        result, _call = await scoped_agent(
+        result, call = await scoped_agent(
             run.ctx, stage=stage, prompt=prompt, root=run.project_dir, policy=POLICY_FULL,
-            phase=phase, label=label, timeout=timeout,
+            phase=phase, label=label, timeout=timeout, coding=True, record=call,
         )
     except TimeoutError:
         status = "timeout"
@@ -142,17 +226,15 @@ async def run_coding_stage(run: LHRun, *, stage: str, prompt: str, phase: str, l
         run.checkpoint()
         raise
     else:
-        if result is None:
+        if result is None or (isinstance(result, str) and not result.strip()):
             status = "failed"
         else:
             text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
     candidate = await run.ws.save(stage)
     changed = before is None or before.tree != candidate.tree
     run.worker_turns += 1
-    if text:
-        run.last_worker_text = text
-        run.record_handoff(text, stage=stage)
-        run.write_text(f"{stage}.md", text)
+    _record_output(run, stage, candidate, before, call, status, text, changed)
+    capture_coding_evidence(run, candidate, call)
     outcome = CodingOutcome(
         stage=stage, status=status, candidate=candidate, text=text,
         ready=status == "completed" and review_ready(text),
@@ -190,23 +272,27 @@ async def save_failure_scene(run: LHRun, stage: str) -> bool:
 async def implement_p0(run: LHRun, s0: Candidate) -> CodingOutcome:
     """P0: the first implementation draft on the live project.
 
-    A completed P0 that leaves the project unchanged gets one more draft with
-    the LH "unchanged draft" lead before the run moves on.
+    An opt-in recheck shares the original absolute implementation deadline.
     """
     outcome = await run_coding_stage(
         run, stage="p0", prompt=p0_prompt(run), phase="P0", label="P0 draft",
-        timeout=stage_timeout(run, P0_SHARE),
+        timeout=run.windows.soft_remaining(),
     )
-    if outcome.status == "completed" and outcome.candidate is not None and outcome.candidate.tree == s0.tree:
-        run.note("P0 left the project unchanged; running one re-check draft")
+    truncated = truncation_source(run) is not None
+    recheck = run.ctx.config.retry_unchanged_draft and outcome.status == "completed"
+    if ((recheck or truncated)
+            and outcome.candidate is not None and outcome.candidate.tree == s0.tree
+            and not run.external_changes and run.windows.soft_remaining() >= MIN_DRAFT_RETRY_SECONDS
+            and not coding_budget_exhausted()):
+        run.note("P0 reached the output limit; retrying incrementally" if truncated else
+                 "P0 left the project unchanged; running one re-check draft")
         retry = await run_coding_stage(
-            run, stage="p0-retry", prompt=p0_prompt(run, unchanged_draft_retry=True), phase="P0",
-            label="P0 re-check", timeout=stage_timeout(run, P0_SHARE / 2),
+            run, stage="p0-retry", prompt=p0_prompt(run, unchanged_draft_retry=recheck), phase="P0",
+            label="P0 re-check", timeout=run.windows.soft_remaining(), expected_base=outcome.candidate,
         )
         if retry.status != "skipped":
             outcome = retry
     return outcome
 
 
-__all__ = ["CodingOutcome", "implement_p0", "p0_prompt", "run_coding_stage", "save_failure_scene",
-           "stage_timeout"]
+__all__ = ["CodingOutcome", "implement_p0", "p0_prompt", "run_coding_stage", "save_failure_scene"]

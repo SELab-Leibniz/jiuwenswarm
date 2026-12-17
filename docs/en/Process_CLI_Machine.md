@@ -171,6 +171,58 @@ The workflow keeps its records in `artifacts_dir`. With `BEACON_BENCHMARK` set
 and an existing `/logs/agent` directory, the CLI also exports selected records
 under `/logs/agent/long-horizon/<run_id>/`.
 
+### Verification environment and coding budgets
+
+Git must be installed. The input directory need not be a Git repository.
+Each run creates a private repository with a single S0 root and checks each
+candidate in a detached worktree. Checks can inspect the frozen commit and
+candidate history. The original branches and reflogs are unavailable. Interrupted
+runs from older versions without candidate commit IDs cannot resume.
+
+Set these options under `long_horizon` in `config.yaml`. The CLI request format stays the same.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `retry_unchanged_draft` | `false` | Allow one recheck within the original deadline when a completed P0 leaves the project unchanged. |
+| `coding_round_timeout_seconds` | `null` | Each outer coding round uses the remaining call budget. A positive value sets a tighter limit. |
+| `recover_failed_p1` | `false` | Experimental. Allow diagnosis and rework after a failed P1 only if the Worker has stopped and the project matches the saved candidate. |
+| `coding_max_tokens` | `null` | Overrides the output limit for coding Workers, for example `98304`. |
+| `coding_reasoning_level` | `null` | Overrides reasoning effort for coding Workers, for example `low`. The two model overrides are mutually exclusive. |
+| `process_evidence_enabled` | `false` | Routes recognized process requirements to host evidence. Code criteria still need public checks. Missing mandatory evidence blocks acceptance. |
+| `partial_review_feedback` | `true` | When mandatory public review is incomplete, a native Worker may improve a completed P0 draft using reviewed checks. This path delivers a draft only. It cannot start P1 or grant acceptance. |
+| `protect_acceptance_reserve` | `false` | Reserves time for a full acceptance attempt during ordinary work. |
+
+P0 and P1 share the workflow's soft deadline. A role call gets up to six hours
+within the remaining stage budget. P1 receives the reviewed check commands.
+Once a coding Worker has started, the engine leaves failure handling to LH.
+LH saves the failed candidate. If the failed request ended with `length` or
+`max_tokens`, the Worker stopped and the project matches its checkpoint, the
+next eligible coding Worker is asked to inspect the files, make one small
+change at a time and test each step. An unchanged P0 can get one extra turn
+with at least 60 seconds left in the original window. A truncated P1 can
+proceed to verification and rework. Acceptance still requires a valid handoff.
+In `records/coding-calls/`, `recovery_from` identifies the triggering call.
+
+For other P1 failures, LH restores P0 and returns `partial` by default. If the
+Worker may still be running or the project differs from the saved candidate,
+LH leaves the files in place. Check `stop_reason` and `project_state` before
+using them. An explicit pause still follows the stage resume rules.
+
+Public review initially shares the planning deadline. Eligible reviews can
+extend it only as additional criteria pass independent review. On resume, LH
+validates each check's inputs and receipt and regenerates only missing or
+invalid items. Independent acceptance always reruns all active checks.
+
+Inspect `records/coding-calls/` for each build attempt, effective round limit and
+model usage. With process evidence enabled, read `output_json.cli_timing` and
+`process_evidence` from the terminal result. Offline work requires trusted host
+evidence covering the entire task.
+
+When this path runs, `output_json.partial_review_feedback` reports the round count,
+selected draft, stop reason and any restore conflict. See `records/partial-review-feedback.json`
+for observations and selection decisions. Passing the subset leaves public review incomplete.
+If a restore conflict is reported, compare the live project with the selected draft before using it.
+
 ## Output and lifecycle
 
 Normal one-shot CLI runs keep detailed Runtime and dependency diagnostics in a

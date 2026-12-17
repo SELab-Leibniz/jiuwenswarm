@@ -15,7 +15,7 @@ that contract with native SwarmFlow workers:
   ``schema``), keeping their correction loops unchanged;
 * tool evidence comes from the stage rail's :class:`~.scope.CallRecord`, in the
   native ``chat.tool_call`` / ``chat.tool_result`` shape;
-* the run deadline caps every turn; SwarmFlow pause/stop and token-budget
+* the role limit and run deadline cap each turn; SwarmFlow pause/stop and token-budget
   signals propagate untouched.
 
 Idle sessions are closed LRU-first and all of them on :meth:`aclose`, so a
@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from jiuwenswarm.long_horizon.host.context import ROLE_TURN_SECONDS
 from jiuwenswarm.long_horizon.host.scope import (
     POLICIES,
     POLICY_FULL,
@@ -108,7 +109,7 @@ class SwarmflowWorker:
         run: The bound :class:`~.context.LHRunContext`.
         phase: SwarmFlow progress phase shown for this worker's calls.
         default_timeout_seconds: Turn timeout when the caller gives none
-            (``None`` = until the run deadline).
+            (``None`` = use the run remainder, still capped by the role limit).
         max_sessions: Idle sessions kept open for continuation.
         policy_overrides: Optional ``stage -> policy`` map for stages that need
             a policy other than the ``read_only`` / ``tool_policy`` default.
@@ -225,7 +226,7 @@ class SwarmflowWorker:
         if timeout is None:
             raise WorkerConfigurationError("Stage timeout must be finite and positive.",
                                            code="INVALID_TIMEOUT", output_dir=output_dir)
-        return float(timeout)
+        return min(ROLE_TURN_SECONDS, float(timeout))
 
     def _policy(self, stage: str, *, read_only: bool, tool_policy: str) -> str:
         override = self._policy_overrides.get(stage)

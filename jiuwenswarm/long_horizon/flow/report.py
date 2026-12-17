@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from jiuwenswarm.long_horizon.flow.process_evidence import evidence_blocker, process_evidence
 from jiuwenswarm.long_horizon.flow.protocol import strip_protocol
 from jiuwenswarm.long_horizon.flow.run import LHRun
 from jiuwenswarm.long_horizon.host.workspace import changed_paths
@@ -36,6 +37,14 @@ SUMMARIES = {
                    "continue the task."),
         "unavailable": "Long Horizon Coding could not start: {reason}.",
         "accepted": "The delivered candidate was independently accepted.",
+        "feedback_retained": ("Public review was incomplete. Draft {stage!r} was retained after feedback. "
+                              "P1 and independent acceptance did not run."),
+        "feedback_conflict": ("Public review was incomplete. The project could not be matched to the retained "
+                              "draft. Check the live files before using the result."),
+        "draft_restored": ("P1 did not finish. The project was restored to draft {stage!r}. "
+                           "The failed repair was saved separately. Independent acceptance did not run."),
+        "worker_uncertain": ("The last saved candidate was {stage!r}. The project could not be safely restored "
+                             "({reason}). Check the live files before using this result."),
         "partial": ("The project holds candidate {stage!r} (worker status: {status}). It was not independently "
                     "accepted; review the changed files and the worker summary."),
         "stopped": "The run stopped early. The project keeps the changes made so far; nothing was rolled back.",
@@ -61,6 +70,10 @@ SUMMARIES = {
         "resume": "该长程编码运行在暂停或重新启动后无法继续（{reason}）。项目保留目前已做的修改，没有回滚。如需继续，请重新发起一次运行。",
         "unavailable": "长程编码无法启动：{reason}。",
         "accepted": "交付的候选已通过独立验收。",
+        "feedback_retained": "公开复审不完整。补写后保留草稿 {stage!r}，未进入 P1 或独立验收。",
+        "feedback_conflict": "公开复审不完整，无法确认项目与选定草稿一致。请核对实际文件。",
+        "draft_restored": "P1 未完成，项目已恢复到草稿 {stage!r}。失败现场已单独保存，未执行独立验收。",
+        "worker_uncertain": "最后保存的候选为 {stage!r}。无法安全恢复项目（{reason}），请使用前核对实际文件。",
         "partial": "项目当前为候选 {stage!r}（Worker 状态：{status}），尚未通过独立验收；请查看改动文件和 Worker 总结。",
         "stopped": "运行提前结束。项目保留目前已做的修改，没有回滚。",
         "review_incomplete": ("公开检查的独立复审没有覆盖全部验收标准，因此没有启动按计划的实现（P1）。项目当前为 P0 草稿；"
@@ -102,7 +115,8 @@ def _changes(run: LHRun) -> dict[str, list[str]] | None:
 def _public_checks(run: LHRun) -> dict[str, Any]:
     verification = run.current_verification()
     if verification is None:
-        return {"status": "not_run" if not run.checks else "stale", "checks": [check.name for check in run.checks]}
+        status = "stale" if run.checks and run.verifications else "not_run"
+        return {"status": status, "checks": [check.name for check in run.checks]}
     return {
         "status": verification.status,
         "candidate": verification.candidate,
@@ -112,9 +126,12 @@ def _public_checks(run: LHRun) -> dict[str, Any]:
 
 
 def _project_state(run: LHRun) -> str:
-    if run.scene_unsaved:
+    conflict = (run.outcomes.get("partial_review_feedback") or {}).get("restore_conflict")
+    if run.scene_unsaved or run.stop_reason == "worker_stop_unconfirmed" or conflict in (
+        "unknown_state", "worker_shutdown_unknown",
+    ):
         return "unknown_unsaved_changes"
-    if run.project_drift or (run.acceptance or {}).get("restore_conflict"):
+    if run.project_drift or conflict or (run.acceptance or {}).get("restore_conflict"):
         return "changed_outside_run"
     return "matches_candidate"
 
@@ -124,6 +141,14 @@ def build_report(run: LHRun, *, status: str, summary: str, stop_reason: str | No
     """Assemble the result dict and persist the run record."""
     run.stop_reason = stop_reason or run.stop_reason
     latest = run.latest
+    evidence = process_evidence(run, latest)
+    blocker = evidence_blocker(evidence)
+    if status == "accepted" and blocker:
+        # A timed obligation can lapse during the coverage audit, after review.
+        status = "partial"
+        run.stop_reason = blocker
+        run.acceptance = {**(run.acceptance or {}), "accepted": False, "reason": blocker}
+        summary = summary_text(run, "not_accepted", stage=latest.name if latest else "", reason=blocker)
     report: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
         "status": status,
@@ -151,6 +176,14 @@ def build_report(run: LHRun, *, status: str, summary: str, stop_reason: str | No
                    for stage in run.stages],
         "artifacts_dir": str(run.ctx.artifacts_root),
     }
+    if evidence:
+        report["process_evidence"] = evidence
+    feedback = run.outcomes.get("partial_review_feedback")
+    if feedback:
+        report["partial_review_feedback"] = {
+            "rounds": len(feedback["rounds"]), "selected": feedback["selected"],
+            "stop_reason": feedback.get("stop_reason"), "restore_conflict": feedback.get("restore_conflict"),
+        }
     if error:
         report["error"] = error
     run.outcomes["delivered"] = report

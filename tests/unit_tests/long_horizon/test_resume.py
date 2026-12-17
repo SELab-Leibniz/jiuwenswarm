@@ -411,3 +411,300 @@ def test_waiting_for_the_previous_epoch_is_not_charged(tmp_path, monkeypatch):
     monkeypatch.setattr(resume.time, "time", lambda: 162.0)
     run = SimpleNamespace(ctx=SimpleNamespace(artifacts_root=tmp_path, bound_at=101.0))
     assert resume._paused_seconds(run, {"saved_at": 100.0}) == 61.0
+
+
+def _truncated(scope, *, finish="length", pending=False):
+    """Send the same structured terminal signal as the model exception rail."""
+    from jiuwenswarm.long_horizon.host.coding import CodingBuild
+
+    build = CodingBuild(scope.record.coding, scope.record.begin_build())
+    build.start()
+    build.row["requests"].append({"started_unix": 1.0})
+    response = SimpleNamespace(finish_reason=finish, usage_metadata={"output_tokens": 65536})
+    build.after_request(SimpleNamespace(inputs=SimpleNamespace(response=response)), failed=True)
+    if pending:
+        build.start_tool("unknown", str(scope.root))
+    build.finish(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["retry", "changed", "twice", "cn"])
+async def test_truncated_draft_switches_only_the_next_coding_call_to_small_steps(tmp_path, reviewed_checks, mode):
+    prompts = {}
+
+    async def coding(scope, prompt):
+        prompts[scope.stage] = prompt
+        if scope.stage == "p0":
+            if mode == "changed":
+                (scope.root / "feature.py").write_text("print('partial')\n")
+            _truncated(scope, finish="max_tokens")
+            return None
+        if scope.stage == "p0-retry" and mode == "twice":
+            _truncated(scope)
+            return None
+        if mode == "changed":
+            assert (scope.root / "feature.py").read_text() == "print('partial')\n"
+        return await _writes("print('ok')\n")(scope, prompt)
+
+    provider = _Provider(coding=coding)
+    handle = _handle(tmp_path)
+    if mode == "cn":
+        handle.native.build_context.language = "cn"
+    report = await _run(provider, handle)
+    assert report["status"] == "accepted", report
+    assert provider.coding_stages == (["p0", "p1"] if mode == "changed" else ["p0", "p0-retry", "p1"])
+    target = "p1" if mode == "changed" else "p0-retry"
+    assert "[OUTPUT_LIMIT_RECOVERY]" not in prompts["p0"]
+    assert prompts[target].count("[OUTPUT_LIMIT_RECOVERY]") == 1
+    assert ("小改动" if mode == "cn" else "small change") in prompts[target]
+    assert ("[OUTPUT_LIMIT_RECOVERY]" in prompts["p1"]) == (mode in ("changed", "twice"))
+    assert all("[OUTPUT_LIMIT_RECOVERY]" not in prompt for prompt in provider.reviews)
+    records = _records(tmp_path) / "coding-calls"
+    assert json.loads((records / f"{target}-1.json").read_text())["recovery_from"] == "p0-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["pending", "time", "tokens", "unknown", "earlier_length"])
+async def test_l1_recheck_requires_a_stopped_truncated_worker_and_existing_budget(tmp_path, monkeypatch, mode):
+    from jiuwenswarm.long_horizon.flow import lh
+    from jiuwenswarm.long_horizon.flow.public_checks import PublicChecks
+    from jiuwenswarm.long_horizon.flow.run import TimeWindows
+
+    async def incomplete(*args):
+        return PublicChecks(False, [])
+
+    async def coding(scope, prompt):
+        _truncated(scope, pending=mode == "pending", finish="stop" if mode == "unknown" else "length")
+        if mode == "time":
+            monkeypatch.setattr(TimeWindows, "soft_remaining", lambda self: 59)
+        if mode == "earlier_length":
+            scope.record.attempts[-1]["requests"].append({"failed": True, "finish_reason": None})
+        return None
+
+    monkeypatch.setattr(lh, "_public_checks", incomplete)
+    provider = _Provider(coding=coding)
+    if mode == "tokens":
+        provider.budget = SimpleNamespace(remaining=lambda: 0)
+    report = await _run(provider, _handle(tmp_path))
+    assert report["status"] == "partial"
+    assert provider.coding_stages == ["p0"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["same", "changed", "s0", "limit", "pause"])
+async def test_l1_repair_verifies_a_partial_tree_before_rework_and_never_accepts_empty_output(
+    tmp_path, reviewed_checks, mode,
+):
+    prompts = {}
+
+    async def coding(scope, prompt):
+        prompts[scope.stage] = prompt
+        if scope.stage == "p0":
+            if mode == "s0":
+                return "No changes."
+            return await _writes("print('ok')\n")(scope, prompt)
+        if scope.stage == "p1":
+            if mode == "changed":
+                (scope.root / "partial.txt").write_text("retained")
+            _truncated(scope)
+            return None
+        if scope.stage == "r1" and mode == "limit":
+            _truncated(scope)
+            return None
+        if scope.stage == "r1" and mode == "pause":
+            (scope.root / "rework.txt").write_text("retained")
+            return "Intermediate progress.\nPACT_MILESTONE_READY"
+        return await _writes("print('ok')\n")(scope, prompt)
+
+    def review_reply(prompt):
+        if mode == "pause" and "r1" in prompts:
+            raise WorkflowAborted()
+        return _COMPLETE
+
+    provider = _Provider(coding=coding, review_reply=review_reply)
+    if mode == "pause":
+        await _paused(provider, _handle(tmp_path))
+        provider = _Provider(coding=coding)
+        report = await _run(provider, _handle(tmp_path, relaunch="resume"))
+        assert (tmp_path / "project/rework.txt").read_text() == "retained"
+        assert "[OUTPUT_LIMIT_RECOVERY]" not in prompts["r2"]
+    else:
+        report = await _run(provider, _handle(tmp_path))
+    records = _records(tmp_path)
+    state = json.loads((records / "state.json").read_text())
+    assert state["verifications"][0]["candidate"] == "p1"
+    assert "[OUTPUT_LIMIT_RECOVERY]" not in prompts["p1"]
+    assert prompts["r1"].count("[OUTPUT_LIMIT_RECOVERY]") == 1
+    assert json.loads((records / "coding-calls/r1-1.json").read_text())["recovery_from"] == "p1-1"
+    if mode == "limit":
+        assert report["stop_reason"] == "worker_failed_unchanged_limit" and report["status"] == "partial"
+        assert provider.coding_stages == ["p0", "p1", "r1"]
+        assert state["worker_output_missing"] and not state["handoff_commit"]
+    else:
+        assert report["status"] == "accepted", report
+        assert report["candidate"]["name"] == ("r2" if mode == "pause" else "r1")
+    if mode == "changed":
+        assert (tmp_path / "project/partial.txt").read_text() == "retained"
+
+
+def _failed_builds(scope, *, unfinished=False):
+    from jiuwenswarm.long_horizon.host.coding import CodingBuild
+
+    for reason in ("length", "completion_timeout", "length"):
+        build = CodingBuild(scope.record.coding, scope.record.begin_build())
+        build.start()
+        build.row["failure_reason"] = reason
+        if not unfinished:
+            build.finish(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["changed", "unchanged", "timeout", "unfinished", "drift", "pause"])
+async def test_default_failed_p1_keeps_the_sealed_draft_if_safe(tmp_path, reviewed_checks, monkeypatch, mode):
+    from jiuwenswarm.long_horizon.host.workspace import RunWorkspace
+
+    project = tmp_path / "project"
+    draft = "print('draft')\n"
+
+    async def coding(scope, prompt):
+        if scope.stage == "p0":
+            return await _writes(draft)(scope, prompt)
+        assert scope.stage == "p1"
+        assert "python3 feature.py" in prompt and "Host check observation" not in prompt
+        if mode != "unchanged":
+            (scope.root / "feature.py").write_text("partial\n")
+        _failed_builds(scope, unfinished=mode == "unfinished")
+        if mode == "timeout":
+            raise TimeoutError
+        return None
+
+    original = RunWorkspace.restore
+
+    async def restore(workspace, target):
+        if mode == "drift":
+            (project / "user.txt").write_text("keep")
+        if mode == "pause":
+            raise WorkflowAborted()
+        return await original(workspace, target)
+
+    monkeypatch.setattr(RunWorkspace, "restore", restore)
+    provider = _Provider(coding=coding)
+    if mode == "pause":
+        await _paused(provider, _handle(tmp_path))
+        assert json.loads((_records(tmp_path) / "state.json").read_text())["pending_restore"] == "p0"
+        monkeypatch.setattr(RunWorkspace, "restore", original)
+        handle = _handle(tmp_path, relaunch="resume")
+        handle.native.build_context.config["long_horizon"]["recover_failed_p1"] = True
+        report = await _run(provider, handle)
+    else:
+        report = await _run(provider, _handle(tmp_path))
+    assert provider.coding_stages == ["p0", "p1"] and not provider.reviews
+    assert report["status"] == "partial" and not report["acceptance"]["accepted"]
+    assert report["public_checks"]["status"] == "not_run"
+    state = json.loads((_records(tmp_path) / "state.json").read_text())
+    assert state["verifications"] == []
+    assert [row["name"] for row in state["workspace"]["candidates"]] == ["p0", "p1"]
+    if mode in ("unfinished", "drift"):
+        assert (project / "feature.py").read_text() == "partial\n"
+        assert report["candidate"]["name"] == "p1"
+        if mode == "drift":
+            assert (project / "user.txt").read_text() == "keep"
+            assert report["stop_reason"] == "worker_scene_drift"
+            assert report["project_state"] == "changed_outside_run"
+        else:
+            assert report["stop_reason"] == "worker_stop_unconfirmed"
+            assert report["project_state"] == "unknown_unsaved_changes"
+        return
+    status = "timeout" if mode == "timeout" else "failed"
+    assert report["stop_reason"] == f"repair_{status}_retained_p0"
+    assert (project / "feature.py").read_text() == draft
+    assert report["candidate"]["name"] == "p0" and "Implemented." in report["worker_summary"]
+    assert state["handoff_commit"] == state["workspace"]["candidates"][0]["commit"]
+    assert not state["pending_restore"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["recover", "limit", "changed", "skip", "unfinished", "unstarted", "budget"])
+async def test_missing_coding_output_is_never_an_acceptance_handoff(tmp_path, reviewed_checks, mode):
+    async def coding(scope, prompt):
+        if scope.stage == "p0":
+            return await _writes("print('ok')\n")(scope, prompt)
+        if scope.stage == "p1" and mode == "skip":
+            return "Not ready yet."
+        if scope.stage == "p1" or (scope.stage == "r1" and mode in ("skip", "limit", "changed")):
+            if scope.stage == "r1" and mode == "changed":
+                (scope.root / "edit.txt").write_text("keep me")
+            if mode != "unstarted":
+                _failed_builds(scope, unfinished=mode == "unfinished")
+            return None
+        assert "worker_output_missing" in prompt
+        return "New handoff.\nPACT_REVIEW_READY"
+
+    provider = _Provider(coding=coding)
+    if mode == "budget":
+        provider.budget = SimpleNamespace(remaining=lambda: 0)
+    handle = _handle(tmp_path)
+    handle.native.build_context.config["long_horizon"]["recover_failed_p1"] = True
+    report = await _run(provider, handle)
+    records = _records(tmp_path)
+    state = json.loads((records / "state.json").read_text())
+    if mode in ("unstarted", "unfinished", "budget"):
+        assert report["status"] == "partial"
+        assert report["stop_reason"] == ("token_budget_exhausted" if mode == "budget" else "worker_stop_unconfirmed")
+        assert provider.coding_stages == ["p0", "p1"]
+        assert not provider.reviews
+        return
+    if mode != "skip":
+        assert state["outcomes"]["p1"]["status"] == "failed"
+        failure = json.loads((records / "p1-failure.json").read_text())
+        assert failure["builds"] == 3 and failure["reason"] == "length"
+        assert "No usable worker handoff" in provider.reviews[0]
+    if mode == "limit":
+        assert report["status"] == "partial"
+        assert report["stop_reason"] == "worker_failed_unchanged_limit"
+        assert provider.coding_stages == ["p0", "p1", "r1"]
+        assert len(provider.reviews) == 1
+        assert state["worker_output_missing"] and not state["handoff_commit"]
+        assert state["unchanged_worker_failures"] == 2
+        assert [row["candidate"] for row in state["verifications"]] == ["p1", "r1"]
+        return
+    assert report["status"] == "accepted", report
+    assert report["acceptance"]["candidate"] == ("r1" if mode == "recover" else "r2")
+    assert report["acceptance"]["commit"] == state["handoff_commit"]
+    assert not state["worker_output_missing"] and state["unchanged_worker_failures"] == 0
+    assert len(provider.reviews) == (3 if mode == "changed" else 2)
+    if mode == "changed":
+        assert (tmp_path / "project" / "edit.txt").read_text() == "keep me"
+
+
+@pytest.mark.asyncio
+async def test_resume_does_not_forgive_an_unchanged_failure_or_a_stale_ready_marker(tmp_path, reviewed_checks):
+    async def coding(scope, prompt):
+        if scope.stage == "p0":
+            return await _writes("print('ok')\n")(scope, prompt)
+        _failed_builds(scope)
+        return "   "
+
+    def pause(prompt):
+        raise WorkflowAborted()
+
+    handle = _handle(tmp_path)
+    handle.native.build_context.config["long_horizon"]["recover_failed_p1"] = True
+    await _paused(_Provider(coding=coding, review_reply=pause), handle)
+    state_file = _records(tmp_path) / "state.json"
+    state = json.loads(state_file.read_text())
+    assert state["worker_output_missing"] and state["unchanged_worker_failures"] == 1
+    assert not state["ready"] and not state["handoff_commit"]
+    # No legacy verification or verification from another history is reusable.
+    assert state["verifications"][-1]["candidate"] == "p1"
+    state["verifications"][-1].pop("runtime_contract")
+    state_file.write_text(json.dumps(state))
+    resumed = _Provider(coding=coding)
+    report = await _run(resumed, _handle(tmp_path, relaunch="resume"))
+    assert report["status"] == "partial" and report["stop_reason"] == "worker_failed_unchanged_limit"
+    assert resumed.coding_stages == ["r1"]
+    final = json.loads(state_file.read_text())
+    assert [v["candidate"] for v in final["verifications"]] == ["p1", "p1", "r1"]
+    p1, r1 = final["verifications"][-2:]
+    assert p1["candidate_commit"] != r1["candidate_commit"]
+    assert p1["candidate_tree"] == r1["candidate_tree"]

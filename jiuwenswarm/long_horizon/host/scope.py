@@ -21,11 +21,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
+
+from jiuwenswarm.long_horizon.host.coding import CodingCall
 
 EVENT_SCHEMA_VERSION = "jiuwenswarm/long-horizon-tool-event/v1"
 STRUCTURED_OUTPUT_TOOL = "structured_output"
@@ -65,6 +68,11 @@ class CallRecord:
         stage: LH stage name.
         turn: Current turn number (1-based once a turn started).
         builds: Worker builds observed for this call (single-shot attempts).
+        attempts: Redacted per-build and per-request coding diagnostics.
+        worker_started: At least one native invocation was observed.
+        worker_stopped: All coding builds exited with no outstanding tool calls.
+        failure_reason: Final coding failure classification or the empty string.
+        recovery_from: Truncated coding call that triggered incremental execution.
     """
 
     def __init__(self, call_id: str, stage: str) -> None:
@@ -72,6 +80,12 @@ class CallRecord:
         self.stage = stage
         self.turn = 0
         self.builds = 0
+        self.coding: CodingCall | None = None
+        self.attempts: list[dict[str, Any]] = []
+        self.worker_started = False
+        self.worker_stopped = False
+        self.failure_reason = ""
+        self.recovery_from: str | None = None
         self.single_shot = True
         self._sequence = 0
         self._events: list[dict] = []
@@ -166,6 +180,7 @@ class StageScope:
         extra_tools: Callables returning ``(card, tool)`` pairs to mount
             (e.g. MemGraph query tools for coding stages).
         language: Run language (``cn`` / ``en``) of the stage's model-visible copy.
+        bounded_one_shot: A finite LH timeout covers the entire single-shot call and its retries.
     """
 
     run_id: str
@@ -177,6 +192,7 @@ class StageScope:
     record: CallRecord
     extra_tools: tuple[Any, ...] = field(default_factory=tuple)
     language: str = "en"
+    bounded_one_shot: bool = False
 
     def allowed_tools(self) -> frozenset[str] | None:
         """Keep-list for this scope (``None`` keeps every tool)."""
@@ -237,7 +253,8 @@ async def _bounded(awaitable: Any, timeout: float | None) -> Any:
 
 
 def _scope_for(run: Any, *, stage: str, root: Path, policy: str, allow_structured_output: bool,
-               record: CallRecord, trusted_dirs: tuple[str, ...], extra_tools: tuple[Any, ...]) -> StageScope:
+               record: CallRecord, trusted_dirs: tuple[str, ...], extra_tools: tuple[Any, ...],
+               timeout: float | None = None) -> StageScope:
     if policy not in POLICIES:
         raise ValueError(f"unknown stage policy {policy!r}")
     return StageScope(
@@ -250,6 +267,7 @@ def _scope_for(run: Any, *, stage: str, root: Path, policy: str, allow_structure
         record=record,
         extra_tools=tuple(extra_tools),
         language=str(getattr(run, "language", "en") or "en"),
+        bounded_one_shot=record.single_shot and timeout is not None and 0 < timeout < math.inf,
     )
 
 
@@ -267,7 +285,8 @@ def epoch_label(run: Any, label: str) -> str:
 async def scoped_agent(run: Any, *, stage: str, prompt: str, root: Path, policy: str,
                        schema: Any = None, phase: str | None = None, label: str | None = None,
                        timeout: float | None = None, trusted_dirs: tuple[str, ...] = (),
-                       extra_tools: tuple[Any, ...] = ()) -> tuple[Any, CallRecord]:
+                       extra_tools: tuple[Any, ...] = (), coding: bool = False,
+                       record: CallRecord | None = None) -> tuple[Any, CallRecord]:
     """Run one single-shot native worker call inside a stage scope.
 
     Args:
@@ -282,20 +301,26 @@ async def scoped_agent(run: Any, *, stage: str, prompt: str, root: Path, policy:
         timeout: Total seconds for the call (all engine attempts included).
         trusted_dirs: Extra trusted directories for this worker.
         extra_tools: Stage-specific tool factories to mount.
+        coding: Apply the coding-only round limit and model overrides.
+        record: Preallocated record for callers that need evidence on timeout.
 
     Returns:
         ``(result, record)`` where ``result`` is what ``agent()`` returned
         (``None`` when the engine gave up) and ``record`` holds the evidence.
     """
-    record = CallRecord(run.next_call_id(stage), stage)
+    if record is None:
+        record = CallRecord(run.next_call_id(stage), stage)
+    if coding:
+        record.coding = CodingCall(run, record, timeout)
     scope = _scope_for(run, stage=stage, root=root, policy=policy, allow_structured_output=schema is not None,
-                       record=record, trusted_dirs=trusted_dirs, extra_tools=extra_tools)
+                       record=record, trusted_dirs=trusted_dirs, extra_tools=extra_tools, timeout=timeout)
     with stage_scope(scope):
         record.begin_turn()
-        result = await _bounded(
-            _facade().agent(prompt, label=epoch_label(run, label or record.call_id), phase=phase, schema=schema),
-            timeout,
-        )
+        invocation = _facade().agent(prompt, label=epoch_label(run, label or record.call_id), phase=phase, schema=schema)
+        if record.coding is not None:
+            result = await record.coding.invoke(invocation)
+        else:
+            result = await _bounded(invocation, timeout)
     return result, record
 
 

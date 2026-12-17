@@ -23,6 +23,7 @@ from openjiuwen.agent_teams.runtime.background_task_controller import (
     BackgroundTaskController,
     SwarmflowRunHandle,
 )
+from openjiuwen.agent_teams.workflow.engine.errors import BackendError
 
 from jiuwenswarm.long_horizon.host import locks
 from jiuwenswarm.long_horizon.host.context import (
@@ -36,6 +37,7 @@ from jiuwenswarm.long_horizon.host.context import (
     resolve_artifacts_root,
     resolve_run_language,
 )
+from jiuwenswarm.long_horizon.host.scope import active_scope
 from jiuwenswarm.long_horizon.host.trust import is_published_workflow
 
 logger = logging.getLogger(__name__)
@@ -107,6 +109,58 @@ def build_run_context(handle: SwarmflowRunHandle, *, now: float | None = None) -
     return context
 
 
+class _CodingRetryGuard:
+    """Let LH checkpoint a started coding worker before another one can run.
+
+    SwarmFlow creates one backend per run and passes that same instance to
+    the engine after registration. Only wrap its single-shot entry point.
+    """
+
+    def __init__(self, backend: Any) -> None:
+        self._owners: list[LHRunContext] = []
+        self._original = backend.run
+        if not callable(self._original):
+            raise TypeError("the workflow backend has no callable run method")
+        self._instance_override = "run" in vars(backend)
+
+    @classmethod
+    def bind(cls, backend: Any, context: LHRunContext) -> None:
+        """Share a guard if a host reuses the backend across overlapping epochs."""
+        if not isinstance(backend.run, cls):
+            backend.run = cls(backend)
+        backend.run._owners.append(context)
+
+    async def __call__(
+        self, prompt: str, opts: dict, schema_json: dict | None, *, call_key: str | None = None,
+    ) -> Any:
+        try:
+            return await self._original(prompt, opts, schema_json, call_key=call_key)
+        except Exception as exc:
+            # Cancellation, WorkflowAborted and BudgetExhausted are BaseException.
+            scope = active_scope()
+            coding = scope.record.coding if scope is not None else None
+            if coding is None or not any(coding.run is owner for owner in self._owners):
+                raise
+            if not coding.suppress_retry():
+                raise
+            # The engine handles non-retryable backend errors before its timeout
+            # retry branch. Preserve the original usage on the failure event.
+            raise BackendError(
+                str(exc) or type(exc).__name__, retryable=False,
+                tokens=getattr(exc, "tokens", None), model=getattr(exc, "model", None),
+            ) from exc
+
+    def unbind(self, backend: Any, context: LHRunContext) -> None:
+        """Restore exactly the method binding that registration found."""
+        self._owners = [owner for owner in self._owners if owner is not context]
+        if self._owners:
+            return
+        if self._instance_override:
+            backend.run = self._original
+        else:
+            del backend.run
+
+
 class LongHorizonAwareController(BackgroundTaskController):
     """``BackgroundTaskController`` that also binds trusted LH runs.
 
@@ -136,6 +190,12 @@ class LongHorizonAwareController(BackgroundTaskController):
             return
         if context is None:
             return
+        if handle.backend is not None and context.unavailable_reason is None:
+            try:
+                _CodingRetryGuard.bind(handle.backend, context)
+            except Exception:  # noqa: BLE001 - fail closed without breaking native deregistration
+                context.unavailable_reason = "Long Horizon Coding cannot prevent unsafe retries on this backend"
+                logger.warning("[long_horizon] cannot guard backend for %s", handle.run_id, exc_info=True)
         if self._lh_bindings.get(handle.run_id) and context.unavailable_reason is None:
             context.waiting_for_previous = True
             context.take_over = lambda: self._take_over(context)
@@ -164,7 +224,8 @@ class LongHorizonAwareController(BackgroundTaskController):
         """
         handle = self._unbind(run_id)
         active = getattr(self, "_active", {})
-        if handle is not None and run_id in active and active.get(run_id) is not handle:
+        still_bound = any(bound is handle for _, _, bound in self._lh_bindings.get(run_id, ()))
+        if handle is not None and run_id in active and (active.get(run_id) is not handle or still_bound):
             logger.info("[long_horizon] run %s: a newer registration owns the control handle", run_id)
             return
         super().deregister(run_id)
@@ -198,6 +259,12 @@ class LongHorizonAwareController(BackgroundTaskController):
         mine = current_run()
         index = next((number for number, (_token, context, _handle) in enumerate(bindings) if context is mine), 0)
         token, context, handle = bindings.pop(index)
+        try:
+            guard = getattr(handle.backend, "run", None)
+            if isinstance(guard, _CodingRetryGuard):
+                guard.unbind(handle.backend, context)
+        except Exception:  # noqa: BLE001 - cleanup must still release the lock and handle
+            logger.warning("[long_horizon] cannot restore backend for %s", run_id, exc_info=True)
         if not bindings:
             del self._lh_bindings[run_id]
         reset_run(token)

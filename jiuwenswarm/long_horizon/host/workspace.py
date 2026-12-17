@@ -5,12 +5,11 @@
 Everything lives under the run's artifacts root
 (``<team_ws_root>/long-horizon/<run_id>/``):
 
-* ``s0/`` -- the frozen pre-run state with its read-only model view (the root
-  of every investigation stage);
+* ``s0/`` -- the frozen pre-run state with its read-only model view and an
+  isolated Git repository for this run's checkpoint lineage;
 * ``candidates/<name>/`` -- content-addressed captures of the project after
-  each coding stage (the view is dropped; restore and scratch copies read the
-  blobs);
-* ``scratch/<label>/`` -- disposable full copies of one candidate for host
+  each coding stage (the view is dropped; restore reads the blobs);
+* ``scratch/<label>/`` -- disposable detached candidate worktrees for host
   checks, the Manager and the Reviewer, so they never touch the project.
 
 All snapshot I/O is synchronous file and Git work; callers run it through
@@ -25,6 +24,7 @@ import json
 import os
 import shutil
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -33,8 +33,8 @@ from jiuwenswarm.long_horizon.clarification.snapshot import (
     WorkspaceSnapshot,
     WorkspaceSnapshotError,
     WorkspaceSnapshotter,
-    capture_workspace,
 )
+from jiuwenswarm.long_horizon.host.verification_git import VerificationGit
 
 # Dependency directories the snapshot excludes but checks usually need; a
 # scratch copy links them from the project instead of copying them.
@@ -50,12 +50,16 @@ class Candidate:
         snapshot: The underlying recovery snapshot.
         tree: Content digest of the in-scope files (path, kind, mode, bytes).
         files: ``relative path -> content hash`` of the in-scope files.
+        commit: The durable checkpoint in the run's isolated Git repository.
+        parent_commit: The preceding selected checkpoint, empty for S0.
     """
 
     name: str
     snapshot: WorkspaceSnapshot
     tree: str
     files: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
+    commit: str = ""
+    parent_commit: str = ""
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,14 @@ def _safe_child(root: Path, relative: str) -> Path:
     return destination
 
 
+def _link_dependencies(source: Path, destination: Path) -> None:
+    for name in DEPENDENCY_DIRS:
+        dependency = source / name
+        link = destination / name
+        if dependency.is_dir() and not (link.exists() or link.is_symlink()):
+            os.symlink(dependency, link, target_is_directory=True)
+
+
 def materialize(candidate: Candidate, destination: Path, *, link_from: Path | None = None) -> Path:
     """Write a full copy of ``candidate`` to ``destination`` from its blobs.
 
@@ -169,11 +181,7 @@ def materialize(candidate: Candidate, destination: Path, *, link_from: Path | No
             if os.name != "nt":
                 target.chmod(entry.mode)
         if link_from is not None:
-            for name in DEPENDENCY_DIRS:
-                source = link_from / name
-                link = destination / name
-                if source.is_dir() and not (link.exists() or link.is_symlink()):
-                    os.symlink(source, link, target_is_directory=True)
+            _link_dependencies(link_from, destination)
     except BaseException:
         shutil.rmtree(destination, ignore_errors=True)
         raise
@@ -202,18 +210,19 @@ class RunWorkspace:
         self.candidates: dict[str, Candidate] = {}
         self.latest: Candidate | None = None
         self._snapshotter = WorkspaceSnapshotter()
+        self._git = VerificationGit(self.artifacts_root / "s0" / "checkpoints.git", DEPENDENCY_DIRS)
         self._scratch_counter = 0
 
     # -- S0 -------------------------------------------------------------
 
     async def freeze_s0(self) -> Candidate:
-        """Freeze S0 (files plus reachable Git history) once per run."""
+        """Freeze the initial files as the sole root of the run's Git history."""
         if self.s0 is not None:
             return self.s0
         self.artifacts_root.mkdir(parents=True, exist_ok=True)
-        snapshot = await asyncio.to_thread(capture_workspace, self.project_dir, self.artifacts_root / "s0")
+        snapshot = await asyncio.to_thread(self._capture, self.artifacts_root / "s0", "s0", "")
         tree, files = tree_digest(snapshot)
-        self.s0 = Candidate(name="s0", snapshot=snapshot, tree=tree, files=files)
+        self.s0 = Candidate(name="s0", snapshot=snapshot, tree=tree, files=files, commit=_primary_root(snapshot).git_head)
         self.latest = self.s0
         return self.s0
 
@@ -227,26 +236,31 @@ class RunWorkspace:
 
     async def save(self, name: str) -> Candidate:
         """Capture the project as candidate ``name`` and make it the latest."""
-        if name in self.candidates:
+        if self.latest is None:
+            raise WorkspaceSnapshotError("S0 is not frozen yet")
+        if name == "s0" or name in self.candidates:
             raise WorkspaceSnapshotError(f"candidate {name!r} already saved")
+        parent = self.latest.commit
         destination = self.artifacts_root / "candidates" / name
         destination.parent.mkdir(parents=True, exist_ok=True)
-        snapshot = await asyncio.to_thread(self._capture, destination, name)
+        snapshot = await asyncio.to_thread(self._capture, destination, name, parent)
         tree, files = tree_digest(snapshot)
-        candidate = Candidate(name=name, snapshot=snapshot, tree=tree, files=files)
+        candidate = Candidate(name=name, snapshot=snapshot, tree=tree, files=files,
+                              commit=_primary_root(snapshot).git_head, parent_commit=parent)
         self.candidates[name] = candidate
         self.latest = candidate
         return candidate
 
-    def _capture(self, destination: Path, name: str) -> WorkspaceSnapshot:
+    def _capture(self, destination: Path, name: str, parent: str) -> WorkspaceSnapshot:
         snapshot = self._snapshotter.capture(
             Workspace.from_cwd(str(self.project_dir)), destination,
             snapshot_id=name, include_git_history=False,
+            checkpoint=partial(self._git.checkpoint, name="S0" if not parent else name, parent=parent),
         )
-        # Candidates are restored and copied from their blobs; the model view
-        # would only double the disk use.
-        for root in snapshot.roots:
-            shutil.rmtree(root.view_root, ignore_errors=True)
+        if parent:
+            # Only S0 is used for investigation. Checks use detached worktrees.
+            for root in snapshot.roots:
+                shutil.rmtree(root.view_root, ignore_errors=True)
         return snapshot
 
     async def project_matches(self, candidate: Candidate) -> bool:
@@ -263,11 +277,11 @@ class RunWorkspace:
         latest = self.latest
         if latest is None:
             return RestoreOutcome(False, "no candidate saved yet")
-        if latest.tree == candidate.tree:
-            return RestoreOutcome(True)
         if not await self.project_matches(latest):
             return RestoreOutcome(False, "the project changed outside this run since the last saved candidate")
-        await asyncio.to_thread(self._snapshotter.restore, candidate.snapshot)
+        if latest.tree != candidate.tree:
+            await asyncio.to_thread(self._snapshotter.restore, candidate.snapshot)
+        # An identical tree can have a different history of protected edits.
         self.latest = candidate
         return RestoreOutcome(True)
 
@@ -281,6 +295,8 @@ class RunWorkspace:
                 "snapshot": os.path.relpath(candidate.snapshot.artifact_root, self.artifacts_root),
                 "manifest_hash": candidate.snapshot.manifest_hash,
                 "tree": candidate.tree,
+                "commit": candidate.commit,
+                "parent_commit": candidate.parent_commit,
             }
 
         return {
@@ -303,6 +319,7 @@ class RunWorkspace:
             WorkspaceSnapshotError: A recorded snapshot is missing or changed.
         """
         base = self.artifacts_root.resolve()
+        known_commits: set[str] = set()
 
         def load(row: Mapping[str, Any]) -> Candidate:
             root = (base / str(row["snapshot"])).resolve()
@@ -312,7 +329,16 @@ class RunWorkspace:
             tree, files = tree_digest(snapshot)
             if tree != row["tree"]:
                 raise WorkspaceSnapshotError(f"candidate {row['name']!r} changed after it was saved")
-            return Candidate(name=str(row["name"]), snapshot=snapshot, tree=tree, files=files)
+            commit = str(row.get("commit") or "")
+            parent = str(row.get("parent_commit") or "")
+            if not commit or commit != _primary_root(snapshot).git_head:
+                raise WorkspaceSnapshotError("snapshot has no matching verification checkpoint")
+            if (row["name"] == "s0" and parent) or (row["name"] != "s0" and parent not in known_commits):
+                raise WorkspaceSnapshotError("unknown verification checkpoint parent")
+            self._git.validate(commit, parent)
+            known_commits.add(commit)
+            return Candidate(name=str(row["name"]), snapshot=snapshot, tree=tree, files=files,
+                             commit=commit, parent_commit=parent)
 
         s0_row = manifest.get("s0")
         self.s0 = load(s0_row) if s0_row else None
@@ -334,21 +360,29 @@ class RunWorkspace:
                 if child.name not in self.candidates and ".unrecorded-" not in child.name:
                     _set_aside(child)
         shutil.rmtree(self.artifacts_root / "scratch", ignore_errors=True)
+        if self.s0 is not None:
+            self._git.prune()
         self._scratch_counter = 0
 
     # -- scratch --------------------------------------------------------
 
     async def scratch(self, candidate: Candidate, label: str) -> Path:
-        """Materialize a disposable full copy of ``candidate``."""
+        """Check out the selected candidate with its exact frozen ancestry."""
         self._scratch_counter += 1
         safe = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in label).strip(".-") or "scratch"
-        destination = self.artifacts_root / "scratch" / f"{self._scratch_counter:03d}-{safe}"
+        destination = self.artifacts_root.resolve() / "scratch" / f"{self._scratch_counter:03d}-{safe}"
         destination.parent.mkdir(parents=True, exist_ok=True)
-        return await asyncio.to_thread(materialize, candidate, destination, link_from=self.project_dir)
+        await asyncio.to_thread(self._git.checkout, candidate.commit, destination)
+        try:
+            await asyncio.to_thread(_link_dependencies, self.project_dir, destination)
+        except BaseException:
+            await self.discard_scratch(destination)
+            raise
+        return destination
 
     async def discard_scratch(self, path: Path) -> None:
         """Remove a scratch copy (dependency links are removed, not followed)."""
-        await asyncio.to_thread(shutil.rmtree, path, True)
+        await asyncio.to_thread(self._git.remove, path)
 
 
 __all__ = [

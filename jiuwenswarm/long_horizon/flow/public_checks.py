@@ -1,20 +1,20 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # Adapted from the LH research branch (lh/plugins/native.py public verification,
 # lh/suite.py suite checks, c7a6938): the per-criterion generation, investigation
-# and independent review are the LH clarification model's; the lane scheduling,
-# persistent criterion caches and hosted watchdog are replaced by a bounded
-# concurrent pass without resume.
+# and independent review are the LH clarification model's. The hosted progress
+# watchdog bounds one concurrent pass without restarting its in-flight lanes.
 
 """Public checks: reviewed executable checks per acceptance criterion, run on the host.
 
-For every criterion of the Goal Contract, one LH clarification model (its own
+For every code criterion of the Goal Contract, one LH clarification model (its own
 native root and sessions) investigates the frozen S0 view, synthesizes a
 public check, and an independent reviewer investigates and confirms it. The
 complete set becomes the run's ``suite-*`` checks; the host runs them on
 scratch copies of each candidate.
 
 LH treats an incomplete review as all-or-nothing: without a reviewed check for
-every criterion, P1 does not start and the run delivers P0. The
+every code criterion, P1 does not start and the run delivers P0. Optional
+host evidence routes recognized historical clauses before any check generation. The
 ``long_horizon.require_complete_public_review`` setting (default true) keeps
 that rule; turning it off continues with the reviewed subset.
 """
@@ -30,15 +30,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from jiuwenswarm.long_horizon.clarification.budget import SideCallIntegrityError, SideCallInterrupted
+from jiuwenswarm.long_horizon.flow.governance import acceptance_reserve, acceptance_scope
+from jiuwenswarm.long_horizon.flow.process_evidence import evidence_plan, process_evidence
 from jiuwenswarm.long_horizon.flow.prompts import public_verification_context
+from jiuwenswarm.long_horizon.flow.public_progress import PROGRESS, pin_review, pinned_review, restore_reviews
 from jiuwenswarm.long_horizon.flow.run import LHRun
-from jiuwenswarm.long_horizon.flow.understand import build_model, planning_deadline
-from jiuwenswarm.long_horizon.host.checks import CheckSpec, Verification, checks_digest, run_checks
+from jiuwenswarm.long_horizon.flow.understand import CLARIFICATION_SHARE, build_model, planning_deadline
+from jiuwenswarm.long_horizon.host.checks import CheckSpec, Verification, checks_digest, run_checks, verification_key
 from jiuwenswarm.long_horizon.host.worker import SwarmflowWorker
 from jiuwenswarm.long_horizon.host.workspace import Candidate
 
 # LH hosted planning ceiling: public review may run until start + T/2.
 PUBLIC_REVIEW_SHARE = 0.50
+PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS = 15.0
 CRITERION_LANES = 4
 SUITE_CHECK_REASON = "S0-generated public methods; pending independent Reviewer admission; original checks retained"
 
@@ -51,10 +55,10 @@ class PublicChecks:
     """Outcome of the public review.
 
     Attributes:
-        complete: Every criterion has a reviewed check.
+        complete: Every code criterion has a reviewed check and the set is nonempty.
         checks: Registered ``suite-*`` checks (reviewed ones only).
-        criteria: Per criterion id: ``status`` (``reviewed`` / ``failed``),
-            ``reason`` and the reviewed raw checks.
+        criteria: Per criterion id, a check or host observation status,
+            a reason and the reviewed raw checks.
         reason: Why the review is incomplete ('' when complete).
     """
 
@@ -86,18 +90,32 @@ def suite_shell_command(command: str) -> str:
 
 
 def public_review_deadline(run: LHRun) -> float:
-    """Public review may run past planning, up to start + T/2 (never past ``S``)."""
+    """The initial review window shares the original planning deadline."""
+    return min(planning_deadline(run), run.windows.soft_deadline)
+
+
+def _review_ceiling(run: LHRun, s0: Candidate, soft: float) -> float:
+    """Only a strict review of a sealed, changed P0 may earn extra slices."""
+    p0 = run.outcomes.get("p0")
+    latest = run.latest
     ceiling = min(run.windows.started_at + PUBLIC_REVIEW_SHARE * run.windows.total, run.windows.soft_deadline)
-    return max(planning_deadline(run), ceiling)
+    if (not run.ctx.config.require_complete_public_review or not isinstance(p0, dict)
+            or p0.get("status") != "completed" or p0.get("stage") not in ("p0", "p0-retry")
+            or latest is None or p0.get("candidate") != latest.name or not latest.commit
+            or not s0.tree or not latest.tree or s0.tree == latest.tree
+            or run.scene_unsaved or run.resume_drift or run.project_drift or run.external_changes
+            or ceiling - soft <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS):
+        return soft
+    return ceiling
 
 
-def base_prompt(run: LHRun) -> str:
+def base_prompt(run: LHRun, *, host_evidence: bool = False) -> str:
     """LH public verification context shared by generation and review (run language)."""
     from jiuwenswarm.long_horizon.clarification.types import RequirementRevision
 
     revision = RequirementRevision(number=1, messages=(run.task,))
     return public_verification_context(revision.rendered, run.clarification_delta, run.contract, run.plan,
-                                       run.language)
+                                       run.language, host_evidence=host_evidence)
 
 
 async def _criterion(run: LHRun, s0: Candidate, criterion: Any, prompt: str, deadline: float) -> tuple[Any, str]:
@@ -105,15 +123,101 @@ async def _criterion(run: LHRun, s0: Candidate, criterion: Any, prompt: str, dea
     try:
         model = build_model(run, s0, worker, deadline)
         verification, _usage = await model.generate_public_verification(prompt, acceptance_criteria=(criterion,))
+        # Count only the reviewed value for this exact frozen input. Generation
+        # alone, tool activity and unavailable/foreign checks earn no extension.
+        verification.validate_coverage({criterion.id})
+        verification.validate_generated_commands()
+        if not pin_review(run, model, prompt, criterion, verification):
+            run.note(f"public review for {criterion.id} usable only in this invocation")
+            return verification, "review_receipt_unavailable"
     except (SideCallIntegrityError, SideCallInterrupted):
         raise
     except Exception as exc:  # noqa: BLE001 - recorded per criterion; the review stays incomplete
         return None, f"{type(exc).__name__}: {str(exc)[:400]}"
     finally:
         await worker.aclose()
-    if verification.status != "ready" or not verification.checks:
-        return None, "unavailable: " + str(verification.reason)[:400]
     return verification, ""
+
+
+async def _review_criteria(run: LHRun, s0: Candidate, criteria: dict[int, Any],
+                           prompt: str, soft: float, deadline: float) -> list[tuple[int, Any, Any, str]]:
+    """Extend the same running lanes only on strictly new reviewed criteria."""
+    margin = PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS
+    ceiling = _review_ceiling(run, s0, soft)
+    boundary = deadline - margin
+    # LH takes its slice before Understand. The planning share is untruncated
+    # whenever the half-budget ceiling leaves any room for an extension.
+    slice_seconds = CLARIFICATION_SHARE * run.windows.total
+    lanes = asyncio.Semaphore(CRITERION_LANES)
+
+    async def lane(criterion: Any) -> tuple[Any, str]:
+        async with lanes:
+            # The inner admission must not cancel a healthy call at the old
+            # boundary. The outer wait enforces every slice on that same call.
+            return await _criterion(run, s0, criterion, prompt, ceiling)
+
+    tasks = {index: asyncio.create_task(lane(criterion)) for index, criterion in criteria.items()}
+    pending = set(tasks.values())
+    previous: set[str] = set()
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, timeout=max(0.0, boundary - time.time()),
+                                               return_when=asyncio.FIRST_COMPLETED)
+            if done:
+                for task in done:
+                    task.result()  # Propagate interrupts and integrity failures immediately.
+                continue
+            current = {criteria[index].id for index, task in tasks.items()
+                       if task.done() and task.result()[0] is not None and not task.result()[1]}
+            # A receipt is sealed before aclose(). This batch excludes all
+            # restored criteria, so only new in-flight completions can count.
+            for index, task in tasks.items():
+                if task in pending and pinned_review(run, s0, prompt, criteria[index], ceiling) is not None:
+                    current.add(criteria[index].id)
+            next_boundary = min(ceiling - margin, boundary + slice_seconds)
+            if next_boundary <= boundary or not current > previous:
+                break
+            previous = current
+            boundary = next_boundary
+            # The planning deadline already moves on resume. Store just the
+            # earned duration and never count an old receipt as new progress.
+            run.outcomes[PROGRESS]["extension_seconds"] = boundary + margin - soft
+            run.checkpoint()
+            run.note(f"public review extended to {boundary:.3f} after {len(current)} reviewed criteria")
+    finally:
+        # Drain even the lanes still waiting for a slot. External cancellation
+        # and genuine lane errors propagate rather than becoming a partial run.
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+    outcomes = []
+    for index, task in tasks.items():
+        if task.cancelled():
+            verification = pinned_review(run, s0, prompt, criteria[index], ceiling)
+            detail = "timeout_before_planning_deadline" if verification is None else ""
+        else:
+            verification, detail = task.result()
+        outcomes.append((index, criteria[index], verification, detail))
+    return outcomes
+
+
+def _record_review(run: LHRun, result: PublicChecks, routing: list[dict]) -> None:
+    """Persist the historical evidence snapshot separately from executable coverage."""
+    run.public_review = {"complete": result.complete, "reason": result.reason, "criteria": result.criteria}
+    if routing:
+        evidence = process_evidence(run, run.latest)
+        code = [row for row in routing if row["kind"] != "process"]
+        reviewed = sum(result.criteria.get(row["id"], {}).get("status") == "reviewed" for row in code)
+        for item in evidence:
+            if item["kind"] == "process":
+                result.criteria[item["id"]] = {
+                    "status": item["status"], "reason": item.get("reason", ""), "checks": [],
+                }
+        run.public_review.update(
+            evidence_plan=routing, process_evidence=evidence,
+            code_coverage={"required": len(code), "reviewed": reviewed, "checks": len(result.checks)},
+        )
+    run.write_json("public-review.json", run.public_review)
 
 
 async def public_checks(run: LHRun, s0: Candidate) -> PublicChecks:
@@ -121,37 +225,36 @@ async def public_checks(run: LHRun, s0: Candidate) -> PublicChecks:
     from jiuwenswarm.long_horizon.clarification.types import PactAcceptanceCriterion
 
     record = run.begin_stage("public-checks")
-    deadline = public_review_deadline(run)
-    if deadline - time.time() <= 0:
-        result = PublicChecks(complete=False, checks=[], reason="no_time_before_planning_deadline")
-        run.end_stage(record, "skipped", detail=result.reason)
-        return result
-    rows = list(run.contract.get("acceptance_criteria") or [])
-    criteria = [PactAcceptanceCriterion(id=row["id"], text=row["text"]) for row in rows]
-    prompt = base_prompt(run)
-    lanes = asyncio.Semaphore(CRITERION_LANES)
-
-    async def lane(index: int, criterion: Any) -> tuple[int, Any, Any, str]:
-        async with lanes:
-            verification, reason = await _criterion(run, s0, criterion, prompt, deadline)
-            return index, criterion, verification, reason
-
-    tasks = [asyncio.create_task(lane(index, criterion)) for index, criterion in enumerate(criteria, start=1)]
-    try:
-        outcomes = await asyncio.gather(*tasks)
-    except BaseException:
-        # One lane ended the phase (integrity, interrupt, pause): stop and drain
-        # the others, including lanes still waiting for a slot, then propagate.
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+    routing = evidence_plan(run)
+    soft = public_review_deadline(run)
+    rows = routing or run.contract.get("acceptance_criteria") or []
+    criteria = {
+        index: PactAcceptanceCriterion(id=row["id"], text=row.get("code_text", row["text"]))
+        for index, row in enumerate(rows, start=1) if row.get("kind") != "process"
+    }
+    prompt = base_prompt(run, host_evidence=any(row["kind"] != "code" for row in routing))
+    restored = restore_reviews(run, s0, prompt, criteria, soft)
+    extension = run.outcomes[PROGRESS]["extension_seconds"]
+    deadline = min(_review_ceiling(run, s0, soft), soft + extension)
+    missing = {index: item for index, item in criteria.items() if index not in restored}
+    outcomes = [(index, criteria[index], value, "") for index, value in restored.items()]
+    if deadline - time.time() <= PUBLIC_VERIFICATION_DEADLINE_MARGIN_SECONDS:
+        if not restored:
+            result = PublicChecks(complete=False, checks=[], reason="no_time_before_planning_deadline")
+            if routing:
+                _record_review(run, result, routing)
+            run.end_stage(record, "skipped", detail=result.reason)
+            return result
+        outcomes.extend((index, item, None, "no_time_before_planning_deadline") for index, item in missing.items())
+    elif missing:
+        outcomes.extend(await _review_criteria(run, s0, missing, prompt, soft, deadline))
     goal = str(run.contract.get("goal") or run.task)
     checks: list[CheckSpec] = []
     summary: dict[str, dict[str, Any]] = {}
     failures: list[str] = []
-    for index, criterion, verification, reason in outcomes:
-        if verification is None:
+    for index, criterion, verification, reason in sorted(outcomes, key=lambda row: row[0]):
+        if verification is None or not verification.checks:
+            reason = reason or "no reviewed checks"
             summary[criterion.id] = {"status": "failed", "reason": reason, "checks": []}
             failures.append(f"{criterion.id}: {reason}")
             continue
@@ -162,12 +265,11 @@ async def public_checks(run: LHRun, s0: Candidate) -> PublicChecks:
                         "rationale": check.rationale})
             checks.append(CheckSpec(name="suite-" + check_id, command=suite_shell_command(check.command),
                                     requirement=goal, source="suite", disposition="pending"))
-        summary[criterion.id] = {"status": "reviewed", "reason": "", "checks": raw}
+        summary[criterion.id] = {"status": "reviewed", "reason": reason, "checks": raw}
     complete = not failures and bool(checks)
     result = PublicChecks(complete=complete, checks=checks, criteria=summary,
                           reason="" if complete else "; ".join(failures)[:2000] or "no reviewed checks")
-    run.public_review = {"complete": complete, "reason": result.reason, "criteria": summary}
-    run.write_json("public-review.json", run.public_review)
+    _record_review(run, result, routing)
     run.note(f"public checks: {len(checks)} reviewed checks for {len(criteria)} criteria"
              + ("" if complete else f" (incomplete: {result.reason[:200]})"))
     run.end_stage(record, "completed" if complete else "incomplete", detail=result.reason[:300])
@@ -184,27 +286,38 @@ def adopt_checks(run: LHRun, result: PublicChecks) -> None:
             known.add(check.name)
 
 
-async def verify(run: LHRun, candidate: Candidate, *, label: str) -> Verification:
-    """Run the active checks on a scratch copy of ``candidate`` (once per tree and definitions)."""
+async def verify(run: LHRun, candidate: Candidate, *, label: str, fresh: bool = False,
+                 deadline_unix: float | None = None) -> Verification:
+    """Run active checks. Independent observations bypass the result cache."""
     digest = checks_digest(run.checks)
-    key = f"verify:{candidate.tree}:{digest}"
+    key = verification_key(candidate.commit, candidate.tree, digest)
     specs = list(run.checks)
 
     async def compute() -> Verification:
+        deadline = run.windows.hard_deadline
+        if run.ctx.config.protect_acceptance_reserve:
+            deadline = run.windows.soft_deadline - acceptance_reserve(
+                run.windows.total, run.timings, scope=acceptance_scope(run),
+            )
+        if deadline_unix is not None:
+            deadline = min(deadline, deadline_unix)
         scratch = await run.ws.scratch(candidate, f"check-{label}")
         try:
             return await run_checks(specs, cwd=scratch, candidate=candidate.name, candidate_tree=candidate.tree,
-                                    deadline_unix=run.windows.hard_deadline, leader=run.ctx.leader)
+                                    candidate_commit=candidate.commit,
+                                    deadline_unix=deadline, leader=run.ctx.leader)
         finally:
             await run.ws.discard_scratch(scratch)
 
     started = time.monotonic()
-    verification = await run.ctx.once(key, compute)
+    verification = await compute() if fresh else await run.ctx.once(key, compute)
     if verification not in run.verifications:
         run.verifications.append(verification)
         run.timings.checks.append(time.monotonic() - started)
         if verification.passed:
             run.passed_candidates.append(candidate.name)
+        # A pause in the next reviewer should retain this exact history's completed batch.
+        run.checkpoint()
     return verification
 
 

@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 _TEAM_MODE = "team.code.normal"
 _REPORT_KEYS = (
     "schema", "stop_reason", "candidate", "changed_files", "project_state",
-    "public_checks", "audit", "stages", "artifacts_dir",
+    "public_checks", "process_evidence", "partial_review_feedback", "audit", "stages", "artifacts_dir",
 )
 
 
@@ -80,12 +80,13 @@ class _SkillRun(_MachineRun):
 
     def __init__(self, run_input: OneShotRunInput, writer: OneShotWriter) -> None:
         super().__init__(run_input, writer)
-        self.launch = HeadlessLaunch(inputs={})
+        self.launch = HeadlessLaunch(inputs={}, timeout_seconds=run_input.timeout_seconds)
         self.bindings = ExitStack()
         self.owns_extensions = False
         self.usage: dict[str, int] = {}
         self.report: dict[str, Any] = {}
         self.started_at = time.monotonic()
+        self.launch.started_monotonic = self.started_at
 
     async def execute(self, client_factory: Callable[[], InProcessRuntimeClient]) -> None:
         from jiuwenswarm.extensions_v2.assembly import get_extension_bus, install_extensions
@@ -251,11 +252,33 @@ class _SkillRun(_MachineRun):
 
     def result(self) -> OneShotRunResult:
         details = {key: self.report[key] for key in _REPORT_KEYS if key in self.report}
+        summary = self.report.get("summary")
+        status = self.report.get("status")
+        config = getattr(self.launch.context, "config", None)
+        if config and config.process_evidence_enabled:
+            from jiuwenswarm.long_horizon.flow.process_evidence import evidence_blocker, terminal_evidence
+
+            finished = time.monotonic()
+            details["cli_timing"] = {
+                "started_monotonic": self.started_at, "finished_monotonic": finished,
+                "elapsed_seconds": finished - self.started_at, "timeout_seconds": self.run_input.timeout_seconds,
+                "terminal": True, "status": self.status, "exit_code": self.exit_code,
+            }
+            if details.get("process_evidence"):
+                rows = terminal_evidence(details["process_evidence"], details["cli_timing"])
+                details["process_evidence"] = rows
+                blocker = evidence_blocker(rows)
+                if status == "accepted" and blocker:
+                    status = "partial"
+                    details["stop_reason"] = blocker
+                    summary = ("项目改动已保留，最终执行记录未能确认全部过程要求。"
+                               if self.launch.context.language == "cn" else
+                               "Changes are retained. The final execution record did not confirm all process requirements.")
         details.update(
             swarm_skill=SKILL_NAME, task_id=self.launch.task_id or None, run_id=self.launch.run_id or None,
-            lh_status=self.report.get("status"),
+            lh_status=status,
         )
-        return replace(super().result(), output=self.report.get("summary"), output_json=details, usage=self.usage)
+        return replace(super().result(), output=summary, output_json=details, usage=self.usage)
 
 
 async def run_swarm_skill(

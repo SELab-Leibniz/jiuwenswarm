@@ -11,6 +11,7 @@ from jiuwenswarm.long_horizon.flow.governance import (
     ProgressGuard,
     ReviewAdmissions,
     Timings,
+    acceptance_reserve,
     parse_check_decisions,
     parse_review_decision,
     review_gap_ids,
@@ -106,9 +107,29 @@ def test_time_admission_keeps_the_acceptance_reserve():
     timings = Timings(worker=[100.0], checks=[20.0], acceptance=[200.0])
     roomy = time_admission(10_000.0, 3600.0, timings, now=0.0)
     assert roomy.worker_allowed and roomy.acceptance_allowed
-    tight = time_admission(400.0, 3600.0, timings, now=0.0)
+    tight = time_admission(600.0, 3600.0, timings, now=0.0)
     assert not tight.worker_allowed and tight.acceptance_allowed
-    assert not time_admission(100.0, 3600.0, timings, now=0.0).acceptance_allowed
+    assert not time_admission(599.0, 3600.0, timings, now=0.0).acceptance_allowed
+    assert not time_admission(720.0, 3600.0, timings, now=0.0).worker_allowed
+
+
+def test_acceptance_cold_start_needs_three_comparable_distinct_trees():
+    timings = Timings()
+    total = 8 * 3600.0
+    assert acceptance_reserve(total, timings) == 1440
+    for scope, tree, seconds in [
+        ("a", "t1", 800), ("a", "t1", 100), ("a", "t2", 200),
+        ("b", "t3", 300), ("a", "t3", 0), ("a", "t3", float("nan")),
+    ]:
+        timings.record_acceptance(scope, tree, seconds)
+    assert acceptance_reserve(total, timings, scope="a") == 1440
+    timings.record_acceptance("a", "t3", 300)
+    assert acceptance_reserve(total, timings, scope="a") == 1000  # slowest repeat of t1
+    assert acceptance_reserve(total, timings, scope="b") == 1440
+    timings.record_acceptance("a", "t4", 400)
+    assert acceptance_reserve(total, timings, scope="a") == 600  # t1 aged out
+    timings.reviewer.append(1600)
+    assert acceptance_reserve(total, timings, scope="a") == 2000
 
 
 def test_reviewer_timeout_is_half_the_remaining_time_within_bounds():

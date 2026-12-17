@@ -129,14 +129,44 @@ async def test_p0_runs_on_the_project_and_the_run_reports_partial(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_unchanged_p0_gets_one_recheck_draft(tmp_path):
+@pytest.mark.parametrize(("minutes", "expected"), [(120, 6840), (480, 21600)])
+async def test_default_draft_uses_the_implementation_deadline_and_only_one_turn(tmp_path, minutes, expected):
     async def behave(scope, number):
+        assert expected - 30 < scope.record.coding.timeout <= expected
+        return "unchanged"
+
+    provider = _Provider(behave)
+    handle = _handle(tmp_path)
+    handle.inputs["args"] = json.dumps({"task": "Inspect the project", "time_budget_minutes": minutes})
+    report = await _run_workflow(tmp_path, provider, handle)
+    assert report["status"] == "partial", report
+    assert [call["stage"] for call in provider.calls] == ["p0"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left", [59.0, 95.0])
+async def test_unchanged_p0_rechecks_only_inside_its_original_window(tmp_path, monkeypatch, left):
+    from jiuwenswarm.long_horizon.flow.run import TimeWindows
+
+    remaining = 1400.0
+    monkeypatch.setattr(TimeWindows, "soft_remaining", lambda self: remaining)
+
+    async def behave(scope, number):
+        nonlocal remaining
+        assert remaining - 30 < scope.record.coding.timeout <= remaining
+        remaining = left
         if number == 2:
             (scope.root / "feature.py").write_text("print('ok')\n", encoding="utf-8")
         return f"turn {number}"
 
     provider = _Provider(behave)
-    report = await _run_workflow(tmp_path, provider, _handle(tmp_path))
+    handle = _handle(tmp_path)
+    handle.native.build_context.config["long_horizon"] = {"retry_unchanged_draft": True}
+    report = await _run_workflow(tmp_path, provider, handle)
+    if left < 60:
+        assert [call["stage"] for call in provider.calls] == ["p0"]
+        assert report["status"] == "partial"
+        return
     assert [call["stage"] for call in provider.calls] == ["p0", "p0-retry"]
     assert "Re-check the task" in provider.calls[1]["prompt"]
     assert report["changed_files"]["added"] == ["feature.py"]

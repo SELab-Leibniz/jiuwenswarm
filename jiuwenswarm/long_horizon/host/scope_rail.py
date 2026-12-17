@@ -39,6 +39,8 @@ from openjiuwen.harness.prompts import PromptSection
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
 
+from jiuwenswarm.long_horizon.host.coding import CodingBuild, bash_result_fields
+from jiuwenswarm.long_horizon.host.command_receipt import CommandReceipts
 from jiuwenswarm.long_horizon.host.scope import (
     POLICY_FULL,
     POLICY_NONE,
@@ -169,6 +171,8 @@ class StageScopeRail(DeepAgentRail):
         super().__init__()
         self._scope = scope
         self._attempt = scope.record.current_attempt(build_attempt)
+        self._coding = CodingBuild(scope.record.coding, build_attempt) if scope.record.coding else None
+        self._receipts = CommandReceipts() if self._coding and self._coding.config.process_evidence_enabled else None
         self._agent: Any = None
         self._builder: Any = None
         self._mounted: list[str] = []
@@ -198,12 +202,19 @@ class StageScopeRail(DeepAgentRail):
 
     def init(self, agent: Any) -> None:
         super().init(agent)
+        if self._coding is not None:
+            self._coding.configure(agent)
+        elif self._scope.bounded_one_shot:
+            # run_once otherwise applies the teammate's 600 s round clock inside the LH call deadline.
+            agent.deep_config.completion_timeout = None
         self._agent = agent
         self._builder = getattr(agent, "system_prompt_builder", None)
         self._mount_stage_tools(agent)
         self._prune(agent)
 
     def uninit(self, agent: Any) -> None:
+        if self._receipts is not None:
+            self._receipts.close()
         manager = getattr(agent, "ability_manager", None)
         for name in self._mounted:
             try:
@@ -220,12 +231,40 @@ class StageScopeRail(DeepAgentRail):
         self._builder = None
         self._agent = None
 
+    async def before_invoke(self, ctx: AgentCallbackContext) -> None:
+        if self._coding is not None:
+            self._coding.start()
+            await self._coding.call.persist()
+
+    async def after_invoke(self, ctx: AgentCallbackContext) -> None:
+        if self._coding is not None:
+            self._coding.finish(getattr(ctx.inputs, "result", None))
+            await self._coding.call.persist()
+
+    async def before_task_iteration(self, ctx: AgentCallbackContext) -> None:
+        if self._coding is not None:
+            self._coding.start_round(getattr(ctx.inputs, "iteration", None))
+
+    async def after_task_iteration(self, ctx: AgentCallbackContext) -> None:
+        if self._coding is not None:
+            self._coding.finish_round(getattr(ctx.inputs, "iteration", None))
+
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
+        if self._coding is not None:
+            self._coding.before_request(ctx)
         if self._agent is not None:
             self._prune(self._agent)
         self._filter_model_tools(getattr(ctx, "inputs", None))
         self._bind_cwd()
         self._add_section()
+
+    async def after_model_call(self, ctx: AgentCallbackContext) -> None:
+        if self._coding is not None:
+            self._coding.after_request(ctx, failed=getattr(ctx, "exception", None) is not None)
+
+    async def on_model_exception(self, ctx: AgentCallbackContext) -> None:
+        if self._coding is not None:
+            self._coding.after_request(ctx, failed=True)
 
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
         inputs = ctx.inputs
@@ -233,6 +272,13 @@ class StageScopeRail(DeepAgentRail):
         name = str(getattr(inputs, "tool_name", "") or getattr(tool_call, "name", "") or "")
         reason = self._violation(name, getattr(inputs, "tool_args", None) or getattr(tool_call, "arguments", None))
         if reason is None:
+            if self._coding is not None:
+                from openjiuwen.core.sys_operation.cwd import get_cwd
+
+                call_id = str(getattr(tool_call, "id", "") or "")
+                self._coding.start_tool(call_id, get_cwd() or str(self._scope.root))
+                if name == "bash" and self._receipts is not None:
+                    self._receipts.begin(self._agent, call_id)
             return
         self._reject(ctx, name, reason)
 
@@ -336,6 +382,10 @@ class StageScopeRail(DeepAgentRail):
             "cn": f"## 当前阶段\n阶段：{stage}。工作目录：{root}。{cn_policy}",
             "en": f"## Current stage\nStage: {stage}. Working directory: {root}. {en_policy}",
         }
+        if self._coding is not None and self._coding.previous is not None:
+            cn_hint, en_hint = self._coding.retry_hint()
+            content["cn"] += "\n" + cn_hint
+            content["en"] += "\n" + en_hint
         try:
             self._builder.add_section(PromptSection(name=SECTION_NAME, content=content, priority=55))
         except Exception:  # noqa: BLE001 - the prompt hint is advisory
@@ -413,6 +463,18 @@ class StageScopeRail(DeepAgentRail):
                 payload["success"] = not error_state
                 if error_state:
                     payload.update(status="error", is_error=True)
+        if self._coding is not None:
+            if name == "bash":
+                cwd = self._coding.pending.get(call_id, str(self._scope.root))
+                if status in ("rejected", "error"):
+                    payload["cwd"] = cwd
+                else:
+                    payload.update(bash_result_fields(result, raw_output, cwd))
+                if self._receipts is not None:
+                    self._receipts.finish(call_id, _tool_arguments(arguments), payload)
+            elif isinstance(getattr(result, "success", None), bool):
+                payload.setdefault("success", result.success)
+            self._coding.finish_tool(call_id, payload, _tool_arguments(arguments))
         record.add_event("chat.tool_result", {"tool_result": payload}, attempt=attempt)
 
 

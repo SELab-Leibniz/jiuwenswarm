@@ -27,6 +27,8 @@ T = TypeVar("T")
 RESUME_RELAUNCH_KINDS = frozenset({"resume", "relaunch"})
 _DEFAULT_TIME_BUDGET_MINUTES = 600.0
 _DEFAULT_HUMAN_TIMEOUT_SECONDS = 600.0
+# The legacy suite limits each role call independently of its purpose deadline.
+ROLE_TURN_SECONDS = 6 * 60 * 60.0
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,14 @@ class LongHorizonConfig:
         memgraph: Memory recall command settings (``command``, ``receipt``).
         require_complete_public_review: LH all-or-nothing rule: without a
             reviewed public check for every criterion, P1 does not start.
+        process_evidence_enabled: Route process constraints to host evidence.
+        partial_review_feedback: Let the author improve a retained draft using reviewed checks only.
+        protect_acceptance_reserve: Reserve time for a fresh acceptance review.
+        retry_unchanged_draft: Allow one more turn inside the original P0 window.
+        recover_failed_p1: Experimentally continue from a failed, sealed P1.
+        coding_round_timeout_seconds: Optional tighter limit on a native coding round.
+        coding_max_tokens: Optional output cap for the coding-only experiment.
+        coding_reasoning_level: Alternative coding-only reasoning experiment.
     """
 
     enabled: bool = True
@@ -51,6 +61,14 @@ class LongHorizonConfig:
     human_question_timeout_seconds: float = _DEFAULT_HUMAN_TIMEOUT_SECONDS
     memgraph: Mapping[str, Any] = field(default_factory=dict)
     require_complete_public_review: bool = True
+    process_evidence_enabled: bool = False
+    protect_acceptance_reserve: bool = False
+    coding_round_timeout_seconds: float | None = None
+    coding_max_tokens: int | None = None
+    coding_reasoning_level: str | None = None
+    partial_review_feedback: bool = True
+    retry_unchanged_draft: bool = False
+    recover_failed_p1: bool = False
 
     @classmethod
     def from_mapping(cls, config: Mapping[str, Any] | None) -> "LongHorizonConfig":
@@ -65,6 +83,7 @@ class LongHorizonConfig:
         if not _positive_number(human_timeout):
             human_timeout = _DEFAULT_HUMAN_TIMEOUT_SECONDS
         memgraph = section.get("memgraph")
+        round_timeout = section.get("coding_round_timeout_seconds")
         return cls(
             enabled=section.get("enabled", True) is not False,
             trust_unpublished_scripts=section.get("trust_unpublished_scripts") is True,
@@ -72,6 +91,14 @@ class LongHorizonConfig:
             human_question_timeout_seconds=float(human_timeout),
             memgraph=dict(memgraph) if isinstance(memgraph, Mapping) else {},
             require_complete_public_review=section.get("require_complete_public_review", True) is not False,
+            process_evidence_enabled=section.get("process_evidence_enabled") is True,
+            partial_review_feedback=section.get("partial_review_feedback", True) is not False,
+            protect_acceptance_reserve=section.get("protect_acceptance_reserve") is True,
+            retry_unchanged_draft=section.get("retry_unchanged_draft") is True,
+            recover_failed_p1=section.get("recover_failed_p1") is True,
+            coding_round_timeout_seconds=float(round_timeout) if _positive_number(round_timeout) else None,
+            coding_max_tokens=section.get("coding_max_tokens"),
+            coding_reasoning_level=section.get("coding_reasoning_level"),
         )
 
 

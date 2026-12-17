@@ -17,6 +17,7 @@ import os
 import shutil
 import stat
 import subprocess
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
@@ -233,7 +234,8 @@ def _git_output(source_root: Path, *args: str) -> subprocess.CompletedProcess[st
     )
 
 
-def _git_evidence(source_root: Path, blob_root: Path) -> tuple[str, str, str, tuple[str, ...], int]:
+def _git_evidence(source_root: Path, blob_root: Path, *,
+                  tracked_only: bool = False) -> tuple[str, str, str, tuple[str, ...], int]:
     """Record HEAD, index bytes and tracked scope without updating source refs.
 
     The index blob is evidence, not an automatic Git rollback mechanism. A
@@ -244,12 +246,14 @@ def _git_evidence(source_root: Path, blob_root: Path) -> tuple[str, str, str, tu
     inside = _git_output(source_root, "rev-parse", "--is-inside-work-tree")
     if inside.returncode or inside.stdout.strip() != "true":
         return "", "", "", (), 0
-    head = _git_output(source_root, "rev-parse", "--verify", "HEAD^{commit}")
     inventory = subprocess.run(
         [shutil.which("git"), "-C", str(source_root), "ls-files", "--cached", "-z"],
         stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=60,
     )
     tracked = tuple(sorted({os.fsdecode(item) for item in inventory.stdout.split(b"\0") if item}))
+    if tracked_only:
+        return "", "", "", tracked, 0
+    head = _git_output(source_root, "rev-parse", "--verify", "HEAD^{commit}")
     index_result = _git_output(source_root, "rev-parse", "--path-format=absolute", "--git-path", "index")
     if index_result.returncode:
         raise WorkspaceSnapshotError(f"failed to locate Git index: {index_result.stderr.strip()}")
@@ -367,8 +371,15 @@ class WorkspaceSnapshotter:
         snapshot_id: str,
         include_git_history: bool,
         committed_git_head_only: bool = False,
+        checkpoint: Callable[[Path, tuple[SnapshotEntry, ...], Path], tuple[str, str]] | None = None,
     ) -> WorkspaceSnapshot:
-        """Capture every in-scope workspace entry or fail without a partial result."""
+        """Capture every in-scope workspace entry or fail without a partial result.
+
+        A host checkpoint may publish an isolated Git identity from the
+        captured blobs before the root and view manifests are sealed.
+        """
+        if checkpoint is not None and include_git_history:
+            raise WorkspaceSnapshotError("isolated checkpoints cannot include caller Git history")
         if committed_git_head_only and not include_git_history:
             raise WorkspaceSnapshotError("committed-head capture requires Git history")
         if artifact_root.exists() or artifact_root.is_symlink():
@@ -394,7 +405,9 @@ class WorkspaceSnapshotter:
                 root_artifact = roots_root / str(index)
                 view_root = root_artifact / "view"
                 ensure_owner_only_directory(root_artifact)
-                git_head, index_hash, index_blob, tracked_paths, index_bytes = _git_evidence(source_root, blob_root)
+                git_head, index_hash, index_blob, tracked_paths, index_bytes = _git_evidence(
+                    source_root, blob_root, tracked_only=checkpoint is not None,
+                )
                 total_bytes += index_bytes
                 self._check_total_bytes(total_bytes)
                 bundle_path = ""
@@ -432,6 +445,10 @@ class WorkspaceSnapshotter:
                 )
                 total_bytes += root_bytes
                 total_entries += len(entries)
+                if checkpoint is not None:
+                    git_head, bundle_path = checkpoint(blob_root, tuple(entries), view_root)
+                    if bundle_path:
+                        total_bytes += Path(bundle_path).stat().st_size
                 self._check_total_bytes(total_bytes)
                 snapshots.append(
                     SnapshotRoot(

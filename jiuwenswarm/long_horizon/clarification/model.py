@@ -2733,10 +2733,10 @@ class JiuwenClarificationModel(ClarificationModelRunner):
     async def generate_pact_initial_plan(self, prompt: str) -> tuple[PactInitialPlan, dict[str, object]]:
         return await self._structured("pact-initial-plan", prompt, response_format=PactInitialPlan, instructions=pact_initial_plan_instructions())
 
-    async def generate_public_verification(self, prompt: str, *, acceptance_criteria: tuple[PactAcceptanceCriterion, ...]) -> tuple[PublicVerification, dict[str, object]]:
-        if not acceptance_criteria or len({item.id for item in acceptance_criteria}) != len(acceptance_criteria):
-            raise ValueError("public verification requires nonempty unique acceptance criteria")
-        validate_model_view(self.snapshot)
+    def public_review_store(
+        self, prompt: str, *, acceptance_criteria: tuple[PactAcceptanceCriterion, ...],
+    ) -> tuple[str, PublicCriterionStore]:
+        """Bind generation and recovery to the same augmented prompt and native identity."""
         if self.runtime_evidence:
             prompt += (
                 "\n\nVerified public runtime capabilities supplied by the launcher (executable files and SHA-256 "
@@ -2757,7 +2757,14 @@ class JiuwenClarificationModel(ClarificationModelRunner):
             "source_workflow_revision": "0561cf0fa584fd56fdcd98c90cca6a5bc1890d95",
             "acceptance_criteria": [criterion.model_dump(mode="json") for criterion in acceptance_criteria],
         }
-        checkpoints = PublicCriterionStore(self._checkpoint_root, identity)
+        return prompt, PublicCriterionStore(self._checkpoint_root, identity)
+
+    async def generate_public_verification(self, prompt: str, *, acceptance_criteria: tuple[PactAcceptanceCriterion, ...]) -> tuple[PublicVerification, dict[str, object]]:
+        if not acceptance_criteria or len({item.id for item in acceptance_criteria}) != len(acceptance_criteria):
+            raise ValueError("public verification requires nonempty unique acceptance criteria")
+        validate_model_view(self.snapshot)
+        prompt, checkpoints = self.public_review_store(prompt, acceptance_criteria=acceptance_criteria)
+        identity = checkpoints.identity
         # Direct multi-criterion calls have no full-group owner. A governed
         # shared limit is treated conservatively: every not-yet-validated
         # criterion, including a cached one not explored yet, keeps its

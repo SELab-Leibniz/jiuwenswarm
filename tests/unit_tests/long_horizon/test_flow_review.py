@@ -265,8 +265,32 @@ async def test_an_audit_fix_that_breaks_the_checks_is_rolled_back(tmp_path, revi
     assert report["audit"] == "fallback_retained"
     assert report["acceptance"]["candidate"] == "p1"
     assert report["summary"] == SUMMARIES["en"]["audit_fallback"]
+    assert report["worker_summary"] == "Implemented."
     assert (tmp_path / "project" / "feature.py").read_text(encoding="utf-8") == "print('ok')\n"
     assert not (tmp_path / "project" / "USAGE.md").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished", [False, True])
+async def test_shutdown_confirmation_controls_audit_rollback(tmp_path, reviewed_checks, finished):
+    from jiuwenswarm.long_horizon.host.coding import CodingBuild
+
+    async def fix(scope):
+        build = CodingBuild(scope.record.coding, scope.record.begin_build())
+        build.start()
+        (scope.root / "feature.py").write_text("print('broken')\n")
+        if finished:
+            build.finish(None)
+        return None
+
+    provider = _Provider(coding=_audited(fix), review_reply=_audit_reply(_AUDIT_GAPS))
+    report = await _run(tmp_path, provider, _handle(tmp_path, budget_minutes=120))
+    if finished:
+        assert report["status"] == "accepted" and report["worker_summary"] == "Implemented."
+        assert (tmp_path / "project" / "feature.py").read_text() == "print('ok')\n"
+    else:
+        assert report["status"] == "partial" and report["stop_reason"] == "audit_restore_conflict"
+        assert (tmp_path / "project" / "feature.py").read_text() == "print('broken')\n"
 
 
 @pytest.mark.asyncio
@@ -440,3 +464,48 @@ async def test_an_unsaved_audit_scene_is_kept_and_not_reported_accepted(tmp_path
     assert report["stop_reason"] == "audit_restore_conflict"
     assert report["project_state"] == "unknown_unsaved_changes"
     assert (tmp_path / "project" / "feature.py").read_text(encoding="utf-8") == "print('half')\n"
+
+
+@pytest.mark.asyncio
+async def test_reserved_checks_and_full_acceptance_timer_are_separately_enabled(tmp_path, reviewed_checks, monkeypatch):
+    import asyncio
+
+    from jiuwenswarm.long_horizon.flow import loop
+
+    deadlines = []
+    original = loop.run_checks
+
+    async def measured(*args, **kwargs):
+        deadlines.append(kwargs["deadline_unix"])
+        await asyncio.sleep(0.04)
+        return await original(*args, **kwargs)
+
+    async def coding(scope, prompt):
+        (scope.root / "feature.py").write_text("print('ok')\n")
+        return "Complete.\nPACT_REVIEW_READY"
+
+    monkeypatch.setattr(loop, "run_checks", measured)
+    monkeypatch.setattr(public_checks_module, "run_checks", measured)
+    handle = _handle(tmp_path)
+    handle.native.build_context.config["long_horizon"]["protect_acceptance_reserve"] = True
+    provider = _Provider(coding=coding, review_reply=lambda _: '{"verdict":"complete"}')
+    report = await _run(tmp_path, provider, handle)
+    assert report["status"] == "accepted", report
+    state = json.loads((tmp_path / "team/long-horizon/run-1/records/state.json").read_text())
+    soft = state["windows"]["soft_deadline"]
+    # The P1 prompt lists checks. The first actual batch runs on P1, then acceptance reruns it.
+    assert deadlines == [soft - 600, soft]
+    assert len(state["timings"]["acceptance"]) == 1
+    assert state["timings"]["acceptance"][0] >= 0.04
+
+
+def test_worker_does_not_dip_into_the_acceptance_reserve():
+    from jiuwenswarm.long_horizon.flow.governance import Timings
+    from jiuwenswarm.long_horizon.flow.loop import worker_timeout
+
+    run = SimpleNamespace(ctx=SimpleNamespace(config=SimpleNamespace(protect_acceptance_reserve=True)),
+                          timings=Timings(), windows=SimpleNamespace(soft_deadline=1000.0, total=1800.0,
+                                                                    soft_remaining=lambda: 659.0))
+    assert worker_timeout(run) is None
+    run.windows.soft_remaining = lambda: 670.0
+    assert worker_timeout(run) == 70.0

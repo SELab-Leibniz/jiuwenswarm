@@ -41,13 +41,13 @@ from jiuwenswarm.long_horizon.flow.implement import CodingOutcome
 from jiuwenswarm.long_horizon.flow.loop import LoopOutcome, restore_candidate
 from jiuwenswarm.long_horizon.flow.public_checks import PublicChecks
 from jiuwenswarm.long_horizon.flow.run import STATE_FILE, STATE_SCHEMA, LHRun, TimeWindows
-from jiuwenswarm.long_horizon.host.checks import CheckSpec
+from jiuwenswarm.long_horizon.host.checks import CheckSpec, verification_key
 from jiuwenswarm.long_horizon.host.controller import last_unbound_at
 from jiuwenswarm.long_horizon.clarification.snapshot import WorkspaceSnapshotError
 from jiuwenswarm.long_horizon.host.workspace import Candidate, view_identity
 
 # Stages that edit the live project (see :func:`.implement.run_coding_stage`).
-CODING_STAGE = re.compile(r"p0|p0-retry|p1|r\d+|a\d+")
+CODING_STAGE = re.compile(r"p0|p0-retry|p1|r\d+|a\d+|p0-feedback-\d+")
 
 
 # ----------------------------------------------------------------------
@@ -98,8 +98,13 @@ async def resume_run(run: LHRun) -> None:
         run.resume_error = f"{type(exc).__name__}: {str(exc)[:300]}"
         return
     run.ctx.epoch = epoch
-    for verification in run.verifications:
-        run.ctx.remember(f"verify:{verification.candidate_tree}:{verification.checks_digest}", verification)
+    # remember() keeps the first value per key. Prefer the latest (including any fresh recheck).
+    for verification in reversed(run.verifications):
+        candidate = _candidate(run, verification.candidate)
+        if (candidate is not None and candidate.commit
+                and verification.bound_to(candidate.tree, verification.checks_digest, commit=candidate.commit)):
+            run.ctx.remember(verification_key(candidate.commit, candidate.tree, verification.checks_digest),
+                             verification)
     try:
         await _recover_interrupted(run)
     except (OSError, WorkspaceSnapshotError) as exc:
@@ -191,6 +196,11 @@ async def _recover_interrupted(run: LHRun) -> None:
     candidate = latest if unchanged else await run.ws.save(name)
     coding.candidate = candidate.name
     run.ready = run.milestone_ready = False
+    run.worker_output_missing = True
+    run.handoff_commit = run.last_worker_text = ""
+    run.last_coding_failure = None
+    if not unchanged:
+        run.unchanged_worker_failures = 0
     stage = "p0" if coding.name in ("p0", "p0-retry") else coding.name
     if stage in ("p0", "p1"):
         base = run.ws.s0 if stage == "p0" else _candidate(run, (run.outcomes.get("p0") or {}).get("candidate"))
@@ -306,7 +316,8 @@ def review_start(run: LHRun, p1: CodingOutcome) -> tuple[CodingOutcome, LoopOutc
     if not (_interrupted(run, "review") or p1.status == "interrupted") or latest is None:
         return p1, None
     acceptance = run.acceptance or {}
-    if acceptance.get("accepted") and acceptance.get("candidate") == latest.name:
+    if (acceptance.get("accepted") and acceptance.get("commit") == latest.commit
+            and run.handoff_commit == latest.commit and not run.worker_output_missing):
         return p1, LoopOutcome(True, "accepted", latest)
     return CodingOutcome(stage=latest.name, status="completed", candidate=latest, text=run.last_worker_text,
                          ready=run.ready, milestone=run.milestone_ready, changed=True), None
@@ -324,12 +335,14 @@ async def recover_audit(run: LHRun) -> str:
     latest = run.latest
     if accepted is None or run.scene_unsaved:
         run.acceptance = {**acceptance, "restore_conflict": "unknown_state"}
-    elif latest is not None and latest.tree != accepted.tree:
+    elif latest is not None and latest.commit != accepted.commit:
         if run.resume_drift:
             run.acceptance = {**acceptance, "restore_conflict": "changed_outside_run"}
         elif not (await restore_candidate(run, accepted)).restored:
             run.acceptance = {**acceptance, "restore_conflict": "changed_outside_run"}
-    run.note("the coverage audit was interrupted; the accepted candidate is delivered")
+    if not (run.acceptance or {}).get("restore_conflict"):
+        run.restore_accepted_handoff()
+    run.note("the coverage audit was interrupted; only the previously accepted candidate is eligible for delivery")
     return "audit_interrupted"
 
 

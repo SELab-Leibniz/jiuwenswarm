@@ -97,6 +97,8 @@ def team(tmp_path, monkeypatch):
 @pytest.mark.parametrize("status,timeout", [("accepted", None), ("partial", 1800)])
 async def test_waits_after_leader_final_and_reports_native_delivery(team, status, timeout):
     team.record.result["status"] = status
+    if status == "partial":
+        team.record.result["partial_review_feedback"] = {"rounds": 1, "selected": "p0-feedback-1"}
     wait = team.native.async_tool_runtime.wait
     wait.side_effect = [SimpleNamespace(status="running"), team.record]
     request = replace(team.request, timeout_seconds=timeout)
@@ -108,6 +110,7 @@ async def test_waits_after_leader_final_and_reports_native_delivery(team, status
     assert result.output_json["swarm_skill"] == SKILL_NAME
     assert (result.output_json["task_id"], result.output_json["run_id"]) == ("task-1", "wf_1")
     assert result.output_json["project_state"] == "matches_candidate"
+    assert result.output_json.get("partial_review_feedback") == team.record.result.get("partial_review_feedback")
     assert [call.args for call in wait.await_args_list] == [("task-1",), ("task-1",)]
     assert result.usage == {"input_tokens": 50, "output_tokens": 17, "total_tokens": 67, "model_calls": 4}
     assert json.loads(team.output.getvalue())["event_type"] == "chat.final"

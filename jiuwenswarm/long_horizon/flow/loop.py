@@ -29,19 +29,25 @@ from typing import Any, Callable
 from jiuwenswarm.long_horizon.errors import RECOVERABLE
 from jiuwenswarm.long_horizon.flow import prompts as P
 from jiuwenswarm.long_horizon.flow.governance import (
+    TimeAdmission,
     acceptance_reserve,
+    acceptance_scope,
     parse_check_decisions,
     parse_review_decision,
     review_gap_ids,
     review_input_key,
     time_admission,
 )
-from jiuwenswarm.long_horizon.flow.implement import CodingOutcome, run_coding_stage, save_failure_scene
+from jiuwenswarm.long_horizon.flow.implement import (
+    CodingOutcome, coding_budget_exhausted, run_coding_stage, save_failure_scene, truncation_source,
+)
 from jiuwenswarm.long_horizon.flow.preparation import validate_pair
+from jiuwenswarm.long_horizon.flow.process_evidence import acceptance_blocker, reviewer_evidence
 from jiuwenswarm.long_horizon.flow.protocol import parse_check_proposals, strip_protocol
 from jiuwenswarm.long_horizon.flow.public_checks import verify
 from jiuwenswarm.long_horizon.flow.run import LHRun, facade
 from jiuwenswarm.long_horizon.host.checks import CheckSpec, Verification, checks_digest, run_checks
+from jiuwenswarm.long_horizon.host.context import ROLE_TURN_SECONDS
 from jiuwenswarm.long_horizon.host.scope import (
     POLICY_READ_ONLY,
     POLICY_REVIEW,
@@ -52,14 +58,14 @@ from jiuwenswarm.long_horizon.host.scope import (
 from jiuwenswarm.long_horizon.host.workspace import Candidate, RestoreOutcome, changed_paths
 
 REVIEW_INTERVAL = 2
-SIDE_CALL_SECONDS = 600.0
-REPAIR_TURN_SECONDS = 300.0
 MIN_TURN_SECONDS = 60.0
 # LH early acceptance audit triggers.
 AUDIT_MIN_REMAINING_RATIO = 0.40
 AUDIT_MIN_REMAINING_SECONDS = 2700.0
 AUDIT_MAX_STALLED_ROUNDS = 2
 MAX_QUESTION_ROUNDS = 3
+MAX_UNCHANGED_FAILURES = 2
+PROCESS_STOPS = frozenset({"process_evidence_unverified", "process_constraint_violated"})
 
 
 @dataclass
@@ -102,19 +108,18 @@ def reviewer_timeout(remaining: float) -> float:
     """LH ``reviewer_timeout_seconds``: half the remaining time within [600, 21600], minus a margin."""
     if remaining <= 0:
         return 0.0
-    bounded = min(max(0.5 * remaining, 600.0), 21600.0)
+    bounded = min(max(0.5 * remaining, 600.0), ROLE_TURN_SECONDS)
     return max(1.0, min(bounded, remaining - min(60.0, 0.5 * remaining)))
 
 
 def worker_timeout(run: LHRun) -> float | None:
-    """Worker deadline (LH ``PhasePolicy``): keep the acceptance reserve unless that starves the worker."""
+    """Legacy workers get the soft remainder. Only explicit protection deducts A."""
     remaining = _soft_remaining(run)
     if remaining <= MIN_TURN_SECONDS:
         return None
-    admission = time_admission(run.windows.soft_deadline, run.windows.total, run.timings)
-    with_reserve = remaining - admission.reserve
-    if with_reserve >= max(600.0, 0.2 * remaining):
-        return with_reserve
+    if run.ctx.config.protect_acceptance_reserve:
+        with_reserve = remaining - _acceptance_reserve(run)
+        return with_reserve if with_reserve >= MIN_TURN_SECONDS else None
     return remaining
 
 
@@ -122,11 +127,16 @@ def _side_timeout(run: LHRun, reserve: float = 0.0) -> float | None:
     remaining = _soft_remaining(run) - reserve
     if remaining <= MIN_TURN_SECONDS:
         return None
-    return min(SIDE_CALL_SECONDS, remaining)
+    return min(ROLE_TURN_SECONDS, remaining)
 
 
 def _acceptance_reserve(run: LHRun) -> float:
-    return acceptance_reserve(run.windows.total, run.timings)
+    scope = acceptance_scope(run) if run.timings.full_acceptance else ""
+    return acceptance_reserve(run.windows.total, run.timings, scope=scope)
+
+
+def _time_admission(run: LHRun) -> TimeAdmission:
+    return time_admission(run.windows.soft_deadline, run.windows.total, run.timings, scope=acceptance_scope(run))
 
 
 # ----------------------------------------------------------------------
@@ -157,7 +167,11 @@ def _observations(verification: Verification | None) -> list[dict]:
 
 
 def _handoff(run: LHRun) -> dict:
-    return {"assumptions": run.assumptions[-20:], "diagnostics": run.handoff_diagnostics[-20:]}
+    evidence = {"assumptions": run.assumptions[-20:], "diagnostics": run.handoff_diagnostics[-20:]}
+    if run.worker_output_missing:
+        evidence["worker_output_missing"] = True
+        evidence["checkpoint_summary"] = run.last_worker_text[:3000]
+    return evidence
 
 
 def _work_context(run: LHRun) -> str:
@@ -173,7 +187,7 @@ def _work_context(run: LHRun) -> str:
 
 def _acceptance_input(run: LHRun, candidate: Candidate, verification: Verification | None) -> str:
     return json.dumps([candidate.tree, checks_digest(run.checks), verification.status if verification else None,
-                       len(run.material_questions), len(run.user_decisions)])
+                       len(run.material_questions), len(run.user_decisions), acceptance_blocker(run, candidate)])
 
 
 # ----------------------------------------------------------------------
@@ -200,7 +214,8 @@ async def planner(run: LHRun, request: str) -> dict:
     """``[SUITE_PLANNER]`` on the live project (read-only); keeps the initial plan when invalid."""
     text = await _side_call(run, stage="planner", prompt=P.planner_prompt(run.contract, run.brief or "", request,
                                                                           run.language),
-                            root=run.project_dir, policy=POLICY_READ_ONLY, label="Planner", phase="Implement")
+                            root=run.project_dir, policy=POLICY_READ_ONLY, label="Planner", phase="Implement",
+                            reserve=_acceptance_reserve(run) if run.ctx.config.protect_acceptance_reserve else 0.0)
     if text:
         try:
             candidate = text.strip()
@@ -216,7 +231,8 @@ async def planner(run: LHRun, request: str) -> dict:
     return run.plan or {}
 
 
-async def manager(run: LHRun, candidate: Candidate, render: Callable[[str], str]) -> tuple[str, str]:
+async def manager(run: LHRun, candidate: Candidate, render: Callable[[str], str], *,
+                  reserve: float = 0.0) -> tuple[str, str]:
     """``[SUITE_MANAGER]`` advice on its own scratch copy; fixed text when unavailable.
 
     Args:
@@ -224,14 +240,15 @@ async def manager(run: LHRun, candidate: Candidate, render: Callable[[str], str]
         candidate: The candidate under review.
         render: Renders the Reviewer's prompt for a candidate copy path, so the
             Manager reads the paths of its own scratch copy.
+        reserve: Seconds to keep for a later acceptance.
     """
-    if _side_timeout(run) is None:
+    if _side_timeout(run, reserve) is None:
         return P.management_unavailable(run.language, "budget"), "budget_unavailable"
     scratch = await run.ws.scratch(candidate, "manager")
     try:
         text = await _side_call(run, stage="manager", prompt=P.manager_prompt(run.brief or "", render(str(scratch)),
                                                                               run.language),
-                                root=scratch, policy=POLICY_REVIEW, label="Manager", phase="Review")
+                                root=scratch, policy=POLICY_REVIEW, label="Manager", phase="Review", reserve=reserve)
     finally:
         await run.ws.discard_scratch(scratch)
     if not text:
@@ -252,6 +269,8 @@ async def review_candidate(run: LHRun, candidate: Candidate, verification: Verif
     changed the live project invalidates its own review.
     """
     review_id = f"review-{len(run.reviews) + 1}"
+    reserve = (_acceptance_reserve(run)
+               if run.ctx.config.protect_acceptance_reserve and purpose != "acceptance" else 0.0)
     s0 = run.ws.s0
     changed = changed_paths(s0, candidate) if s0 is not None else {}
     scratch = await run.ws.scratch(candidate, review_id)
@@ -271,12 +290,12 @@ async def review_candidate(run: LHRun, candidate: Candidate, verification: Verif
                     summary=strip_protocol(run.last_worker_text, 12000),
                     verification=verification.summary() if verification else "", context=context,
                     language=run.language,
-                )
+                ) + reviewer_evidence(run, candidate)
 
-            advice, advice_status = await manager(run, candidate, render)
+            advice, advice_status = await manager(run, candidate, render, reserve=reserve)
             prompt = render(str(scratch)) + P.managed_reviewer_appendix(advice, run.user_decisions, str(scratch),
                                                                          run.language)
-        timeout = reviewer_timeout(_soft_remaining(run))
+        timeout = reviewer_timeout(_soft_remaining(run) - reserve)
         text: str | None = None
         repair_text: str | None = None
         decision = None
@@ -292,8 +311,8 @@ async def review_candidate(run: LHRun, candidate: Candidate, verification: Verif
                     decision = parse_review_decision(text)
                     decision_turn = 1
                     if decision.source == "missing":
-                        repair_timeout = min(REPAIR_TURN_SECONDS, max(0.0, _soft_remaining(run)))
-                        if repair_timeout > MIN_TURN_SECONDS / 2:
+                        repair_timeout = reviewer_timeout(_soft_remaining(run) - reserve)
+                        if repair_timeout > 0:
                             repaired = await session.send(P.decision_repair_prompt(run.language),
                                                           timeout=repair_timeout)
                             if isinstance(repaired, str):
@@ -305,8 +324,8 @@ async def review_candidate(run: LHRun, candidate: Candidate, verification: Verif
                 text = None
             finally:
                 await session.aclose()
-                if purpose == "acceptance":
-                    run.timings.acceptance.append(time.monotonic() - started)
+                if purpose == "acceptance" and text:
+                    run.timings.reviewer.append(time.monotonic() - started)
     finally:
         await run.ws.discard_scratch(scratch)
     reasons: list[str] = []
@@ -333,7 +352,8 @@ async def review_candidate(run: LHRun, candidate: Candidate, verification: Verif
         run.write_text(f"reviews/{review_id}-{purpose}-decision-repair.md", repair_text)
     if valid and purpose not in ("acceptance", "audit"):
         apply_review_checks(run, record)
-    run.checkpoint()
+    if purpose != "acceptance":  # Acceptance checkpoints the decision and the whole operation together.
+        run.checkpoint()
     return record
 
 
@@ -383,7 +403,10 @@ async def acceptance_verification(run: LHRun, candidate: Candidate) -> Verificat
     started = time.monotonic()
     try:
         verification = await run_checks(list(run.checks), cwd=scratch, candidate=candidate.name,
-                                        candidate_tree=candidate.tree, deadline_unix=run.windows.hard_deadline,
+                                        candidate_commit=candidate.commit,
+                                        candidate_tree=candidate.tree,
+                                        deadline_unix=(run.windows.soft_deadline if run.ctx.config.protect_acceptance_reserve
+                                                       else run.windows.hard_deadline),
                                         leader=run.ctx.leader)
     finally:
         await run.ws.discard_scratch(scratch)
@@ -396,6 +419,24 @@ async def acceptance_verification(run: LHRun, candidate: Candidate) -> Verificat
 
 async def attempt_acceptance(run: LHRun, candidate: Candidate) -> tuple[bool, str, ReviewRecord | None]:
     """PACT ``accept_candidate``: fresh checks pass, a handoff exists, the verdict is complete, no open question."""
+    if run.worker_output_missing or not candidate.commit or run.handoff_commit != candidate.commit:
+        return False, "worker_output_missing", None
+    scope = acceptance_scope(run)
+    started = time.monotonic()
+    try:
+        accepted, reason, record = await _accept_with_handoff(run, candidate)
+    finally:
+        elapsed = time.monotonic() - started
+        run.timings.acceptance.append(elapsed)
+    if (accepted and record is not None and record.advice_status == "available"
+            and time.time() <= run.windows.soft_deadline):
+        run.timings.record_acceptance(scope, candidate.tree, elapsed)
+    run.checkpoint()
+    return accepted, reason, record
+
+
+async def _accept_with_handoff(run: LHRun, candidate: Candidate) -> tuple[bool, str, ReviewRecord | None]:
+    """Time the whole fresh verification and independent review as one unit."""
     verification = await acceptance_verification(run, candidate)
     if verification.status == "unavailable":
         return False, "verification_unavailable", None
@@ -406,14 +447,19 @@ async def attempt_acceptance(run: LHRun, candidate: Candidate) -> tuple[bool, st
     record = await review_candidate(run, candidate, verification, "acceptance")
     if not record.valid:
         return False, ",".join(record.reasons) or "reviewer_output_missing", record
+    blocker = acceptance_blocker(run, candidate)
+    if blocker:
+        record.reasons.append(blocker)
+        return False, blocker, record
     if record.verdict != "complete":
         return False, "reviewer_protocol_error" if "reviewer_protocol_error" in record.reasons else (
             f"verdict_{record.verdict or 'continue'}"), record
     if run.material_questions:
         record.reasons.append("unresolved_user_questions")
         return False, "unresolved_user_questions", record
-    run.acceptance = {"accepted": True, "candidate": candidate.name, "tree": candidate.tree,
+    run.acceptance = {"accepted": True, "candidate": candidate.name, "tree": candidate.tree, "commit": candidate.commit,
                       "review_id": record.review_id, "verification": verification.status}
+    run.save_accepted_handoff()
     return True, "accepted", record
 
 
@@ -529,18 +575,14 @@ async def _ask_user(run: LHRun, rows: list[dict]) -> str | None:
 
 async def implement_p1(run: LHRun, p0: CodingOutcome) -> CodingOutcome:
     """``[SUITE_P1_REPAIR]``: the planned pass on top of P0 (no Planner, like LH)."""
-    observation = ""
-    if p0.candidate is not None and run.checks:
-        p0_verification = await verify(run, p0.candidate, label="p0")
-        observation = p0_verification.summary()
     listing = P.public_check_listing([
         {"id": check.name.removeprefix("suite-"), "command": check.command} for check in run.checks
         if check.source == "suite"
     ], run.language)
-    prompt = P.p1_prompt(run.brief or "", listing, json.dumps(observation, ensure_ascii=False), run.language)
+    prompt = P.p1_prompt(run.brief or "", listing, run.language)
     started = time.monotonic()
     outcome = await run_coding_stage(run, stage="p1", prompt=prompt, phase="Implement", label="P1 implementation",
-                                     timeout=worker_timeout(run))
+                                     timeout=worker_timeout(run), expected_base=p0.candidate)
     run.timings.worker.append(time.monotonic() - started)
     return outcome
 
@@ -579,7 +621,7 @@ def _review_purpose(run: LHRun, *, passed: bool, ready: bool, acceptance_input: 
 async def _reviewed(run: LHRun, candidate: Candidate, verification: Verification, purpose: str, *,
                     first: bool = False) -> tuple[str | None, ReviewRecord | None]:
     """Admit and run one review; returns ``(stop_reason, record)``; acceptance may finish the run."""
-    admission = time_admission(run.windows.soft_deadline, run.windows.total, run.timings)
+    admission = _time_admission(run)
     if purpose == "acceptance" and not admission.acceptance_allowed:
         return "review_time_admission", None
     if purpose != "acceptance" and not admission.worker_allowed:
@@ -587,6 +629,8 @@ async def _reviewed(run: LHRun, candidate: Candidate, verification: Verification
     if purpose != "acceptance" and run.guard.diagnosis_paused:
         return None, None
     key = review_input_key(candidate.tree, checks_digest(run.checks), run.user_decisions)
+    if purpose == "acceptance" and run.ctx.config.process_evidence_enabled:
+        key += ":" + (acceptance_blocker(run, candidate) or "verified")
     refusal = run.admissions.admit(purpose, key)
     if refusal is not None:
         return refusal, None
@@ -598,53 +642,106 @@ async def _reviewed(run: LHRun, candidate: Candidate, verification: Verification
         if reason.startswith("verification_"):
             run.last_ready_failure_input = run.last_acceptance_input
         run.note(f"acceptance refused: {reason}")
+        if reason in PROCESS_STOPS:
+            return reason, record
         return None, record
     record = await review_candidate(run, candidate, verification, purpose, first=first)
     run.last_feedback_turn = run.worker_turns
     return None, record
 
 
+async def _failure_stop(run: LHRun, candidate: Candidate) -> str | None:
+    """Only a finished, checkpointed worker may hand its partial work to diagnosis."""
+    failure = run.last_coding_failure
+    if not failure or failure.get("commit") != candidate.commit:
+        return "worker_failure_unknown"
+    if not failure["worker_started"] or not failure["worker_stopped"]:
+        return "worker_stop_unconfirmed"
+    if failure["reason"] in ("admission_denied", "budget_exhausted", "cancelled", "aborted"):
+        return failure["reason"]
+    if run.scene_unsaved or run.pending_restore or run.resume_drift or run.external_changes:
+        return "worker_scene_untrusted"
+    if run.latest is not candidate or not await _project_is_latest(run):
+        return "worker_scene_drift"
+    if candidate.name == "p1" and (run.ws.s0 is None or candidate.tree == run.ws.s0.tree):
+        if run.ws.s0 is None or failure.get("changed") is not False or not truncation_source(run):
+            return "worker_no_candidate"
+    if coding_budget_exhausted():
+        return "token_budget_exhausted"
+    return _loop_stop(run)
+
+
+def _missing_policy(run: LHRun) -> tuple[str | None, bool]:
+    """After verify, cap consecutive unchanged failures and skip empty rework reviews."""
+    failure = run.last_coding_failure
+    if not run.worker_output_missing or failure is None:
+        return None, False
+    if run.unchanged_worker_failures >= MAX_UNCHANGED_FAILURES:
+        return "worker_failed_unchanged_limit", True
+    return None, failure["stage"].startswith("r") and not failure["changed"]
+
+
 async def review_loop(run: LHRun, p1: CodingOutcome) -> LoopOutcome:
     """First review, then rework/review rounds until acceptance or a stop condition."""
     record = run.begin_stage("review")
     candidate = p1.candidate or run.latest
-    if candidate is None or p1.status != "completed":
-        run.end_stage(record, "stopped", detail=f"p1 {p1.status}")
-        return LoopOutcome(False, f"worker_{p1.status}", candidate)
+    if p1.candidate is None or candidate is None or p1.status not in ("completed", "failed", "timeout"):
+        stop = f"worker_{p1.status}"
+    elif p1.status != "completed" or run.last_coding_failure:
+        stop = await _failure_stop(run, candidate)
+    else:
+        stop = None
+    if stop:
+        run.end_stage(record, "stopped", detail=stop)
+        return LoopOutcome(False, stop, candidate)
     verification = await verify(run, candidate, label=candidate.name)
-    first_purpose = ("acceptance" if run.ready and verification.passed
-                     else "feedback" if verification.passed else "diagnostic")
-    stop, review = await _reviewed(run, candidate, verification, first_purpose, first=True)
+    stop, skip = _missing_policy(run)
+    review = None
+    if not skip:
+        first_purpose = ("acceptance" if run.ready and not run.worker_output_missing and verification.passed
+                         else "feedback" if verification.passed else "diagnostic")
+        stop, review = await _reviewed(run, candidate, verification, first_purpose, first=True)
     number = stage_number(run, "r")
     while stop is None:
         stop = _loop_stop(run)
         if stop is not None:
             break
-        if run.material_questions and review is not None and review.verdict == "complete":
+        if (not run.worker_output_missing and run.material_questions
+                and review is not None and review.verdict == "complete"):
             resolution = await resolve_questions(run)
             if resolution in ("answered", "assumed"):
                 stop, review = await _reviewed(run, candidate, verification, "acceptance")
                 continue
-        admission = time_admission(run.windows.soft_deadline, run.windows.total, run.timings)
+        admission = _time_admission(run)
         if not admission.worker_allowed:
             stop = "review_time_admission"
             break
         number += 1
         outcome = await _rework(run, number, verification, review)
-        if outcome.status != "completed" or outcome.candidate is None:
+        if outcome.status == "skipped" and run.ctx.config.protect_acceptance_reserve:
+            stop = "review_time_admission"
+            break
+        if outcome.candidate is None or outcome.status not in ("completed", "failed", "timeout"):
             stop = f"worker_{outcome.status}"
             break
         candidate = outcome.candidate
+        if outcome.status != "completed":
+            stop = await _failure_stop(run, candidate)
+            if stop:
+                break
         previous = verification
         verification = await verify(run, candidate, label=candidate.name)
         if _checks_improved(previous, verification):
             # Measured progress (LH round window epoch): reopen fuses, clear the guard.
             run.admissions.progressed()
             run.guard.recover()
+        stop, skip = _missing_policy(run)
+        if skip:
+            continue
         purpose = _review_purpose(
             run, passed=verification.passed, ready=outcome.ready,
             acceptance_input=_acceptance_input(run, candidate, verification),
-            feedback_due=bool(_observations(verification)) or outcome.milestone
+            feedback_due=run.worker_output_missing or bool(_observations(verification)) or outcome.milestone
             or run.worker_turns - run.last_feedback_turn >= REVIEW_INTERVAL,
         )
         if purpose is None:
@@ -660,7 +757,7 @@ async def review_loop(run: LHRun, p1: CodingOutcome) -> LoopOutcome:
     if stop in ("review_time_admission", "review_fuse_reached", "review_limit_reached") and run.ready:
         if await _final_acceptance(run):
             stop = "accepted"
-    if (stop != "accepted" and run.ready and run.material_questions and _latest_passed(run)
+    if (stop != "accepted" and stop not in PROCESS_STOPS and run.ready and run.material_questions and _latest_passed(run)
             and _acceptance_admitted(run)):
         # LH final acceptance: open questions the loop could not settle are asked
         # (or settled by the unattended policy) once, then acceptance is retried.
@@ -680,7 +777,7 @@ def _latest_passed(run: LHRun) -> bool:
 
 
 def _acceptance_admitted(run: LHRun) -> bool:
-    return time_admission(run.windows.soft_deadline, run.windows.total, run.timings).acceptance_allowed
+    return _time_admission(run).acceptance_allowed
 
 
 async def _final_acceptance(run: LHRun) -> bool:
@@ -793,7 +890,7 @@ async def early_audit(run: LHRun, accepted: Candidate) -> str:
                 break
             report = parse_audit_report(review.text)
             if report.clean:
-                if current.tree == fallback.tree:
+                if current.commit == fallback.commit:
                     status = "clean"
                     break
                 # A clean audit of a later (unaccepted) fix still needs its own acceptance.
@@ -827,6 +924,10 @@ async def early_audit(run: LHRun, accepted: Candidate) -> str:
                 phase="Review", label=f"Audit fix {number}", timeout=worker_timeout(run))
             in_fix = False
             if fix.status != "completed" or fix.candidate is None:
+                failure = run.last_coding_failure or {}
+                if failure.get("worker_started") and not failure.get("worker_stopped"):
+                    run.scene_unsaved = True
+                    run.note("audit worker shutdown unconfirmed; leaving the project untouched")
                 break
             fixed = await verify(run, fix.candidate, label=fix.candidate.name)
             if not fixed.passed:
@@ -856,7 +957,7 @@ async def early_audit(run: LHRun, accepted: Candidate) -> str:
     if run.scene_unsaved:
         # Unknown project state: never restore over it, never report it as accepted.
         run.acceptance = {**fallback_acceptance, "restore_conflict": "unknown_state"}
-    elif latest is not None and latest.tree != fallback.tree:
+    elif latest is not None and latest.commit != fallback.commit:
         if drift or status == "audit_external_change":
             run.acceptance = {**fallback_acceptance, "restore_conflict": "changed_outside_run"}
         else:
@@ -864,6 +965,8 @@ async def early_audit(run: LHRun, accepted: Candidate) -> str:
             if not outcome.restored:
                 run.note(f"could not restore the accepted candidate: {outcome.reason}")
                 run.acceptance = {**fallback_acceptance, "restore_conflict": "changed_outside_run"}
+    if not run.acceptance.get("restore_conflict"):
+        run.restore_accepted_handoff()
     if status == "fallback_retained" and not fix_attempted:
         status = "audit_inconclusive"
     run.end_stage(record, status, candidate=fallback.name)
